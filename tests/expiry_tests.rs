@@ -431,3 +431,141 @@ fn test_create_key_with_creation_and_primary_expiry() {
     assert_eq!(utc_date(info.creation_time), date(2008, 10, 10));
     assert_eq!(utc_date(info.expiration_time.unwrap()), date(2025, 12, 15));
 }
+
+mod signing_subkey_renewal {
+    use super::*;
+    use pgp::composed::{Deserializable, SignedSecretKey};
+    use pgp::packet::{SignatureType, Subpacket, SubpacketData};
+    use pgp::ser::Serialize;
+    use pgp::types::{KeyDetails, Password};
+
+    fn signing_cert() -> SignedSecretKey {
+        let generated = create_key(
+            "",
+            &["Renewal test <renewal@example.org>"],
+            CipherSuite::Cv25519,
+            None,
+            None,
+            None,
+            SubkeyFlags {
+                signing: true,
+                encryption: false,
+                authentication: false,
+            },
+            false,
+            true,
+        )
+        .unwrap();
+        SignedSecretKey::from_bytes(generated.secret_key.as_slice()).unwrap()
+    }
+
+    // Exercise both representations with the same primary, subkey and binding.
+    fn with_public_only_subkey(mut cert: SignedSecretKey) -> SignedSecretKey {
+        let subkey = cert.secret_subkeys.remove(0);
+        cert.public_subkeys.push(subkey.signed_public_key());
+        cert
+    }
+
+    #[test]
+    fn preserves_valid_back_signature() {
+        let cert = signing_cert();
+        let subkey = &cert.secret_subkeys[0];
+        let fingerprint = subkey.key.fingerprint();
+        let original = subkey.signatures[0]
+            .embedded_signature()
+            .unwrap()
+            .to_bytes()
+            .unwrap();
+        let lifetime = 86_400;
+        let expiry =
+            Timestamp::from_second(i64::from(subkey.key.created_at().as_secs() + lifetime))
+                .unwrap();
+
+        for input in [cert.clone(), with_public_only_subkey(cert)] {
+            let bytes = update_subkeys_expiry(
+                &input.to_bytes().unwrap(),
+                &[&hex::encode_upper(fingerprint.as_bytes())],
+                expiry,
+                "",
+            )
+            .unwrap();
+            let renewed = SignedSecretKey::from_bytes(&bytes[..]).unwrap();
+            let subkey = if input.secret_subkeys.is_empty() {
+                renewed.public_subkeys[0].clone()
+            } else {
+                renewed.secret_subkeys[0].signed_public_key()
+            };
+            assert_eq!(subkey.key.fingerprint(), fingerprint);
+            let binding = subkey
+                .signatures
+                .iter()
+                .find(|sig| sig.typ() == Some(SignatureType::SubkeyBinding))
+                .unwrap();
+            assert_eq!(
+                binding.key_expiration_time().unwrap().as_secs(),
+                Some(lifetime)
+            );
+            binding
+                .verify_subkey_binding(renewed.primary_key.public_key(), &subkey.key)
+                .unwrap();
+            let backsig = binding
+                .embedded_signature()
+                .expect("renewal must preserve the back signature");
+            assert_eq!(backsig.to_bytes().unwrap(), original);
+            backsig
+                .verify_primary_key_binding(&subkey.key, renewed.primary_key.public_key())
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_back_signature() {
+        let mut cert = signing_cert();
+        let other = signing_cert();
+        let foreign = other.secret_subkeys[0].signatures[0]
+            .embedded_signature()
+            .unwrap();
+        let subkey = &mut cert.secret_subkeys[0];
+        let primary = cert.primary_key.public_key();
+        let public_subkey = subkey.key.public_key();
+        assert!(foreign
+            .verify_primary_key_binding(public_subkey, primary)
+            .is_err());
+
+        // Re-sign the outer binding so that only the embedded signature is invalid.
+        let mut config = subkey.signatures[0].config().unwrap().clone();
+        for packets in [
+            &mut config.hashed_subpackets,
+            &mut config.unhashed_subpackets,
+        ] {
+            packets.retain(|p| !matches!(p.data, SubpacketData::EmbeddedSignature(_)));
+        }
+        config.hashed_subpackets.push(
+            Subpacket::regular(SubpacketData::EmbeddedSignature(Box::new(foreign.clone())))
+                .unwrap(),
+        );
+        let binding = config
+            .sign_subkey_binding(
+                &cert.primary_key,
+                primary,
+                &Password::from(""),
+                public_subkey,
+            )
+            .unwrap();
+        binding
+            .verify_subkey_binding(primary, public_subkey)
+            .unwrap();
+        subkey.signatures = vec![binding];
+
+        let fingerprint = hex::encode_upper(public_subkey.fingerprint().as_bytes());
+        let expiry = Timestamp::now() + SignedDuration::from_hours(24);
+        for input in [cert.clone(), with_public_only_subkey(cert)] {
+            let result =
+                update_subkeys_expiry(&input.to_bytes().unwrap(), &[&fingerprint], expiry, "");
+            assert!(
+                matches!(result, Err(Error::OpenPgp(_))),
+                "renewal must reject a foreign back signature"
+            );
+        }
+    }
+}
