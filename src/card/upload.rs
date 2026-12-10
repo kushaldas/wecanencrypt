@@ -741,7 +741,7 @@ fn extract_key_info(
             use rsa::traits::{PrivateKeyParts, PublicKeyParts};
             use rsa::{BigUint, RsaPrivateKey};
 
-            let (d, p, q, _u) = rsa_priv.to_bytes();
+            let (d, p, q, _u) = rsa_priv.to_bytes()?;
             let n_bn = rsa_pub.key.n().clone();
             let e_bn = rsa_pub.key.e().clone();
             let d_bn = BigUint::from_bytes_be(&d);
@@ -839,12 +839,11 @@ mod tests {
 
     const TEST_PASSWORD: &str = "card-upload-test";
 
-    fn dt(year: i32, month: u32, day: u32) -> chrono::DateTime<chrono::Utc> {
-        chrono::NaiveDate::from_ymd_opt(year, month, day)
+    fn dt(year: i16, month: i8, day: i8) -> jiff::Timestamp {
+        jiff::civil::date(year, month, day)
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
             .unwrap()
-            .and_hms_opt(0, 0, 0)
-            .unwrap()
-            .and_utc()
+            .timestamp()
     }
 
     fn expired_subkey_secret_key() -> SignedSecretKey {

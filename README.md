@@ -1,7 +1,7 @@
 # wecanencrypt
 
 Simple Rust OpenPGP library for encryption, signing, and key management, built
-on top of [rpgp](https://github.com/rpgp/rpgp) (pgp v0.20).
+on top of [rpgp](https://github.com/rpgp/rpgp) (pgp v0.22).
 
 ## Features
 

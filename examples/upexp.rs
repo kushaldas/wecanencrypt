@@ -14,7 +14,7 @@
 use std::fs;
 use std::io::{self, Write};
 
-use chrono::{NaiveDate, Utc};
+use jiff::{civil::Date, tz::TimeZone, Timestamp};
 use wecanencrypt::card::{
     is_card_connected, update_primary_expiry_on_card, update_subkeys_expiry_on_card,
     verify_user_pin,
@@ -202,27 +202,28 @@ fn main() {
 
 /// Parse a YYYY-MM-DD date string and return seconds from now until that date.
 fn parse_expiry_date(date_str: &str) -> Result<u64, String> {
-    // Parse YYYY-MM-DD using chrono
-    let target_date = NaiveDate::parse_from_str(date_str, "%Y-%m-%d")
+    // Parse YYYY-MM-DD
+    let target_date = date_str
+        .parse::<Date>()
         .map_err(|e| format!("Invalid date format. Use YYYY-MM-DD: {}", e))?;
 
     // Convert to datetime at midnight UTC
     let target_datetime = target_date
-        .and_hms_opt(0, 0, 0)
-        .ok_or("Failed to create datetime")?
-        .and_utc();
+        .to_zoned_datetime(TimeZone::UTC)
+        .map_err(|e| e.to_string())?
+        .timestamp();
 
-    let now = Utc::now();
+    let now = Timestamp::now();
 
     if target_datetime <= now {
         return Err("Expiry date must be in the future".to_string());
     }
 
     // Calculate seconds from now until the target date
-    let duration = target_datetime.signed_duration_since(now);
+    let duration = target_datetime.duration_since(now);
 
     // Add 1 day buffer (like the Python script)
-    let seconds_until_expiry = duration.num_seconds() as u64 + 86400;
+    let seconds_until_expiry = duration.as_secs() as u64 + 86400;
 
     Ok(seconds_until_expiry)
 }

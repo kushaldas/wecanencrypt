@@ -139,9 +139,9 @@ pub(crate) fn keyid_to_hex(key: &impl KeyDetails) -> String {
     hex::encode_upper(key.legacy_key_id().as_ref())
 }
 
-/// Convert a SystemTime to chrono DateTime.
-pub(crate) fn system_time_to_datetime(st: std::time::SystemTime) -> chrono::DateTime<chrono::Utc> {
-    chrono::DateTime::from(st)
+/// Convert a packet-derived time (32-bit creation time plus 32-bit validity) to UTC.
+pub(crate) fn system_time_to_datetime(st: std::time::SystemTime) -> jiff::Timestamp {
+    jiff::Timestamp::try_from(st).expect("OpenPGP times fit in a Jiff timestamp")
 }
 
 /// Get a normalized algorithm name for display.

@@ -4,12 +4,16 @@
 
 use std::path::PathBuf;
 
-use chrono::{Duration, NaiveDate, Utc};
+use jiff::{civil::date, SignedDuration, Timestamp};
 use wecanencrypt::{
     add_uid, certify_key, create_key, create_key_simple, get_pub_key, parse_key_bytes, revoke_key,
     revoke_uid, sign_bytes_detached, update_primary_expiry, update_subkeys_expiry,
     CertificationType, CipherSuite, Error, SubkeyFlags,
 };
+
+fn utc_date(timestamp: jiff::Timestamp) -> jiff::civil::Date {
+    jiff::tz::Offset::UTC.to_datetime(timestamp).date()
+}
 
 /// Base path for test files.
 fn test_files_dir() -> PathBuf {
@@ -34,32 +38,28 @@ fn read_file(path: &PathBuf) -> Vec<u8> {
 #[test]
 fn test_update_primary_expiry_with_fixture() {
     // Known values from the fixture key
-    let expected_creation = NaiveDate::from_ymd_opt(2025, 1, 22).unwrap();
-    let expected_expiry = NaiveDate::from_ymd_opt(2026, 1, 22).unwrap();
+    let expected_creation = date(2025, 1, 22);
+    let expected_expiry = date(2026, 1, 22);
 
     let keypath = store_dir().join("363F0180891AB46098F4463864AB0060FAB80A18.sec");
     let keydata = read_file(&keypath);
 
     // Verify initial dates
     let info = parse_key_bytes(&keydata, false).unwrap();
-    assert_eq!(info.creation_time.date_naive(), expected_creation);
-    assert_eq!(info.expiration_time.unwrap().date_naive(), expected_expiry);
+    assert_eq!(utc_date(info.creation_time), expected_creation);
+    assert_eq!(utc_date(info.expiration_time.unwrap()), expected_expiry);
     assert!(info.can_primary_sign);
 
     // Update primary expiry to 2050-10-25
-    let new_expiry = chrono::NaiveDate::from_ymd_opt(2050, 10, 25)
-        .unwrap()
-        .and_hms_opt(10, 0, 0)
-        .unwrap()
-        .and_utc();
+    let new_expiry = "2050-10-25T10:00:00Z".parse::<jiff::Timestamp>().unwrap();
     let updated = update_primary_expiry(&keydata, new_expiry, "redhat").unwrap();
 
     // Verify creation preserved, expiry updated
     let updated_info = parse_key_bytes(&updated, true).unwrap();
-    assert_eq!(updated_info.creation_time.date_naive(), expected_creation);
+    assert_eq!(utc_date(updated_info.creation_time), expected_creation);
     assert_eq!(
-        updated_info.expiration_time.unwrap().date_naive(),
-        NaiveDate::from_ymd_opt(2050, 10, 25).unwrap()
+        utc_date(updated_info.expiration_time.unwrap()),
+        date(2050, 10, 25)
     );
 }
 
@@ -71,17 +71,13 @@ fn test_expired_key_cannot_sign_data_but_can_extend_expiry() {
     let sign_result = sign_bytes_detached(&keydata, b"fresh data", "redhat");
     assert!(matches!(sign_result, Err(Error::KeyExpired)));
 
-    let new_expiry = chrono::NaiveDate::from_ymd_opt(2050, 10, 25)
-        .unwrap()
-        .and_hms_opt(10, 0, 0)
-        .unwrap()
-        .and_utc();
+    let new_expiry = "2050-10-25T10:00:00Z".parse::<jiff::Timestamp>().unwrap();
     let updated = update_primary_expiry(&keydata, new_expiry, "redhat").unwrap();
 
     let updated_info = parse_key_bytes(&updated, true).unwrap();
     assert_eq!(
-        updated_info.expiration_time.unwrap().date_naive(),
-        NaiveDate::from_ymd_opt(2050, 10, 25).unwrap()
+        utc_date(updated_info.expiration_time.unwrap()),
+        date(2050, 10, 25)
     );
 
     let post_update_sign = sign_bytes_detached(&updated, b"fresh data", "redhat");
@@ -126,11 +122,7 @@ fn test_update_subkey_expiry_with_fixture() {
     let keydata = read_file(&keypath);
 
     let subkey_fp = "102EBD23BD5D2D340FBBDE0ADFD1C55926648D2F";
-    let new_expiry = chrono::NaiveDate::from_ymd_opt(2050, 10, 25)
-        .unwrap()
-        .and_hms_opt(10, 0, 0)
-        .unwrap()
-        .and_utc();
+    let new_expiry = "2050-10-25T10:00:00Z".parse::<jiff::Timestamp>().unwrap();
 
     let updated = update_subkeys_expiry(&keydata, &[subkey_fp], new_expiry, "redhat").unwrap();
 
@@ -138,8 +130,8 @@ fn test_update_subkey_expiry_with_fixture() {
     for subkey in &updated_info.subkeys {
         if subkey.fingerprint == subkey_fp {
             assert_eq!(
-                subkey.expiration_time.unwrap().date_naive(),
-                NaiveDate::from_ymd_opt(2050, 10, 25).unwrap()
+                utc_date(subkey.expiration_time.unwrap()),
+                date(2050, 10, 25)
             );
         }
     }
@@ -151,19 +143,15 @@ fn test_update_primary_expiry_fixture_key() {
     let keypath = store_dir().join("secret.asc");
     let keydata = read_file(&keypath);
 
-    let new_expiry = chrono::NaiveDate::from_ymd_opt(2050, 10, 25)
-        .unwrap()
-        .and_hms_opt(10, 0, 0)
-        .unwrap()
-        .and_utc();
+    let new_expiry = "2050-10-25T10:00:00Z".parse::<jiff::Timestamp>().unwrap();
 
     let updated = update_primary_expiry(&keydata, new_expiry, "redhat").unwrap();
 
     let updated_info = parse_key_bytes(&updated, true).unwrap();
     assert!(updated_info.expiration_time.is_some());
     assert_eq!(
-        updated_info.expiration_time.unwrap().date_naive(),
-        NaiveDate::from_ymd_opt(2050, 10, 25).unwrap()
+        utc_date(updated_info.expiration_time.unwrap()),
+        date(2050, 10, 25)
     );
 }
 
@@ -175,11 +163,7 @@ fn test_revoked_key_cannot_sign_or_extend_expiry() {
     let sign_result = sign_bytes_detached(&revoked, b"fresh data", "redhat");
     assert!(matches!(sign_result, Err(Error::KeyRevoked)));
 
-    let new_expiry = chrono::NaiveDate::from_ymd_opt(2050, 10, 25)
-        .unwrap()
-        .and_hms_opt(10, 0, 0)
-        .unwrap()
-        .and_utc();
+    let new_expiry = "2050-10-25T10:00:00Z".parse::<jiff::Timestamp>().unwrap();
 
     let primary_update = update_primary_expiry(&revoked, new_expiry, "redhat");
     assert!(matches!(primary_update, Err(Error::KeyRevoked)));
@@ -219,15 +203,15 @@ fn test_update_subkey_expiry_duration() {
     let keydata = read_file(&keypath);
 
     let subkey_fp = "102EBD23BD5D2D340FBBDE0ADFD1C55926648D2F";
-    let tomorrow = Utc::now() + Duration::days(1);
+    let tomorrow = Timestamp::now() + SignedDuration::from_hours(24);
 
     let updated = update_subkeys_expiry(&keydata, &[subkey_fp], tomorrow, "redhat").unwrap();
 
     let updated_info = parse_key_bytes(&updated, true).unwrap();
-    let tomorrow_date = (Utc::now() + Duration::days(1)).date_naive();
+    let tomorrow_date = utc_date(tomorrow);
     for subkey in &updated_info.subkeys {
         if subkey.fingerprint == subkey_fp {
-            assert_eq!(subkey.expiration_time.unwrap().date_naive(), tomorrow_date);
+            assert_eq!(utc_date(subkey.expiration_time.unwrap()), tomorrow_date);
         }
     }
 }
@@ -239,11 +223,7 @@ fn test_update_subkey_expiry_past_fails() {
     let keydata = read_file(&keypath);
 
     let subkey_fp = "102EBD23BD5D2D340FBBDE0ADFD1C55926648D2F";
-    let past = chrono::NaiveDate::from_ymd_opt(2000, 1, 1)
-        .unwrap()
-        .and_hms_opt(0, 0, 0)
-        .unwrap()
-        .and_utc();
+    let past = "2000-01-01T00:00:00Z".parse::<jiff::Timestamp>().unwrap();
 
     let result = update_subkeys_expiry(&keydata, &[subkey_fp], past, "redhat");
     assert!(result.is_err());
@@ -276,11 +256,7 @@ fn test_create_primary_key_with_sign() {
 /// Port of JCE test_keystore.py::test_ks_creation_expiration_time (creation time part)
 #[test]
 fn test_create_key_with_creation_time() {
-    let ctime = chrono::NaiveDate::from_ymd_opt(2010, 10, 10)
-        .unwrap()
-        .and_hms_opt(20, 53, 47)
-        .unwrap()
-        .and_utc();
+    let ctime = "2010-10-10T20:53:47Z".parse::<jiff::Timestamp>().unwrap();
 
     let key = create_key(
         "redhat",
@@ -296,22 +272,16 @@ fn test_create_key_with_creation_time() {
     .unwrap();
 
     let info = parse_key_bytes(&key.secret_key, true).unwrap();
-    assert_eq!(
-        info.creation_time.date_naive(),
-        NaiveDate::from_ymd_opt(2010, 10, 10).unwrap()
-    );
+    assert_eq!(utc_date(info.creation_time), date(2010, 10, 10));
     assert!(info.expiration_time.is_none());
 }
 
 /// Port of JCE test_keystore.py::test_ks_creation_expiration_time (primary expiry part)
 #[test]
 fn test_create_key_with_primary_expiration() {
-    let etime = chrono::NaiveDate::from_ymd_opt(2035, 12, 15)
-        .unwrap()
-        .and_hms_opt(20, 53, 47)
-        .unwrap()
-        .and_utc();
+    let etime = "2035-12-15T20:53:47Z".parse::<jiff::Timestamp>().unwrap();
 
+    let before_creation = Timestamp::now().as_second();
     let key = create_key(
         "redhat",
         &["Another test key <test@example.com>"],
@@ -326,26 +296,17 @@ fn test_create_key_with_primary_expiration() {
     .unwrap();
 
     let info = parse_key_bytes(&key.secret_key, true).unwrap();
-    assert_eq!(info.creation_time.date_naive(), Utc::now().date_naive());
-    assert_eq!(
-        info.expiration_time.unwrap().date_naive(),
-        NaiveDate::from_ymd_opt(2035, 12, 15).unwrap()
+    assert!(
+        (before_creation..=Timestamp::now().as_second()).contains(&info.creation_time.as_second())
     );
+    assert_eq!(utc_date(info.expiration_time.unwrap()), date(2035, 12, 15));
 }
 
 /// Port of JCE test_keystore.py::test_ks_creation_expiration_time (subkeys expiry part)
 #[test]
 fn test_create_key_with_subkeys_expiration() {
-    let ctime = chrono::NaiveDate::from_ymd_opt(2008, 10, 10)
-        .unwrap()
-        .and_hms_opt(20, 53, 47)
-        .unwrap()
-        .and_utc();
-    let etime = chrono::NaiveDate::from_ymd_opt(2029, 12, 15)
-        .unwrap()
-        .and_hms_opt(20, 53, 47)
-        .unwrap()
-        .and_utc();
+    let ctime = "2008-10-10T20:53:47Z".parse::<jiff::Timestamp>().unwrap();
+    let etime = "2029-12-15T20:53:47Z".parse::<jiff::Timestamp>().unwrap();
 
     let key = create_key(
         "redhat",
@@ -361,10 +322,7 @@ fn test_create_key_with_subkeys_expiration() {
     .unwrap();
 
     let info = parse_key_bytes(&key.secret_key, true).unwrap();
-    assert_eq!(
-        info.creation_time.date_naive(),
-        NaiveDate::from_ymd_opt(2008, 10, 10).unwrap()
-    );
+    assert_eq!(utc_date(info.creation_time), date(2008, 10, 10));
 
     // Verify all subkeys have the expiry date
     for subkey in &info.subkeys {
@@ -374,8 +332,8 @@ fn test_create_key_with_subkeys_expiration() {
             subkey.fingerprint
         );
         assert_eq!(
-            subkey.expiration_time.unwrap().date_naive(),
-            NaiveDate::from_ymd_opt(2029, 12, 15).unwrap()
+            utc_date(subkey.expiration_time.unwrap()),
+            date(2029, 12, 15)
         );
     }
 }
@@ -383,12 +341,9 @@ fn test_create_key_with_subkeys_expiration() {
 /// Port of JCE: subkeys expire but primary does NOT
 #[test]
 fn test_create_key_subkeys_only_expiration() {
-    let etime = chrono::NaiveDate::from_ymd_opt(2030, 6, 5)
-        .unwrap()
-        .and_hms_opt(20, 53, 47)
-        .unwrap()
-        .and_utc();
+    let etime = "2030-06-05T20:53:47Z".parse::<jiff::Timestamp>().unwrap();
 
+    let before_creation = Timestamp::now().as_second();
     let key = create_key(
         "redhat",
         &["Test key with subkey expiration <test@example.com>"],
@@ -403,7 +358,9 @@ fn test_create_key_subkeys_only_expiration() {
     .unwrap();
 
     let info = parse_key_bytes(&key.secret_key, true).unwrap();
-    assert_eq!(info.creation_time.date_naive(), Utc::now().date_naive());
+    assert!(
+        (before_creation..=Timestamp::now().as_second()).contains(&info.creation_time.as_second())
+    );
     assert!(info.expiration_time.is_none(), "Primary should NOT expire");
 
     for subkey in &info.subkeys {
@@ -412,22 +369,16 @@ fn test_create_key_subkeys_only_expiration() {
             "Subkey {} should have expiration",
             subkey.fingerprint
         );
-        assert_eq!(
-            subkey.expiration_time.unwrap().date_naive(),
-            NaiveDate::from_ymd_opt(2030, 6, 5).unwrap()
-        );
+        assert_eq!(utc_date(subkey.expiration_time.unwrap()), date(2030, 6, 5));
     }
 }
 
 /// Port of JCE: both primary and subkeys expire at same date
 #[test]
 fn test_create_key_both_primary_and_subkeys_expire() {
-    let etime = chrono::NaiveDate::from_ymd_opt(2030, 6, 5)
-        .unwrap()
-        .and_hms_opt(20, 53, 47)
-        .unwrap()
-        .and_utc();
+    let etime = "2030-06-05T20:53:47Z".parse::<jiff::Timestamp>().unwrap();
 
+    let before_creation = Timestamp::now().as_second();
     let key = create_key(
         "redhat",
         &["Test key with subkey expiration <test@example.com>"],
@@ -442,11 +393,10 @@ fn test_create_key_both_primary_and_subkeys_expire() {
     .unwrap();
 
     let info = parse_key_bytes(&key.secret_key, true).unwrap();
-    assert_eq!(info.creation_time.date_naive(), Utc::now().date_naive());
-    assert_eq!(
-        info.expiration_time.unwrap().date_naive(),
-        NaiveDate::from_ymd_opt(2030, 6, 5).unwrap()
+    assert!(
+        (before_creation..=Timestamp::now().as_second()).contains(&info.creation_time.as_second())
     );
+    assert_eq!(utc_date(info.expiration_time.unwrap()), date(2030, 6, 5));
 
     for subkey in &info.subkeys {
         assert!(
@@ -454,26 +404,15 @@ fn test_create_key_both_primary_and_subkeys_expire() {
             "Subkey {} should have expiration",
             subkey.fingerprint
         );
-        assert_eq!(
-            subkey.expiration_time.unwrap().date_naive(),
-            NaiveDate::from_ymd_opt(2030, 6, 5).unwrap()
-        );
+        assert_eq!(utc_date(subkey.expiration_time.unwrap()), date(2030, 6, 5));
     }
 }
 
 /// Port of JCE: custom creation time + primary expiry together
 #[test]
 fn test_create_key_with_creation_and_primary_expiry() {
-    let ctime = chrono::NaiveDate::from_ymd_opt(2008, 10, 10)
-        .unwrap()
-        .and_hms_opt(20, 53, 47)
-        .unwrap()
-        .and_utc();
-    let etime = chrono::NaiveDate::from_ymd_opt(2025, 12, 15)
-        .unwrap()
-        .and_hms_opt(20, 53, 47)
-        .unwrap()
-        .and_utc();
+    let ctime = "2008-10-10T20:53:47Z".parse::<jiff::Timestamp>().unwrap();
+    let etime = "2025-12-15T20:53:47Z".parse::<jiff::Timestamp>().unwrap();
 
     let key = create_key(
         "redhat",
@@ -489,12 +428,6 @@ fn test_create_key_with_creation_and_primary_expiry() {
     .unwrap();
 
     let info = parse_key_bytes(&key.secret_key, true).unwrap();
-    assert_eq!(
-        info.creation_time.date_naive(),
-        NaiveDate::from_ymd_opt(2008, 10, 10).unwrap()
-    );
-    assert_eq!(
-        info.expiration_time.unwrap().date_naive(),
-        NaiveDate::from_ymd_opt(2025, 12, 15).unwrap()
-    );
+    assert_eq!(utc_date(info.creation_time), date(2008, 10, 10));
+    assert_eq!(utc_date(info.expiration_time.unwrap()), date(2025, 12, 15));
 }

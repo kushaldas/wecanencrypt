@@ -4,7 +4,6 @@
 
 #![cfg(feature = "keystore")]
 
-use chrono::Datelike;
 use std::path::PathBuf;
 use tempfile::tempdir;
 use wecanencrypt::{
@@ -692,12 +691,17 @@ fn test_keystore_creation_expiration_times() {
 
     // Verify creation time exists (it's always set, not optional)
     // Kushal's key was created on 2017-10-17
-    assert!(info.creation_time.year() == 2017);
+    assert!(
+        info.creation_time
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+            .year()
+            == 2017
+    );
 
     // This key has an expiration time (2020-10-16)
     assert!(info.expiration_time.is_some());
     let exp = info.expiration_time.unwrap();
-    assert!(exp.year() == 2020);
+    assert!(exp.to_zoned_datetime(jiff::tz::TimeZone::UTC).year() == 2020);
 }
 
 #[test]

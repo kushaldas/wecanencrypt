@@ -296,7 +296,7 @@ where
         _ => return Ok(DecryptVerifySignature::Unsigned),
     };
 
-    let n = reader.num_signatures();
+    let n = reader.num_signatures()?;
     if n == 0 {
         return Ok(DecryptVerifySignature::Unsigned);
     }
@@ -305,7 +305,7 @@ where
     let mut saw_resolvable = false;
 
     for index in 0..n {
-        let Some(sig) = reader.signature(index) else {
+        let Some(sig) = reader.signature(index)? else {
             continue;
         };
         let Some(cfg) = sig.config() else { continue };

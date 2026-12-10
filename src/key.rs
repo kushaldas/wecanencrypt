@@ -9,7 +9,6 @@
 //! original key packet version when adding or revoking user IDs, updating
 //! expiration, changing passwords, and merging public/secret key material.
 
-use chrono::{DateTime, Utc};
 use pgp::composed::{
     EncryptionCaps, SecretKeyParamsBuilder, SignedKeyDetails, SignedPublicKey, SignedSecretKey,
     SubkeyParamsBuilder,
@@ -53,9 +52,9 @@ fn create_key_internal(
     password: &str,
     user_ids: &[&str],
     cipher: CipherSuite,
-    creation_time: Option<DateTime<Utc>>,
-    expiration_time: Option<DateTime<Utc>>,
-    subkeys_expiration: Option<DateTime<Utc>>,
+    creation_time: Option<jiff::Timestamp>,
+    expiration_time: Option<jiff::Timestamp>,
+    subkeys_expiration: Option<jiff::Timestamp>,
     which_keys: SubkeyFlags,
     can_primary_sign: bool,
     can_primary_expire: bool,
@@ -87,7 +86,9 @@ fn create_key_internal(
     // but creation time CAN be set via the created_at field.
     let creation_timestamp = match creation_time {
         Some(dt) => {
-            let systime: SystemTime = dt.into();
+            let systime: SystemTime = dt
+                .try_into()
+                .map_err(|e: jiff::Error| Error::InvalidInput(e.to_string()))?;
             Some(
                 Timestamp::try_from(systime)
                     .map_err(|e| Error::InvalidInput(format!("Invalid creation time: {}", e)))?,
@@ -293,9 +294,9 @@ pub fn create_key(
     password: &str,
     user_ids: &[&str],
     cipher: CipherSuite,
-    creation_time: Option<DateTime<Utc>>,
-    expiration_time: Option<DateTime<Utc>>,
-    subkeys_expiration: Option<DateTime<Utc>>,
+    creation_time: Option<jiff::Timestamp>,
+    expiration_time: Option<jiff::Timestamp>,
+    subkeys_expiration: Option<jiff::Timestamp>,
     which_keys: SubkeyFlags,
     can_primary_sign: bool,
     can_primary_expire: bool,
@@ -346,9 +347,9 @@ pub fn create_key_v6(
     password: &str,
     user_ids: &[&str],
     cipher: CipherSuite,
-    creation_time: Option<DateTime<Utc>>,
-    expiration_time: Option<DateTime<Utc>>,
-    subkeys_expiration: Option<DateTime<Utc>>,
+    creation_time: Option<jiff::Timestamp>,
+    expiration_time: Option<jiff::Timestamp>,
+    subkeys_expiration: Option<jiff::Timestamp>,
     which_keys: SubkeyFlags,
     can_primary_sign: bool,
     can_primary_expire: bool,
@@ -768,6 +769,49 @@ fn is_verified_self_primary_signature(
     ) && sig.verify_key(primary).is_ok()
 }
 
+fn expiration_duration(
+    created: Timestamp,
+    expiry: jiff::Timestamp,
+) -> Result<pgp::types::ExpirationDuration> {
+    let created = crate::internal::system_time_to_datetime(created.into());
+    let duration = std::time::Duration::try_from(expiry - created)
+        .map_err(|_| Error::InvalidInput("Expiry time must be after key creation time".into()))?;
+    pgp::types::ExpirationDuration::try_from(duration)
+        .map_err(|e| Error::InvalidInput(e.to_string()))
+}
+
+fn renew_subkey_binding(
+    primary: &pgp::packet::SecretKey,
+    subkey: &pgp::packet::PublicSubkey,
+    password: &Password,
+    binding: &Signature,
+    expiry: pgp::types::ExpirationDuration,
+) -> Result<Signature> {
+    let mut config =
+        SignatureConfig::from_key(&mut thread_rng(), primary, SignatureType::SubkeyBinding)?;
+    config.hashed_subpackets = vec![
+        Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now()))?,
+        Subpacket::regular(SubpacketData::IssuerFingerprint(primary.fingerprint()))?,
+        Subpacket::regular(SubpacketData::KeyFlags(binding.key_flags()))?,
+        Subpacket::regular(SubpacketData::KeyExpirationTime(expiry))?,
+    ];
+    // The subkey's back signature covers the same two key packets after renewal.
+    if let Some(backsig) = binding.embedded_signature() {
+        backsig.verify_primary_key_binding(subkey, primary.public_key())?;
+        config
+            .hashed_subpackets
+            .push(Subpacket::regular(SubpacketData::EmbeddedSignature(
+                Box::new(backsig.clone()),
+            ))?);
+    }
+    if primary.version() <= KeyVersion::V4 {
+        config.unhashed_subpackets = vec![Subpacket::regular(SubpacketData::IssuerKeyId(
+            primary.legacy_key_id(),
+        ))?];
+    }
+    Ok(config.sign_subkey_binding(primary, primary.public_key(), password, subkey)?)
+}
+
 /// Update the expiration time for specific subkeys.
 ///
 /// Creates new subkey binding signatures (signature type 0x18) for the
@@ -796,7 +840,7 @@ fn is_verified_self_primary_signature(
 ///
 /// * `key_data` - The key data (with secret key, armored or binary)
 /// * `fingerprints` - Fingerprints of subkeys to update (hex strings)
-/// * `expiry_time` - New expiration time as `DateTime<Utc>`
+/// * `expiry_time` - New expiration time as `jiff::Timestamp`
 /// * `password` - Password to unlock the secret key
 ///
 /// # Returns
@@ -814,7 +858,7 @@ fn is_verified_self_primary_signature(
 ///
 /// ```no_run
 /// use wecanencrypt::{create_key_simple, update_subkeys_expiry, parse_key_bytes};
-/// use chrono::{Utc, Duration};
+/// use jiff::{SignedDuration, Timestamp};
 ///
 /// let key = create_key_simple("password", &["Alice <alice@example.com>"]).unwrap();
 ///
@@ -825,7 +869,7 @@ fn is_verified_self_primary_signature(
 ///     .collect();
 ///
 /// // Update expiration to 1 year from now
-/// let new_expiry = Utc::now() + Duration::days(365);
+/// let new_expiry = Timestamp::now() + SignedDuration::from_hours(24 * 365);
 /// let updated = update_subkeys_expiry(
 ///     &key.secret_key,
 ///     &subkey_fps,
@@ -836,10 +880,9 @@ fn is_verified_self_primary_signature(
 pub fn update_subkeys_expiry(
     key_data: &[u8],
     fingerprints: &[&str],
-    expiry_time: DateTime<Utc>,
+    expiry_time: jiff::Timestamp,
     password: &str,
 ) -> Result<Vec<u8>> {
-    let mut rng = thread_rng();
     let secret_key = parse_secret_key(key_data)?;
     ensure_secret_primary_not_revoked(&secret_key)?;
     let password = Password::from(password);
@@ -861,15 +904,7 @@ pub fn update_subkeys_expiry(
 
         if should_update {
             // Calculate duration from subkey creation to expiry
-            let creation_systime: SystemTime = subkey.key.created_at().into();
-            let subkey_creation: DateTime<Utc> = creation_systime.into();
-            let duration = expiry_time.signed_duration_since(subkey_creation);
-            if duration.num_seconds() <= 0 {
-                return Err(Error::InvalidInput(
-                    "Expiry time must be after subkey creation time".to_string(),
-                ));
-            }
-            let expiry_duration = pgp::types::Duration::from_secs(duration.num_seconds() as u32);
+            let expiry_duration = expiration_duration(subkey.key.created_at(), expiry_time)?;
 
             let Some(existing_binding) = most_recent_verified_subkey_binding(
                 primary_public,
@@ -879,46 +914,13 @@ pub fn update_subkeys_expiry(
                 new_public_subkeys.push(subkey.clone());
                 continue;
             };
-            let key_flags = existing_binding.key_flags();
-
-            // Build new binding signature
-            let hashed_subpackets = vec![
-                Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now()))
-                    .map_err(|e| Error::Crypto(e.to_string()))?,
-                Subpacket::regular(SubpacketData::IssuerFingerprint(
-                    secret_key.primary_key.fingerprint(),
-                ))
-                .map_err(|e| Error::Crypto(e.to_string()))?,
-                Subpacket::regular(SubpacketData::KeyFlags(key_flags))
-                    .map_err(|e| Error::Crypto(e.to_string()))?,
-                Subpacket::regular(SubpacketData::KeyExpirationTime(expiry_duration))
-                    .map_err(|e| Error::Crypto(e.to_string()))?,
-            ];
-
-            let mut config = SignatureConfig::from_key(
-                &mut rng,
+            let sig = renew_subkey_binding(
                 &secret_key.primary_key,
-                SignatureType::SubkeyBinding,
-            )
-            .map_err(|e| Error::Crypto(e.to_string()))?;
-
-            config.hashed_subpackets = hashed_subpackets;
-
-            if secret_key.primary_key.version() <= KeyVersion::V4 {
-                config.unhashed_subpackets = vec![Subpacket::regular(SubpacketData::IssuerKeyId(
-                    secret_key.primary_key.legacy_key_id(),
-                ))
-                .map_err(|e| Error::Crypto(e.to_string()))?];
-            }
-
-            let sig = config
-                .sign_subkey_binding(
-                    &secret_key.primary_key,
-                    &secret_key.primary_key.public_key(),
-                    &password,
-                    &subkey.key,
-                )
-                .map_err(|e| Error::Crypto(e.to_string()))?;
+                &subkey.key,
+                &password,
+                existing_binding,
+                expiry_duration,
+            )?;
 
             // Create new subkey with updated signature
             let mut new_sigs = vec![sig];
@@ -948,15 +950,7 @@ pub fn update_subkeys_expiry(
 
         if should_update {
             // Calculate duration from subkey creation to expiry
-            let creation_systime: SystemTime = subkey.key.created_at().into();
-            let subkey_creation: DateTime<Utc> = creation_systime.into();
-            let duration = expiry_time.signed_duration_since(subkey_creation);
-            if duration.num_seconds() <= 0 {
-                return Err(Error::InvalidInput(
-                    "Expiry time must be after subkey creation time".to_string(),
-                ));
-            }
-            let expiry_duration = pgp::types::Duration::from_secs(duration.num_seconds() as u32);
+            let expiry_duration = expiration_duration(subkey.key.created_at(), expiry_time)?;
 
             let Some(existing_binding) = most_recent_verified_subkey_binding(
                 primary_public,
@@ -966,46 +960,13 @@ pub fn update_subkeys_expiry(
                 new_secret_subkeys.push(subkey.clone());
                 continue;
             };
-            let key_flags = existing_binding.key_flags();
-
-            // Build new binding signature
-            let hashed_subpackets = vec![
-                Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now()))
-                    .map_err(|e| Error::Crypto(e.to_string()))?,
-                Subpacket::regular(SubpacketData::IssuerFingerprint(
-                    secret_key.primary_key.fingerprint(),
-                ))
-                .map_err(|e| Error::Crypto(e.to_string()))?,
-                Subpacket::regular(SubpacketData::KeyFlags(key_flags))
-                    .map_err(|e| Error::Crypto(e.to_string()))?,
-                Subpacket::regular(SubpacketData::KeyExpirationTime(expiry_duration))
-                    .map_err(|e| Error::Crypto(e.to_string()))?,
-            ];
-
-            let mut config = SignatureConfig::from_key(
-                &mut rng,
+            let sig = renew_subkey_binding(
                 &secret_key.primary_key,
-                SignatureType::SubkeyBinding,
-            )
-            .map_err(|e| Error::Crypto(e.to_string()))?;
-
-            config.hashed_subpackets = hashed_subpackets;
-
-            if secret_key.primary_key.version() <= KeyVersion::V4 {
-                config.unhashed_subpackets = vec![Subpacket::regular(SubpacketData::IssuerKeyId(
-                    secret_key.primary_key.legacy_key_id(),
-                ))
-                .map_err(|e| Error::Crypto(e.to_string()))?];
-            }
-
-            let sig = config
-                .sign_subkey_binding(
-                    &secret_key.primary_key,
-                    &secret_key.primary_key.public_key(),
-                    &password,
-                    &subkey.key.public_key(),
-                )
-                .map_err(|e| Error::Crypto(e.to_string()))?;
+                subkey.key.public_key(),
+                &password,
+                existing_binding,
+                expiry_duration,
+            )?;
 
             // Create new subkey with updated signature
             let mut new_sigs = vec![sig];
@@ -1057,7 +1018,7 @@ pub fn update_subkeys_expiry(
 /// # Arguments
 ///
 /// * `key_data` - The key data (with secret key, armored or binary)
-/// * `expiry_time` - New expiration time as `DateTime<Utc>`
+/// * `expiry_time` - New expiration time as `jiff::Timestamp`
 /// * `password` - Password to unlock the secret key
 ///
 /// # Returns
@@ -1075,17 +1036,17 @@ pub fn update_subkeys_expiry(
 ///
 /// ```no_run
 /// use wecanencrypt::{create_key_simple, update_primary_expiry};
-/// use chrono::{Utc, Duration};
+/// use jiff::{SignedDuration, Timestamp};
 ///
 /// let key = create_key_simple("password", &["Alice <alice@example.com>"]).unwrap();
 ///
 /// // Set primary key to expire in 2 years
-/// let new_expiry = Utc::now() + Duration::days(730);
+/// let new_expiry = Timestamp::now() + SignedDuration::from_hours(24 * 730);
 /// let updated = update_primary_expiry(&key.secret_key, new_expiry, "password").unwrap();
 /// ```
 pub fn update_primary_expiry(
     key_data: &[u8],
-    expiry_time: DateTime<Utc>,
+    expiry_time: jiff::Timestamp,
     password: &str,
 ) -> Result<Vec<u8>> {
     let mut rng = thread_rng();
@@ -1095,15 +1056,7 @@ pub fn update_primary_expiry(
     let primary_public = secret_key.primary_key.public_key();
 
     // Calculate the duration from key creation to expiry
-    let creation_systime: SystemTime = secret_key.primary_key.created_at().into();
-    let key_creation: DateTime<Utc> = creation_systime.into();
-    let duration = expiry_time.signed_duration_since(key_creation);
-    if duration.num_seconds() <= 0 {
-        return Err(Error::InvalidInput(
-            "Expiry time must be after key creation time".to_string(),
-        ));
-    }
-    let expiry_duration = pgp::types::Duration::from_secs(duration.num_seconds() as u32);
+    let expiry_duration = expiration_duration(secret_key.primary_key.created_at(), expiry_time)?;
 
     // Update direct key signatures (sigclass 0x1f) - GPG uses these for expiration
     let mut new_direct_signatures: Vec<pgp::packet::Signature> = Vec::new();

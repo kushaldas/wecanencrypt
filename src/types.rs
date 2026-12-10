@@ -6,7 +6,7 @@
 //! information, checking subkey availability, and rendering UID certification
 //! metadata.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use pgp::types::KeyVersion;
 use zeroize::Zeroizing;
 
@@ -355,9 +355,9 @@ pub struct SubkeyInfo {
     /// Full fingerprint as hex string
     pub fingerprint: String,
     /// When the subkey was created
-    pub creation_time: DateTime<Utc>,
+    pub creation_time: Timestamp,
     /// When the subkey expires (None if never)
-    pub expiration_time: Option<DateTime<Utc>>,
+    pub expiration_time: Option<Timestamp>,
     /// The purpose of this subkey
     pub key_type: KeyType,
     /// Whether this subkey has been revoked
@@ -387,15 +387,15 @@ pub struct KeyInfo {
     /// Whether this key contains secret key material
     pub is_secret: bool,
     /// When the key was created
-    pub creation_time: DateTime<Utc>,
+    pub creation_time: Timestamp,
     /// When the key expires (None if never)
-    pub expiration_time: Option<DateTime<Utc>>,
+    pub expiration_time: Option<Timestamp>,
     /// Whether the primary key can sign
     pub can_primary_sign: bool,
     /// Whether the key has been revoked
     pub is_revoked: bool,
     /// When the key was revoked (if revoked)
-    pub revocation_time: Option<DateTime<Utc>>,
+    pub revocation_time: Option<Timestamp>,
     /// Information about all subkeys
     pub subkeys: Vec<SubkeyInfo>,
     /// OpenPGP key packet version of the primary key (V4 per RFC 4880, V6 per RFC 9580).
@@ -433,13 +433,13 @@ pub struct KeySummary {
     /// All subkeys (plus the primary), with cached algorithm info.
     pub subkeys: Vec<SubkeySummary>,
     /// Creation time of the cert's primary key.
-    pub creation_time: Option<DateTime<Utc>>,
+    pub creation_time: Option<Timestamp>,
     /// Expiry from the primary key's self-signature (None = never).
-    pub expiration_time: Option<DateTime<Utc>>,
+    pub expiration_time: Option<Timestamp>,
     /// True if a primary-key revocation signature is present.
     pub is_revoked: bool,
     /// Time the primary key was revoked (if revoked).
-    pub revocation_time: Option<DateTime<Utc>>,
+    pub revocation_time: Option<Timestamp>,
 }
 
 /// One UID in a [`KeySummary`]. This is deliberately thinner than
@@ -556,7 +556,7 @@ pub struct UIDCertification {
     /// Type of certification: "generic", "persona", "casual", "positive"
     pub certification_type: String,
     /// Creation time of the certification signature
-    pub creation_time: Option<DateTime<Utc>>,
+    pub creation_time: Option<Timestamp>,
     /// Issuers of this certification as (type, value) pairs
     /// where type is "fingerprint" or "keyid"
     pub issuers: Vec<(String, String)>,
@@ -572,7 +572,7 @@ pub struct UserIDInfo {
     /// Whether this is the primary UID (per RFC 9580 Primary User ID subpacket)
     pub is_primary: bool,
     /// When the UID was revoked (from the revocation signature's creation time)
-    pub revocation_time: Option<DateTime<Utc>>,
+    pub revocation_time: Option<Timestamp>,
     /// Certifications on this UID by other keys
     pub certifications: Vec<UIDCertification>,
 }
@@ -585,9 +585,9 @@ pub struct AvailableSubkey {
     /// Short key ID (last 16 hex characters)
     pub key_id: String,
     /// When the subkey was created
-    pub creation_time: DateTime<Utc>,
+    pub creation_time: Timestamp,
     /// When the subkey expires (None if never)
-    pub expiration_time: Option<DateTime<Utc>>,
+    pub expiration_time: Option<Timestamp>,
     /// The purpose of this subkey
     pub key_type: KeyType,
     /// Algorithm name

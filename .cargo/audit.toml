@@ -1,0 +1,15 @@
+[advisories]
+ignore = [
+    # Timing variability. rPGP 0.22 uses crypto-bigint 0.5 through cx448
+    # and elliptic-curve 0.13. Remove when all paths resolve to >= 0.7.6.
+    "RUSTSEC-2026-0387",
+    # AVX-512 scalar multiplication bug. rPGP 0.22, ed25519-dalek 2,
+    # and x25519-dalek 2 require curve25519-dalek 4. Remove at >= 5.1.0.
+    "RUSTSEC-2026-0620",
+    # ML-DSA timing side channel. The draft-pqc feature enables rPGP 0.22's
+    # ml-dsa 0.0.4. Remove when rPGP supports ml-dsa >= 0.1.0-rc.3.
+    "RUSTSEC-2025-0144",
+    # Marvin RSA timing attack. rPGP 0.22 exposes rsa 0.9 keys to the SSH
+    # and card code. Remove when rPGP and this crate can use rsa >= 0.10.
+    "RUSTSEC-2023-0071",
+]

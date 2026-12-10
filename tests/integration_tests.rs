@@ -1452,7 +1452,7 @@ mod key_flag_policy {
 
         // Update the expiry - this creates a new self-sig that copies flags
         // from the existing sig (should preserve certify-only).
-        let exp = chrono::Utc::now() + chrono::Duration::days(365);
+        let exp = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(24 * 365);
         let updated =
             wecanencrypt::update_primary_expiry(&key.secret_key, exp, TEST_PASSWORD).unwrap();
 
@@ -2047,7 +2047,7 @@ mod merge_secret_dispatch {
         // Build a renewed cert whose binding sig on K2 is distinct
         // bytes from the original (update_subkeys_expiry regenerates
         // the subkey binding signature with a fresh creation time).
-        let future = chrono::Utc::now() + chrono::Duration::days(365);
+        let future = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(24 * 365);
         let renewed = wecanencrypt::update_subkeys_expiry(
             &key.secret_key,
             &[&victim_fp_hex],
@@ -2202,7 +2202,7 @@ mod merge_secret_dispatch {
             "poisoned UID must not start with a victim self-certification"
         );
 
-        let future = chrono::Utc::now() + chrono::Duration::days(365);
+        let future = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(24 * 365);
         let renewed = wecanencrypt::update_primary_expiry(&merged, future, TEST_PASSWORD).unwrap();
         let renewed_sec = parse_sec(&renewed);
 
@@ -2243,7 +2243,7 @@ mod merge_secret_dispatch {
             "poisoned public subkey must not start with a victim binding"
         );
 
-        let future = chrono::Utc::now() + chrono::Duration::days(365);
+        let future = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(24 * 365);
         let renewed = wecanencrypt::update_subkeys_expiry(
             &merged,
             &[&poisoned_fp_hex],
