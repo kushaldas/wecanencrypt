@@ -32,6 +32,10 @@ use wecanencrypt::{
     SshSignResult,
 };
 
+fn utc_date(timestamp: jiff::Timestamp) -> jiff::civil::Date {
+    jiff::tz::Offset::UTC.to_datetime(timestamp).date()
+}
+
 /// Base path for test files.
 fn test_files_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -53,7 +57,7 @@ fn read_file(path: &PathBuf) -> Vec<u8> {
 
 mod parse_key {
     use super::*;
-    use chrono::NaiveDate;
+    use jiff::civil::date;
 
     #[test]
     fn test_parse_keyring() {
@@ -78,31 +82,31 @@ mod parse_key {
         // Known values from Kushal's key (same as Python test)
         // etime = datetime.datetime(2020, 10, 16, 20, 53, 47)
         // ctime = datetime.datetime(2017, 10, 17, 20, 53, 47)
-        let expected_expiry = NaiveDate::from_ymd_opt(2020, 10, 16).unwrap();
-        let expected_creation = NaiveDate::from_ymd_opt(2017, 10, 17).unwrap();
+        let expected_expiry = date(2020, 10, 16);
+        let expected_creation = date(2017, 10, 17);
 
         let keypath = store_dir().join("pgp_keys.asc");
         let info = parse_key_file(&keypath, false).unwrap();
 
         // Verify expected expiration and creation times match Python test
-        assert_eq!(info.expiration_time.unwrap().date_naive(), expected_expiry);
-        assert_eq!(info.creation_time.date_naive(), expected_creation);
+        assert_eq!(utc_date(info.expiration_time.unwrap()), expected_expiry);
+        assert_eq!(utc_date(info.creation_time), expected_creation);
         assert!(info.can_primary_sign);
     }
 
     #[test]
     fn test_parse_key_bytes_kushal() {
         // Same date assertions as Python test
-        let expected_expiry = NaiveDate::from_ymd_opt(2020, 10, 16).unwrap();
-        let expected_creation = NaiveDate::from_ymd_opt(2017, 10, 17).unwrap();
+        let expected_expiry = date(2020, 10, 16);
+        let expected_creation = date(2017, 10, 17);
 
         let keypath = store_dir().join("pgp_keys.asc");
         let data = read_file(&keypath);
 
         let info = parse_key_bytes(&data, false).unwrap();
 
-        assert_eq!(info.expiration_time.unwrap().date_naive(), expected_expiry);
-        assert_eq!(info.creation_time.date_naive(), expected_creation);
+        assert_eq!(utc_date(info.expiration_time.unwrap()), expected_expiry);
+        assert_eq!(utc_date(info.creation_time), expected_creation);
     }
 
     #[test]
@@ -110,8 +114,8 @@ mod parse_key {
         // Same as Python test:
         // ctime = datetime.datetime(2017, 10, 17, 20, 53, 47)
         // etime = datetime.datetime(2027, 10, 15)
-        let expected_creation = NaiveDate::from_ymd_opt(2017, 10, 17).unwrap();
-        let expected_expiry = NaiveDate::from_ymd_opt(2027, 10, 15).unwrap();
+        let expected_creation = date(2017, 10, 17);
+        let expected_expiry = date(2027, 10, 15);
 
         let old_keypath = store_dir().join("pgp_keys.asc");
         let new_keypath = store_dir().join("kushal_updated_key.asc");
@@ -124,8 +128,8 @@ mod parse_key {
         let info = parse_key_bytes(&merged, false).unwrap();
 
         // Verify creation time unchanged, expiration updated
-        assert_eq!(info.creation_time.date_naive(), expected_creation);
-        assert_eq!(info.expiration_time.unwrap().date_naive(), expected_expiry);
+        assert_eq!(utc_date(info.creation_time), expected_creation);
+        assert_eq!(utc_date(info.expiration_time.unwrap()), expected_expiry);
     }
 
     #[test]
@@ -1045,7 +1049,7 @@ mod subkey_availability {
             "Key should have expiration time"
         );
         let exp = info.expiration_time.unwrap();
-        assert!(exp < chrono::Utc::now(), "Key should be expired");
+        assert!(exp < jiff::Timestamp::now(), "Key should be expired");
 
         // This is an expired key - all should be False
         assert!(
@@ -1086,7 +1090,7 @@ mod subkey_availability {
 
 mod expiry_updates {
     use super::*;
-    use chrono::{Duration, Utc};
+    use jiff::{SignedDuration, Timestamp};
     use wecanencrypt::{create_key_simple, update_primary_expiry, update_subkeys_expiry};
 
     const PASSWORD: &str = "test123";
@@ -1096,7 +1100,7 @@ mod expiry_updates {
         let key = create_key_simple(PASSWORD, &["Test <test@example.com>"]).unwrap();
 
         // Set expiry to 1 year from now
-        let new_expiry = Utc::now() + Duration::days(365);
+        let new_expiry = Timestamp::now() + SignedDuration::from_hours(24 * 365);
         let updated = update_primary_expiry(&key.secret_key, new_expiry, PASSWORD).unwrap();
 
         // Parse and verify
@@ -1108,7 +1112,7 @@ mod expiry_updates {
 
         let exp = info.expiration_time.unwrap();
         // Should be approximately 1 year from now (within a few seconds)
-        let diff = (exp - new_expiry).num_seconds().abs();
+        let diff = (exp - new_expiry).as_secs().abs();
         assert!(
             diff < 10,
             "Expiry time should be within 10 seconds of expected"
@@ -1130,7 +1134,7 @@ mod expiry_updates {
             .collect();
 
         // Set expiry to 6 months from now
-        let new_expiry = Utc::now() + Duration::days(180);
+        let new_expiry = Timestamp::now() + SignedDuration::from_hours(24 * 180);
         let updated =
             update_subkeys_expiry(&key.secret_key, &subkey_fps, new_expiry, PASSWORD).unwrap();
 

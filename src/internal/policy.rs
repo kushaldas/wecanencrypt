@@ -38,19 +38,6 @@ pub(crate) enum SigningKeyUsage {
     KeyMaintenance,
 }
 
-/// Check if a key has expired based on its creation time and validity period.
-pub(crate) fn is_key_expired(creation_time: SystemTime, validity_seconds: Option<u64>) -> bool {
-    if let Some(validity) = validity_seconds {
-        if validity == 0 {
-            return false; // No expiration
-        }
-        let expiration = creation_time + std::time::Duration::from_secs(validity);
-        expiration < SystemTime::now()
-    } else {
-        false // No expiration set
-    }
-}
-
 /// Shared core: does any `SubkeyRevocation` packet on `signatures`
 /// cryptographically verify as a binding-revocation signed by `primary`
 /// over `subkey_key`?
@@ -158,20 +145,15 @@ fn subkey_binding_expiration_from_creation(
     binding: &Signature,
     creation_time: SystemTime,
 ) -> Option<SystemTime> {
-    binding.key_expiration_time().and_then(|validity| {
-        if validity.as_secs() == 0 {
-            None
-        } else {
-            Some(creation_time + validity.into())
-        }
-    })
+    binding
+        .key_expiration_time()
+        .and_then(|v| v.as_secs())
+        .map(|s| creation_time + std::time::Duration::from_secs(s.into()))
 }
 
 fn subkey_binding_is_expired_from_creation(binding: &Signature, creation_time: SystemTime) -> bool {
-    binding
-        .key_expiration_time()
-        .map(|validity| is_key_expired(creation_time, Some(validity.as_secs() as u64)))
-        .unwrap_or(false)
+    subkey_binding_expiration_from_creation(binding, creation_time)
+        .is_some_and(|expiry| expiry < SystemTime::now())
 }
 
 /// Return the most recent verified binding only if the subkey is usable
@@ -355,7 +337,7 @@ pub(crate) fn primary_expiration_from_details(
     details: &pgp::composed::SignedKeyDetails,
 ) -> Option<SystemTime> {
     let mut newest_created: Option<SystemTime> = None;
-    let mut newest_expiration = None;
+    let mut newest_validity = None;
 
     for user in &details.users {
         // Only consider self-signatures (certifications), not third-party sigs.
@@ -376,18 +358,20 @@ pub(crate) fn primary_expiration_from_details(
                 let is_newer = match (&newest_created, &sig_created) {
                     (Some(prev), Some(cur)) => cur > prev,
                     (None, Some(_)) => true,
-                    (None, None) => newest_expiration.is_none(),
+                    (None, None) => newest_validity.is_none(),
                     _ => false,
                 };
                 if is_newer {
                     newest_created = sig_created;
-                    newest_expiration = Some(creation_time + validity.into());
+                    newest_validity = Some(validity);
                 }
             }
         }
     }
 
-    newest_expiration
+    newest_validity
+        .and_then(|v| v.as_secs())
+        .map(|s| creation_time + std::time::Duration::from_secs(s.into()))
 }
 
 /// Validate whether the primary of a public key may be used for a

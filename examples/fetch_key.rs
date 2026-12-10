@@ -33,11 +33,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Key ID:       {}", info.key_id);
     println!(
         "Created:      {}",
-        info.creation_time.format("%Y-%m-%d %H:%M:%S UTC")
+        info.creation_time.strftime("%Y-%m-%d %H:%M:%S UTC")
     );
 
     if let Some(exp) = info.expiration_time {
-        println!("Expires:      {}", exp.format("%Y-%m-%d %H:%M:%S UTC"));
+        println!("Expires:      {}", exp.strftime("%Y-%m-%d %H:%M:%S UTC"));
     } else {
         println!("Expires:      Never");
     }

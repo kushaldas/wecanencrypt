@@ -578,7 +578,7 @@ fn ssh_raw_sign_with_params(
             use rsa::signature::{hazmat::PrehashSigner, SignatureEncoding};
 
             // Get d, p, q, u from the secret key (all zeroized on drop)
-            let (d_bytes, p_bytes, q_bytes, u_bytes) = rsa_sk.to_bytes();
+            let (d_bytes, p_bytes, q_bytes, u_bytes) = rsa_sk.to_bytes()?;
             let d_bytes = Zeroizing::new(d_bytes);
             let p_bytes = Zeroizing::new(p_bytes);
             let q_bytes = Zeroizing::new(q_bytes);
@@ -611,14 +611,14 @@ fn ssh_raw_sign_with_params(
             // Use the explicitly provided hash algorithm
             let sig_bytes = match hash_alg {
                 SshHashAlgorithm::Sha256 => {
-                    let signer = RsaSigningKey::<sha2::Sha256>::new(private_key);
+                    let signer = RsaSigningKey::<rsa::sha2::Sha256>::new(private_key);
                     signer
                         .sign_prehash(data)
                         .map_err(|e| Error::Crypto(format!("RSA signing failed: {}", e)))?
                         .to_vec()
                 }
                 SshHashAlgorithm::Sha512 => {
-                    let signer = RsaSigningKey::<sha2::Sha512>::new(private_key);
+                    let signer = RsaSigningKey::<rsa::sha2::Sha512>::new(private_key);
                     signer
                         .sign_prehash(data)
                         .map_err(|e| Error::Crypto(format!("RSA signing failed: {}", e)))?

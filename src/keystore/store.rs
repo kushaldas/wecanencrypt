@@ -177,10 +177,10 @@ impl KeyStore {
         // time means `list_keys_summary` / `get_key_summary` never have
         // to re-parse the blob.
         let cert_created_at =
-            system_time_to_datetime(public_key.primary_key.created_at().into()).to_rfc3339();
+            system_time_to_datetime(public_key.primary_key.created_at().into()).to_string();
         let expiration_time = get_key_expiration(&public_key)
             .map(system_time_to_datetime)
-            .map(|dt| dt.to_rfc3339());
+            .map(|dt| dt.to_string());
         // Only count a revocation if it cryptographically verifies against
         // the primary key. rpgp parses KeyRevocation packets unverified, so
         // treating their presence as revocation would accept forged packets.
@@ -188,7 +188,7 @@ impl KeyStore {
         let is_revoked = revocation_sig.is_some();
         let revocation_time = revocation_sig.and_then(|sig| sig.created()).map(|ts| {
             let st: std::time::SystemTime = ts.into();
-            system_time_to_datetime(st).to_rfc3339()
+            system_time_to_datetime(st).to_string()
         });
 
         // Store the key. Use an UPSERT (in-place UPDATE on conflict) rather
@@ -1362,14 +1362,12 @@ impl KeyStore {
     }
 }
 
-/// Parse an RFC 3339 timestamp string into a UTC `DateTime`. Returns
+/// Parse an RFC 3339 timestamp string into a UTC timestamp. Returns
 /// `None` on parse failure - v4-backfilled rows should always produce
 /// valid timestamps, but a defensive None keeps one bad cache entry
 /// from corrupting the whole list.
-fn parse_rfc3339_utc(s: String) -> Option<chrono::DateTime<chrono::Utc>> {
-    chrono::DateTime::parse_from_rfc3339(&s)
-        .ok()
-        .map(|dt| dt.with_timezone(&chrono::Utc))
+fn parse_rfc3339_utc(s: String) -> Option<jiff::Timestamp> {
+    s.parse().ok()
 }
 
 /// A card-key association stored in the keystore.
@@ -1942,6 +1940,15 @@ pub fn verify_file_detached_from_store(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_legacy_cached_timestamp() {
+        let expected = "2020-10-16T12:34:56Z".parse::<jiff::Timestamp>().unwrap();
+        assert_eq!(
+            parse_rfc3339_utc("2020-10-16T12:34:56+00:00".into()),
+            Some(expected)
+        );
+    }
 
     #[test]
     fn test_extract_uid_email() {

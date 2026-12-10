@@ -324,11 +324,11 @@ fn backfill_v4(conn: &Connection) -> rusqlite::Result<()> {
 
         // Primary key: creation + expiration + revocation.
         let cert_created_at =
-            system_time_to_datetime(public_key.primary_key.created_at().into()).to_rfc3339();
+            system_time_to_datetime(public_key.primary_key.created_at().into()).to_string();
 
         let expiration_time = get_key_expiration(&public_key)
             .map(system_time_to_datetime)
-            .map(|dt| dt.to_rfc3339());
+            .map(|dt| dt.to_string());
 
         // Verify the revocation signature cryptographically - rpgp parses
         // KeyRevocation packets into `revocation_signatures` without
@@ -338,7 +338,7 @@ fn backfill_v4(conn: &Connection) -> rusqlite::Result<()> {
         let is_revoked = revocation_sig.is_some();
         let revocation_time = revocation_sig.and_then(|sig| sig.created()).map(|ts| {
             let st: std::time::SystemTime = ts.into();
-            system_time_to_datetime(st).to_rfc3339()
+            system_time_to_datetime(st).to_string()
         });
 
         conn.execute(

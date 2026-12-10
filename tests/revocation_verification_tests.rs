@@ -150,7 +150,7 @@ fn subkey_binding_with_zero_expiration(
         .unwrap(),
         Subpacket::regular(SubpacketData::KeyFlags(flags)).unwrap(),
         Subpacket::regular(SubpacketData::KeyExpirationTime(
-            pgp::types::Duration::from_secs(0),
+            pgp::types::ExpirationDuration::NoExpiration,
         ))
         .unwrap(),
     ];

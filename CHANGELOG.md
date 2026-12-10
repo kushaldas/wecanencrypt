@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-10
+
+### Breaking changes
+
+- Key creation, expiry updates, parsed key metadata, and keystore records now use
+  `jiff::Timestamp` in place of `chrono::DateTime<Utc>`. Pass
+  `jiff::Timestamp::now()` for the current time or parse an RFC 3339 string.
+  Existing keystore timestamps remain readable.
+
+### Changed
+
+- Update rPGP to 0.22 and rusqlite to 0.43.
+
 ## [0.17.0] - 2026-11-07
 
 ### Changed

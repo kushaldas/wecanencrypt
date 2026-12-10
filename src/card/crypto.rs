@@ -308,7 +308,8 @@ fn log_card_sign_diag(
     if !log::log_enabled!(target: "wecanencrypt::card::sign", log::Level::Debug) {
         return;
     }
-    use sha2::{Digest, Sha256};
+    use digest::Digest;
+    use sha2::Sha256;
     let data_sha256 = Sha256::digest(data);
     let head = &data[..data.len().min(48)];
     let tail = if data.len() > 48 {
@@ -338,10 +339,8 @@ fn compute_signature_hash(
     config: &SignatureConfig,
     hash_alg: HashAlgorithm,
 ) -> Result<Vec<u8>> {
-    use digest::DynDigest;
-
     // Create hasher
-    let mut hasher: Box<dyn DynDigest + Send> = hash_alg
+    let mut hasher = hash_alg
         .new_hasher()
         .map_err(|e| Error::Crypto(e.to_string()))?;
 
@@ -1093,7 +1092,7 @@ pub fn update_primary_expiry_on_card(
     pin: &[u8],
     ident: Option<&str>,
 ) -> Result<Vec<u8>> {
-    use pgp::types::{Duration as PgpDuration, KeyDetails, Tag};
+    use pgp::types::{ExpirationDuration, KeyDetails, Tag};
 
     let public_key = parse_public_key(certdata)?;
     let card_signer = get_primary_key_for_card_signing(&public_key, pin, ident)?;
@@ -1105,8 +1104,11 @@ pub fn update_primary_expiry_on_card(
     // Calculate seconds from key creation to (now + expirytime)
     let creation_secs: u64 = key_creation.as_secs() as u64;
     let now_secs: u64 = now_ts.as_secs() as u64;
-    let expiry_secs = now_secs.saturating_sub(creation_secs) + expirytime;
-    let expiry_duration = PgpDuration::from_secs(expiry_secs as u32);
+    let expiry_secs = now_secs
+        .saturating_sub(creation_secs)
+        .saturating_add(expirytime);
+    let expiry_duration = ExpirationDuration::try_from(std::time::Duration::from_secs(expiry_secs))
+        .map_err(|e| Error::InvalidInput(e.to_string()))?;
 
     let password = pgp::types::Password::from(""); // Not used for card signing
 
@@ -1327,7 +1329,7 @@ pub fn update_subkeys_expiry_on_card(
     pin: &[u8],
     ident: Option<&str>,
 ) -> Result<Vec<u8>> {
-    use pgp::types::{Duration as PgpDuration, KeyDetails};
+    use pgp::types::{ExpirationDuration, KeyDetails};
 
     let public_key = parse_public_key(certdata)?;
     let card_signer = get_primary_key_for_card_signing(&public_key, pin, ident)?;
@@ -1354,8 +1356,12 @@ pub fn update_subkeys_expiry_on_card(
         if should_update {
             // Calculate duration from subkey creation to (now + expirytime)
             let creation_secs: u64 = subkey.key.created_at().as_secs() as u64;
-            let expiry_secs = now_secs.saturating_sub(creation_secs) + expirytime;
-            let expiry_duration = PgpDuration::from_secs(expiry_secs as u32);
+            let expiry_secs = now_secs
+                .saturating_sub(creation_secs)
+                .saturating_add(expirytime);
+            let expiry_duration =
+                ExpirationDuration::try_from(std::time::Duration::from_secs(expiry_secs))
+                    .map_err(|e| Error::InvalidInput(e.to_string()))?;
 
             // Find the existing binding signature to clone
             let existing_binding_sig = subkey
