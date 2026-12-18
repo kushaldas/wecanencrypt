@@ -10,6 +10,7 @@
 //! example P-384 uses SHA-384 and Ed25519 uses SHA-256. Detached signatures can
 //! opt into a specific hash with [`sign_bytes_detached_with_hash`].
 
+use std::borrow::Cow;
 use std::io::Cursor;
 use std::path::Path;
 
@@ -194,18 +195,64 @@ pub fn sign_bytes_with_primary_key(
     sign_bytes_internal(secret_key, data, password, false, true)
 }
 
+/// Decode cleartext before signing, borrowing UTF-8 input without copying.
+///
+/// Only a leading byte order mark selects UTF-16. Guessing from NUL bytes
+/// could change valid UTF-8, and lossy conversion would sign different text.
+pub(crate) fn decode_cleartext(data: &[u8]) -> Result<Cow<'_, str>> {
+    let (bytes, little_endian) = match data {
+        // Check the longer marks first because UTF-32LE starts with FF FE too.
+        [0xff, 0xfe, 0, 0, ..] | [0, 0, 0xfe, 0xff, ..] => {
+            return Err(Error::InvalidInput(
+                "UTF-32 cleartext is unsupported".into(),
+            ));
+        }
+        [0xff, 0xfe, rest @ ..] => (rest, true),
+        [0xfe, 0xff, rest @ ..] => (rest, false),
+        _ => {
+            let bytes = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(data);
+            return std::str::from_utf8(bytes)
+                .map(Cow::Borrowed)
+                .map_err(|e| Error::InvalidInput(format!("invalid UTF-8 cleartext: {e}")));
+        }
+    };
+
+    let (pairs, remainder) = bytes.as_chunks::<2>();
+    if !remainder.is_empty() {
+        return Err(Error::InvalidInput("incomplete UTF-16 code unit".into()));
+    }
+    let units = pairs.iter().map(|&pair| {
+        if little_endian {
+            u16::from_le_bytes(pair)
+        } else {
+            u16::from_be_bytes(pair)
+        }
+    });
+    char::decode_utf16(units)
+        .collect::<std::result::Result<String, _>>()
+        .map(Cow::Owned)
+        .map_err(|e| Error::InvalidInput(format!("invalid UTF-16 cleartext: {e}")))
+}
+
 /// Sign bytes with a cleartext signature.
 ///
 /// Creates a cleartext signed message where the original text remains
 /// human-readable with the signature appended. Useful for email and text files.
+/// Accepts UTF-8 or UTF-16LE/BE with a byte order mark (BOM). The signed
+/// text is UTF-8 with the leading BOM removed. Use [`sign_bytes_detached`]
+/// to sign the exact input bytes.
 ///
 /// # Arguments
 /// * `secret_key` - The signer's secret key (armored or binary)
-/// * `data` - The data to sign (should be text)
+/// * `data` - UTF-8 text or BOM-marked UTF-16 text
 /// * `password` - Password to unlock the secret key
 ///
 /// # Returns
 /// The cleartext signed message (text remains visible).
+///
+/// # Errors
+/// Returns [`Error::InvalidInput`] for malformed text or a UTF-32 BOM.
+/// Key parsing, signing authorization, and signing failures also return errors.
 ///
 /// # Example
 ///
@@ -234,8 +281,12 @@ pub fn sign_bytes_cleartext(secret_key: &[u8], data: &[u8], password: &str) -> R
 ///
 /// # Arguments
 /// * `secret_key` - The signer's secret key (armored or binary)
-/// * `data` - The data to sign (should be text)
+/// * `data` - UTF-8 text or BOM-marked UTF-16 text
 /// * `password` - Password to unlock the secret key
+///
+/// # Errors
+/// Returns the same errors as [`sign_bytes_cleartext`] and fails if the
+/// primary key cannot sign data.
 ///
 /// # Example
 /// ```no_run
@@ -526,9 +577,13 @@ pub fn sign_file(
 ///
 /// # Arguments
 /// * `secret_key` - The signer's secret key
-/// * `input` - Path to the file to sign (should be text)
+/// * `input` - Path to a UTF-8 or BOM-marked UTF-16 file
 /// * `output` - Path to write the signed file
 /// * `password` - Password to unlock the secret key
+///
+/// # Errors
+/// Returns I/O errors or errors from [`sign_bytes_cleartext`]. The output
+/// file is only opened after decoding and signing succeed.
 ///
 /// # Example
 /// ```no_run
@@ -609,7 +664,7 @@ fn sign_bytes_internal(
     }
 
     if cleartext {
-        let text = String::from_utf8_lossy(data);
+        let text = decode_cleartext(data)?;
         let csf = if let Some(subkey) = signing_subkey {
             CleartextSignedMessage::sign(&mut rng, &text, &subkey.key, &password_obj)
                 .map_err(|e| Error::Crypto(e.to_string()))?

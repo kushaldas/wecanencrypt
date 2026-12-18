@@ -49,6 +49,19 @@ let decrypted = decrypt_bytes(&key.secret_key, &encrypted, "passphrase")?;
 assert_eq!(decrypted, plaintext);
 ```
 
+## Cleartext signing on Windows
+
+Windows PowerShell 5.1 writes UTF-16LE with a byte order mark (BOM) when
+you redirect text with `>`. You can pass these files directly to
+`sign_file_cleartext`, or pass their bytes to `sign_bytes_cleartext` or
+`card::sign_text_cleartext_on_card`.
+
+Cleartext signing accepts UTF-8 with or without a BOM and UTF-16LE or
+UTF-16BE with a BOM. It removes the leading BOM and signs the text as
+UTF-8. Malformed input and UTF-32 BOMs return `Error::InvalidInput`.
+Use a detached signature to preserve the original bytes, including the
+encoding and line endings.
+
 ## V4 and V6 Encryption
 
 The default `encrypt_bytes` and `encrypt_bytes_to_multiple` helpers inspect the

@@ -10,6 +10,20 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  windows-signing:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      # The file test invokes powershell.exe to reproduce 5.1 redirection.
+      # The card validation test runs without a reader or a PIN.
+      - name: Test PowerShell cleartext and Git commit and tag payloads
+        run: cargo test --locked --no-default-features --features card --test signing_encoding
+
   test:
     runs-on: ubuntu-latest
 
@@ -69,6 +83,10 @@ jobs:
 
       - name: Run card tests
         run: cargo test --features card --test card_tests -- --ignored --test-threads=1
+
+      # The virtual reader requires the PC/SC transport for actual signing.
+      - name: Verify PowerShell cleartext signed by the virtual card
+        run: cargo test --locked --features card-pcsc --test card_tests -- --ignored --exact card_tests::test_sign_bytes_cv25519
 
       - name: Run card reset test
         run: cargo test --features card --test card_reset_test -- --ignored --test-threads=1
