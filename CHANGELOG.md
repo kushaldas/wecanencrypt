@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.1] - 2026-12-19
+
+### Fixed
+
+- Software and smartcard cleartext signing now decode BOM-marked UTF-16LE
+  and UTF-16BE, including files created by Windows PowerShell 5.1. The
+  signed text uses UTF-8 without a leading byte order mark. Malformed
+  text and UTF-32 BOMs return `Error::InvalidInput`.
+
 ## [0.18.0] - 2026-12-10
 
 ### Breaking changes

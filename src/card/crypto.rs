@@ -1923,8 +1923,13 @@ pub fn sign_and_encrypt_to_multiple_on_card_with_hidden(
 /// (CRLF-line-ending) text; the resulting armored output is byte-for-byte
 /// the shape `gpg --clearsign` would produce.
 ///
-/// `text` is treated as UTF-8 with lossy conversion (matching the software
-/// path); pass actual text content, not arbitrary binary.
+/// Accepts UTF-8 or BOM-marked UTF-16LE/BE. The signed text is UTF-8 with
+/// the leading byte order mark removed. Use [`sign_bytes_detached_on_card`]
+/// to sign the exact input bytes.
+///
+/// # Errors
+/// Returns [`Error::InvalidInput`] for malformed text or a UTF-32 BOM before
+/// accessing the card. Certificate, card, and signing failures also return errors.
 ///
 /// # Example
 ///
@@ -1946,13 +1951,13 @@ pub fn sign_text_cleartext_on_card(
     pin: &[u8],
     ident: Option<&str>,
 ) -> Result<Vec<u8>> {
+    let text_str = crate::sign::decode_cleartext(text)?;
     let public_key = parse_public_key(signer_public_key)?;
     let card_signing_key =
         get_card_signing_key(&public_key, pin, ident, SigningKeyUsage::DataSignature)?;
 
     let mut rng = thread_rng();
     let empty_pwd: Password = "".into();
-    let text_str = String::from_utf8_lossy(text);
 
     let csm = CleartextSignedMessage::sign(&mut rng, &text_str, &card_signing_key, &empty_pwd)
         .map_err(|e| Error::Crypto(e.to_string()))?;
