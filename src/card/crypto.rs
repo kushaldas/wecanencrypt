@@ -1923,13 +1923,12 @@ pub fn sign_and_encrypt_to_multiple_on_card_with_hidden(
 /// (CRLF-line-ending) text; the resulting armored output is byte-for-byte
 /// the shape `gpg --clearsign` would produce.
 ///
-/// Accepts UTF-8 or BOM-marked UTF-16LE/BE. The signed text is UTF-8 with
-/// the leading byte order mark removed. Use [`sign_bytes_detached_on_card`]
-/// to sign the exact input bytes.
+/// Accepts UTF-8 and removes one optional leading byte order mark.
+/// Use [`sign_bytes_detached_on_card`] to sign the exact input bytes.
 ///
 /// # Errors
-/// Returns [`Error::InvalidInput`] for malformed text or a UTF-32 BOM before
-/// accessing the card. Certificate, card, and signing failures also return errors.
+/// Returns [`Error::InvalidInput`] before accessing the card if the input is
+/// not valid UTF-8. Certificate, card, and signing failures also return errors.
 ///
 /// # Example
 ///
@@ -1951,7 +1950,7 @@ pub fn sign_text_cleartext_on_card(
     pin: &[u8],
     ident: Option<&str>,
 ) -> Result<Vec<u8>> {
-    let text_str = crate::sign::decode_cleartext(text)?;
+    let text = crate::sign::validate_cleartext(text)?;
     let public_key = parse_public_key(signer_public_key)?;
     let card_signing_key =
         get_card_signing_key(&public_key, pin, ident, SigningKeyUsage::DataSignature)?;
@@ -1959,7 +1958,7 @@ pub fn sign_text_cleartext_on_card(
     let mut rng = thread_rng();
     let empty_pwd: Password = "".into();
 
-    let csm = CleartextSignedMessage::sign(&mut rng, &text_str, &card_signing_key, &empty_pwd)
+    let csm = CleartextSignedMessage::sign(&mut rng, text, &card_signing_key, &empty_pwd)
         .map_err(|e| Error::Crypto(e.to_string()))?;
 
     csm.to_armored_string(None.into())
