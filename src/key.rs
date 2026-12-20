@@ -23,7 +23,7 @@ use zeroize::Zeroizing;
 
 use crate::error::{Error, Result};
 use crate::internal::{
-    binding_hash_allowed, extract_uid_email, fingerprint_to_hex,
+    authoritative_direct_signature, binding_hash_allowed, extract_uid_email, fingerprint_to_hex,
     most_recent_verified_subkey_binding, parse_key, parse_public_key, parse_secret_key,
     public_key_to_armored, secret_key_to_bytes, validate_secret_signing_usage, SigningKeyUsage,
 };
@@ -1077,85 +1077,80 @@ pub fn update_primary_expiry(
     // Calculate the duration from key creation to expiry
     let expiry_duration = expiration_duration(secret_key.primary_key.created_at(), expiry_time)?;
 
-    // Update direct key signatures (sigclass 0x1f) - GPG uses these for expiration
-    let mut new_direct_signatures: Vec<pgp::packet::Signature> = Vec::new();
-    for existing_sig in &secret_key.details.direct_signatures {
-        // Only update direct key signatures (0x1f), not revocations
-        if existing_sig.typ() == Some(SignatureType::Key) {
-            if !is_verified_self_primary_signature(existing_sig, primary_public) {
-                new_direct_signatures.push(existing_sig.clone());
-                continue;
-            }
+    // Preserve historical direct-key signatures (sigclass 0x1f) so pre-renewal
+    // documents still verify against the metadata active at signing time, and
+    // append a renewal derived from the newest authoritative self-signature.
+    let mut new_direct_signatures = secret_key.details.direct_signatures.clone();
+    let now = Timestamp::now();
+    if let Some(existing_sig) =
+        authoritative_direct_signature(primary_public, &secret_key.details, now)
+    {
+        let existing_config = existing_sig.config().ok_or_else(|| {
+            Error::Crypto("Cannot read existing direct signature config".to_string())
+        })?;
 
-            // Preserve existing subpackets, updating only creation time and expiry
-            let existing_config = existing_sig.config().ok_or_else(|| {
-                Error::Crypto("Cannot read existing direct signature config".to_string())
-            })?;
+        let mut new_hashed_subpackets: Vec<Subpacket> = Vec::new();
+        let mut has_creation_time = false;
+        let mut has_expiry_time = false;
 
-            let mut new_hashed_subpackets: Vec<Subpacket> = Vec::new();
-            let mut has_creation_time = false;
-            let mut has_expiry_time = false;
-
-            for subpacket in existing_config.hashed_subpackets() {
-                match &subpacket.data {
-                    SubpacketData::SignatureCreationTime(_) => {
-                        new_hashed_subpackets.push(
-                            Subpacket::regular(SubpacketData::SignatureCreationTime(
-                                Timestamp::now(),
-                            ))
+        for subpacket in existing_config.hashed_subpackets() {
+            match &subpacket.data {
+                SubpacketData::SignatureCreationTime(_) => {
+                    new_hashed_subpackets.push(
+                        Subpacket::regular(SubpacketData::SignatureCreationTime(now))
                             .map_err(|e| Error::Crypto(e.to_string()))?,
-                        );
-                        has_creation_time = true;
-                    }
-                    SubpacketData::KeyExpirationTime(_) => {
-                        new_hashed_subpackets.push(
-                            Subpacket::regular(SubpacketData::KeyExpirationTime(expiry_duration))
-                                .map_err(|e| Error::Crypto(e.to_string()))?,
-                        );
-                        has_expiry_time = true;
-                    }
-                    _ => {
-                        new_hashed_subpackets.push(subpacket.clone());
-                    }
+                    );
+                    has_creation_time = true;
+                }
+                SubpacketData::KeyExpirationTime(_) => {
+                    new_hashed_subpackets.push(
+                        Subpacket::regular(SubpacketData::KeyExpirationTime(expiry_duration))
+                            .map_err(|e| Error::Crypto(e.to_string()))?,
+                    );
+                    has_expiry_time = true;
+                }
+                SubpacketData::SignatureExpirationTime(_) => {
+                    // Drop any prior signature-expiration limit so the renewed
+                    // direct-key signature stays live for the new key expiry.
+                }
+                _ => {
+                    new_hashed_subpackets.push(subpacket.clone());
                 }
             }
-
-            if !has_creation_time {
-                new_hashed_subpackets.push(
-                    Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now()))
-                        .map_err(|e| Error::Crypto(e.to_string()))?,
-                );
-            }
-
-            if !has_expiry_time {
-                new_hashed_subpackets.push(
-                    Subpacket::regular(SubpacketData::KeyExpirationTime(expiry_duration))
-                        .map_err(|e| Error::Crypto(e.to_string()))?,
-                );
-            }
-
-            let new_unhashed_subpackets: Vec<Subpacket> =
-                existing_config.unhashed_subpackets().cloned().collect();
-
-            let mut config =
-                SignatureConfig::from_key(&mut rng, &secret_key.primary_key, SignatureType::Key)
-                    .map_err(|e| Error::Crypto(e.to_string()))?;
-            config.hashed_subpackets = new_hashed_subpackets;
-            config.unhashed_subpackets = new_unhashed_subpackets;
-
-            let sig = config
-                .sign_key(
-                    &secret_key.primary_key,
-                    &password,
-                    &secret_key.primary_key.public_key(),
-                )
-                .map_err(|e| Error::Crypto(e.to_string()))?;
-
-            new_direct_signatures.push(sig);
-        } else {
-            // Keep revocation signatures unchanged
-            new_direct_signatures.push(existing_sig.clone());
         }
+
+        if !has_creation_time {
+            new_hashed_subpackets.push(
+                Subpacket::regular(SubpacketData::SignatureCreationTime(now))
+                    .map_err(|e| Error::Crypto(e.to_string()))?,
+            );
+        }
+
+        if !has_expiry_time {
+            new_hashed_subpackets.push(
+                Subpacket::regular(SubpacketData::KeyExpirationTime(expiry_duration))
+                    .map_err(|e| Error::Crypto(e.to_string()))?,
+            );
+        }
+
+        let new_unhashed_subpackets: Vec<Subpacket> =
+            existing_config.unhashed_subpackets().cloned().collect();
+
+        let mut config =
+            SignatureConfig::from_key(&mut rng, &secret_key.primary_key, SignatureType::Key)
+                .map_err(|e| Error::Crypto(e.to_string()))?;
+        config.hashed_subpackets = new_hashed_subpackets;
+        config.unhashed_subpackets = new_unhashed_subpackets;
+
+        let sig = config
+            .sign_key(
+                &secret_key.primary_key,
+                &password,
+                secret_key.primary_key.public_key(),
+            )
+            .map_err(|e| Error::Crypto(e.to_string()))?;
+
+        new_direct_signatures.push(sig);
     }
 
     // Create new self-certification signatures for each user ID

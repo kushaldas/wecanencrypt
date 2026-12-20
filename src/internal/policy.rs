@@ -282,6 +282,25 @@ fn verified_direct_signature<'a>(
         .max_by_key(|sig| sig.created())
 }
 
+/// Select the newest verified direct-key self-signature to renew:
+/// prefer a signature live at `at`; if all have expired, fall back
+/// to the newest verified direct-key self-signature overall so
+/// owner-authorized renewal can re-sign an expired certificate.
+pub(crate) fn authoritative_direct_signature<'a>(
+    primary: &pgp::packet::PublicKey,
+    details: &'a pgp::composed::SignedKeyDetails,
+    at: Timestamp,
+) -> Option<&'a Signature> {
+    verified_direct_signature(primary, details, at).or_else(|| {
+        details
+            .direct_signatures
+            .iter()
+            .filter(|sig| sig.typ() == Some(SignatureType::Key))
+            .filter(|sig| sig.verify_key(primary).is_ok())
+            .max_by_key(|sig| sig.created())
+    })
+}
+
 /// A V6 certificate requires a valid direct-key self-signature, even when
 /// the operation uses a subkey. V4 certificates can rely on UID bindings.
 pub(crate) fn validate_direct_signature(
@@ -467,8 +486,8 @@ pub(crate) fn validate_public_signing_usage(
         return Err(Error::KeyRevoked);
     }
 
-    validate_direct_signature(&key.primary_key, &key.details)?;
     if matches!(usage, SigningKeyUsage::DataSignature) {
+        validate_direct_signature(&key.primary_key, &key.details)?;
         if let Some(exp) = primary_expiration_from_details(&key.primary_key, &key.details) {
             if exp < SystemTime::now() {
                 return Err(Error::KeyExpired);
@@ -489,8 +508,8 @@ pub(crate) fn validate_secret_signing_usage(
         return Err(Error::KeyRevoked);
     }
 
-    validate_direct_signature(key.primary_key.public_key(), &key.details)?;
     if matches!(usage, SigningKeyUsage::DataSignature) {
+        validate_direct_signature(key.primary_key.public_key(), &key.details)?;
         if let Some(exp) =
             primary_expiration_from_details(key.primary_key.public_key(), &key.details)
         {
