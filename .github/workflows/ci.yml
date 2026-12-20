@@ -85,7 +85,7 @@ jobs:
         run: cargo test --features card --test card_tests -- --ignored --test-threads=1
 
       # The virtual reader requires the PC/SC transport for actual signing.
-      - name: Verify PowerShell cleartext signed by the virtual card
+      - name: Check UTF-16 rejection and UTF-8 signing on the virtual card
         run: cargo test --locked --features card-pcsc --test card_tests -- --ignored --exact card_tests::test_sign_bytes_cv25519
 
       - name: Run card reset test

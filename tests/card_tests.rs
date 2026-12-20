@@ -917,7 +917,7 @@ mod card_tests {
 
     // ==================== Basic Signing Tests ====================
 
-    /// Verify both detached data and Windows PowerShell cleartext on the same card.
+    /// Verify detached data and UTF-8 cleartext, and reject UTF-16 on the same card.
     #[test]
     #[ignore = "requires physical smart card"]
     fn test_sign_bytes_cv25519() {
@@ -951,15 +951,17 @@ mod card_tests {
         assert!(is_valid, "Signature verification failed");
         println!("Signature verified successfully!");
 
-        // Windows PowerShell writes a UTF-16LE BOM and a final CRLF. Check
-        // the verified text because signing a lossy conversion also verifies.
-        let signed = sign_text_cleartext_on_card(
+        // Windows PowerShell 5.1 output must be converted by the caller.
+        let result = sign_text_cleartext_on_card(
             b"\xff\xfeh\0e\0l\0l\0o\0\r\0\n\0",
             &public_key,
             USER_PIN,
             CARD_IDENT(),
-        )
-        .expect("Failed to sign UTF-16LE text on card");
+        );
+        assert!(matches!(result, Err(wecanencrypt::Error::InvalidInput(_))));
+
+        let signed = sign_text_cleartext_on_card(b"hello\r\n", &public_key, USER_PIN, CARD_IDENT())
+            .expect("Failed to sign UTF-8 text on card");
         let text = wecanencrypt::verify_and_extract_bytes(&public_key, &signed)
             .expect("Failed to verify card cleartext signature");
         assert_eq!(text, b"hello\n");

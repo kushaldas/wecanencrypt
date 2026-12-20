@@ -29,9 +29,9 @@ fn signing_key() -> Result<GeneratedKey> {
     )
 }
 
-/// Exercise the file API with real Windows PowerShell redirection on Windows.
+/// Reject real Windows PowerShell 5.1 output without creating a signed file.
 #[test]
-fn powershell_file_signs_as_hello() -> Result<()> {
+fn powershell_file_requires_explicit_utf8_conversion() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let input = dir.path().join("hello.txt");
     let output = dir.path().join("hello.txt.asc");
@@ -55,6 +55,14 @@ fn powershell_file_signs_as_hello() -> Result<()> {
     fs::write(&input, POWERSHELL_HELLO)?;
 
     let key = signing_key()?;
+    let result = sign_file_cleartext(&key.secret_key, &input, &output, "");
+    assert!(matches!(result, Err(Error::InvalidInput(ref message))
+        if message.contains("UTF-8") && message.contains("detached")));
+    assert!(!output.try_exists()?);
+    assert_eq!(fs::read(&input)?, POWERSHELL_HELLO);
+
+    // The caller can explicitly save the same text as UTF-8 with Windows CRLF.
+    fs::write(&input, b"hello\r\n")?;
     sign_file_cleartext(&key.secret_key, &input, &output, "")?;
     let signed = fs::read(output)?;
     // Extraction normalizes CRLF to LF. Preserve exactly one final newline.
@@ -62,24 +70,41 @@ fn powershell_file_signs_as_hello() -> Result<()> {
         verify_and_extract_bytes(key.public_key.as_bytes(), &signed)?,
         b"hello\n"
     );
-    assert_eq!(fs::read(input)?, POWERSHELL_HELLO);
     Ok(())
 }
 
-/// Cover both byte orders, a surrogate pair, and an interior U+FEFF.
+/// Preserve UTF-8 text, including an interior U+FEFF, with or without a BOM.
 #[test]
 fn unicode_text_survives_cleartext_signing() -> Result<()> {
     let key = signing_key()?;
     let text = "Hej Åsa! 🦀\n- a\u{feff}b";
     let marked = format!("\u{feff}{text}");
-    let le: Vec<_> = marked.encode_utf16().flat_map(u16::to_le_bytes).collect();
-    let be: Vec<_> = marked.encode_utf16().flat_map(u16::to_be_bytes).collect();
-    for input in [text.as_bytes(), marked.as_bytes(), &le, &be] {
+    for input in [text.as_bytes(), marked.as_bytes()] {
         let signed = sign_bytes_cleartext_with_primary_key(&key.secret_key, input, "")?;
         assert_eq!(
             verify_and_extract_bytes(key.public_key.as_bytes(), &signed)?,
             text.as_bytes()
         );
+    }
+    Ok(())
+}
+
+/// Even well-formed UTF-16 must be converted explicitly by the caller.
+#[test]
+fn both_software_signers_reject_utf16() -> Result<()> {
+    let key = signing_key()?;
+    let text = "\u{feff}Hej Åsa! 🦀\r\n";
+    let le: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let be: Vec<_> = text.encode_utf16().flat_map(u16::to_be_bytes).collect();
+    for input in [&le, &be] {
+        assert!(matches!(
+            sign_bytes_cleartext(&key.secret_key, input, ""),
+            Err(Error::InvalidInput(_))
+        ));
+        assert!(matches!(
+            sign_bytes_cleartext_with_primary_key(&key.secret_key, input, ""),
+            Err(Error::InvalidInput(_))
+        ));
     }
     Ok(())
 }
@@ -94,6 +119,7 @@ fn malformed_cleartext_is_rejected() -> Result<()> {
         b"\xff\xfe\x00\xd8",    // Unpaired high surrogate.
         b"\xfe\xff\xdc\x00",    // Unpaired low surrogate.
         b"\xff\xfe\0\0A\0\0\0", // UTF-32LE shares the UTF-16LE prefix.
+        b"\0\0\xfe\xff\0\0\0A", // UTF-32BE.
     ] {
         assert!(
             matches!(
@@ -109,9 +135,11 @@ fn malformed_cleartext_is_rejected() -> Result<()> {
 /// Bad text must fail before key lookup or any interaction with a card.
 #[cfg(feature = "card")]
 #[test]
-fn card_rejects_malformed_text_before_key_lookup() {
-    let result = wecanencrypt::card::sign_text_cleartext_on_card(b"\xff\xfeA", &[], &[], None);
-    assert!(matches!(result, Err(Error::InvalidInput(_))));
+fn card_rejects_non_utf8_before_key_lookup() {
+    for input in [POWERSHELL_HELLO, b"\xfe\xff\0A", b"bad\x80"] {
+        let result = wecanencrypt::card::sign_text_cleartext_on_card(input, &[], &[], None);
+        assert!(matches!(result, Err(Error::InvalidInput(_))));
+    }
 }
 
 /// Byte-oriented signatures must continue to cover the original file verbatim.

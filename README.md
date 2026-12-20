@@ -51,16 +51,14 @@ assert_eq!(decrypted, plaintext);
 
 ## Cleartext signing on Windows
 
-Windows PowerShell 5.1 writes UTF-16LE with a byte order mark (BOM) when
-you redirect text with `>`. You can pass these files directly to
-`sign_file_cleartext`, or pass their bytes to `sign_bytes_cleartext` or
-`card::sign_text_cleartext_on_card`.
+Software and smartcard cleartext signing require valid UTF-8. Both paths
+remove one optional leading UTF-8 byte order mark (BOM). Invalid UTF-8
+returns `Error::InvalidInput` before signing.
 
-Cleartext signing accepts UTF-8 with or without a BOM and UTF-16LE or
-UTF-16BE with a BOM. It removes the leading BOM and signs the text as
-UTF-8. Malformed input and UTF-32 BOMs return `Error::InvalidInput`.
-Use a detached signature to preserve the original bytes, including the
-encoding and line endings.
+Windows PowerShell 5.1 writes BOM-marked UTF-16LE when you redirect text
+with `>`. Save the file as UTF-8 before cleartext signing. To sign the
+original file without changing its encoding or line endings, use a
+detached signature.
 
 ## V4 and V6 Encryption
 
