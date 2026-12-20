@@ -578,10 +578,11 @@ mod v6_direct_signatures {
     use pgp::ser::Serialize;
     use pgp::types::{ExpirationDuration, KeyDetails, Password, Timestamp};
     use wecanencrypt::{
-        add_uid, certify_key, create_key_simple, create_key_v6, encrypt_bytes, get_pub_key,
-        parse_key_bytes, revoke_key, revoke_uid, sign_bytes_detached, update_primary_expiry,
-        update_subkeys_expiry, verify_bytes_detached, CertificationType, CipherSuite, Error,
-        SubkeyFlags,
+        add_uid, certify_key, create_key_simple, create_key_v6, decrypt_and_verify, decrypt_bytes,
+        encrypt_bytes, get_pub_key, parse_key_bytes, revoke_key, revoke_uid,
+        sign_and_encrypt_to_multiple, sign_bytes_detached, update_primary_expiry,
+        update_subkeys_expiry, verify_bytes_detached, CertificationType, CipherSuite,
+        DecryptVerifySignature, Error, SubkeyFlags,
     };
 
     const START: u32 = 1_700_000_000;
@@ -973,5 +974,154 @@ mod v6_direct_signatures {
             revoke_uid(&revoked, "Alice <alice@example.org>", ""),
             Err(Error::KeyRevoked)
         ));
+    }
+
+    #[test]
+    fn expired_direct_signature_still_decrypts_historical_messages() {
+        let mut recipient = key();
+        let signer = key();
+        let recipient_live_pub = recipient.to_public_key().to_bytes().unwrap();
+        let signer_pub = signer.to_public_key().to_bytes().unwrap();
+
+        // Encrypt both an unsigned message and a signed-then-encrypted message
+        // while the recipient's direct-key signature is live.
+        let unsigned_ct = encrypt_bytes(&recipient_live_pub, DATA, false).unwrap();
+        let signed_ct = sign_and_encrypt_to_multiple(
+            &signer.to_bytes().unwrap(),
+            "",
+            &[recipient_live_pub.as_slice()],
+            DATA,
+            false,
+        )
+        .unwrap();
+
+        // Replace recipient's direct-key signature with an expired one.
+        recipient.details.direct_signatures = vec![direct(&recipient, START, 60, true)];
+        let expired_secret = recipient.to_bytes().unwrap();
+        let expired_pub = recipient.to_public_key().to_bytes().unwrap();
+
+        // New encryptions to the expired certificate are rejected, but the
+        // owner can still decrypt already-received historical ciphertexts.
+        assert!(matches!(
+            encrypt_bytes(&expired_pub, DATA, false),
+            Err(Error::InvalidInput(_))
+        ));
+        assert_eq!(
+            decrypt_bytes(&expired_secret, &unsigned_ct, "").unwrap(),
+            DATA
+        );
+        let verified = decrypt_and_verify(&expired_secret, &signed_ct, "", |_| {
+            Some(signer_pub.clone())
+        })
+        .unwrap();
+        assert_eq!(verified.plaintext, DATA);
+        assert!(matches!(
+            verified.signature,
+            DecryptVerifySignature::Good { .. }
+        ));
+
+        // Missing or forged direct-key signatures remain rejected on decryption.
+        let mut missing = recipient.clone();
+        missing.details.direct_signatures.clear();
+        let missing_secret = missing.to_bytes().unwrap();
+        assert!(matches!(
+            decrypt_bytes(&missing_secret, &unsigned_ct, ""),
+            Err(Error::InvalidInput(_))
+        ));
+        assert!(matches!(
+            decrypt_and_verify(&missing_secret, &signed_ct, "", |_| Some(
+                signer_pub.clone()
+            )),
+            Err(Error::InvalidInput(_))
+        ));
+
+        let mut forged = recipient;
+        forged.details.direct_signatures = signer.details.direct_signatures.clone();
+        let forged_secret = forged.to_bytes().unwrap();
+        assert!(matches!(
+            decrypt_bytes(&forged_secret, &unsigned_ct, ""),
+            Err(Error::InvalidInput(_))
+        ));
+        assert!(matches!(
+            decrypt_and_verify(&forged_secret, &signed_ct, "", |_| Some(signer_pub.clone())),
+            Err(Error::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn update_primary_expiry_preserves_uid_preferences_and_third_party_certs() {
+        let generated = create_key_simple("", &["Alice <alice@example.org>"]).unwrap();
+        let certifier = create_key_simple("", &["Bob <bob@example.org>"]).unwrap();
+
+        // Add a third-party CertPositive certification on Alice's UID.
+        let certified_pub = certify_key(
+            &certifier.secret_key,
+            generated.public_key.as_bytes(),
+            CertificationType::Positive,
+            None,
+            "",
+        )
+        .unwrap();
+        let merged = wecanencrypt::merge_keys(&generated.secret_key, &certified_pub).unwrap();
+
+        let before = SignedSecretKey::from_bytes(merged.as_slice()).unwrap();
+        let before_self_sig = before.details.users[0]
+            .signatures
+            .iter()
+            .find(|s| {
+                s.verify_certification(
+                    before.primary_key.public_key(),
+                    pgp::types::Tag::UserId,
+                    &before.details.users[0].id,
+                )
+                .is_ok()
+            })
+            .expect("initial self-certification")
+            .clone();
+
+        let new_expiry =
+            jiff::Timestamp::from_second(jiff::Timestamp::now().as_second() + 86_400).unwrap();
+        let renewed_bytes = update_primary_expiry(&merged, new_expiry, "").unwrap();
+        let renewed = SignedSecretKey::from_bytes(renewed_bytes.as_slice()).unwrap();
+        let after_self_sig = renewed.details.users[0]
+            .signatures
+            .iter()
+            .find(|s| {
+                s.verify_certification(
+                    renewed.primary_key.public_key(),
+                    pgp::types::Tag::UserId,
+                    &renewed.details.users[0].id,
+                )
+                .is_ok()
+            })
+            .expect("renewed self-certification");
+
+        assert_eq!(after_self_sig.features(), before_self_sig.features());
+        assert_eq!(
+            after_self_sig.preferred_symmetric_algs(),
+            before_self_sig.preferred_symmetric_algs()
+        );
+        assert_eq!(
+            after_self_sig.preferred_aead_algs(),
+            before_self_sig.preferred_aead_algs()
+        );
+        assert_eq!(
+            after_self_sig.preferred_hash_algs(),
+            before_self_sig.preferred_hash_algs()
+        );
+        assert_eq!(
+            after_self_sig.preferred_compression_algs(),
+            before_self_sig.preferred_compression_algs()
+        );
+        assert_eq!(after_self_sig.is_primary(), before_self_sig.is_primary());
+        assert_eq!(after_self_sig.key_flags(), before_self_sig.key_flags());
+
+        let info = parse_key_bytes(&renewed_bytes, false).unwrap();
+        assert_eq!(info.expiration_time, Some(new_expiry));
+        assert_eq!(info.user_ids[0].certifications.len(), 1);
+        assert_eq!(
+            info.user_ids[0].certifications[0].certification_type,
+            "positive"
+        );
     }
 }

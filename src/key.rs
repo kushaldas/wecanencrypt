@@ -1015,6 +1015,87 @@ pub fn update_subkeys_expiry(
     Ok(secret_key_to_bytes(&updated_key)?.to_vec())
 }
 
+/// Rebuild a self-signature's subpackets for expiry renewal while preserving
+/// key flags, algorithm/AEAD/feature preferences, primary-UID markers, and
+/// other existing metadata.
+fn rebuild_expiry_subpackets(
+    existing_config: &SignatureConfig,
+    primary: &pgp::packet::SecretKey,
+    now: Timestamp,
+    expiry_duration: pgp::types::ExpirationDuration,
+) -> Result<(Vec<Subpacket>, Vec<Subpacket>)> {
+    let mut new_hashed_subpackets: Vec<Subpacket> = Vec::new();
+    let mut has_creation_time = false;
+    let mut has_expiry_time = false;
+    let mut has_issuer_fingerprint = false;
+
+    for subpacket in existing_config.hashed_subpackets() {
+        match &subpacket.data {
+            SubpacketData::SignatureCreationTime(_) => {
+                new_hashed_subpackets.push(
+                    Subpacket::regular(SubpacketData::SignatureCreationTime(now))
+                        .map_err(|e| Error::Crypto(e.to_string()))?,
+                );
+                has_creation_time = true;
+            }
+            SubpacketData::KeyExpirationTime(_) => {
+                new_hashed_subpackets.push(
+                    Subpacket::regular(SubpacketData::KeyExpirationTime(expiry_duration))
+                        .map_err(|e| Error::Crypto(e.to_string()))?,
+                );
+                has_expiry_time = true;
+            }
+            SubpacketData::SignatureExpirationTime(_) => {
+                // Drop any prior signature-expiration limit so the renewed
+                // self-signature stays live for the new key expiry.
+            }
+            SubpacketData::IssuerFingerprint(_) => {
+                new_hashed_subpackets.push(subpacket.clone());
+                has_issuer_fingerprint = true;
+            }
+            _ => {
+                new_hashed_subpackets.push(subpacket.clone());
+            }
+        }
+    }
+
+    if !has_creation_time {
+        new_hashed_subpackets.push(
+            Subpacket::regular(SubpacketData::SignatureCreationTime(now))
+                .map_err(|e| Error::Crypto(e.to_string()))?,
+        );
+    }
+
+    if !has_issuer_fingerprint {
+        new_hashed_subpackets.push(
+            Subpacket::regular(SubpacketData::IssuerFingerprint(primary.fingerprint()))
+                .map_err(|e| Error::Crypto(e.to_string()))?,
+        );
+    }
+
+    if !has_expiry_time {
+        new_hashed_subpackets.push(
+            Subpacket::regular(SubpacketData::KeyExpirationTime(expiry_duration))
+                .map_err(|e| Error::Crypto(e.to_string()))?,
+        );
+    }
+
+    let mut new_unhashed_subpackets: Vec<Subpacket> =
+        existing_config.unhashed_subpackets().cloned().collect();
+    if primary.version() <= KeyVersion::V4
+        && !new_unhashed_subpackets
+            .iter()
+            .any(|s| matches!(s.data, SubpacketData::IssuerKeyId(_)))
+    {
+        new_unhashed_subpackets.push(
+            Subpacket::regular(SubpacketData::IssuerKeyId(primary.legacy_key_id()))
+                .map_err(|e| Error::Crypto(e.to_string()))?,
+        );
+    }
+
+    Ok((new_hashed_subpackets, new_unhashed_subpackets))
+}
+
 /// Update the primary key expiration time.
 ///
 /// Updates all signatures that contain key expiration information.
@@ -1089,52 +1170,12 @@ pub fn update_primary_expiry(
             Error::Crypto("Cannot read existing direct signature config".to_string())
         })?;
 
-        let mut new_hashed_subpackets: Vec<Subpacket> = Vec::new();
-        let mut has_creation_time = false;
-        let mut has_expiry_time = false;
-
-        for subpacket in existing_config.hashed_subpackets() {
-            match &subpacket.data {
-                SubpacketData::SignatureCreationTime(_) => {
-                    new_hashed_subpackets.push(
-                        Subpacket::regular(SubpacketData::SignatureCreationTime(now))
-                            .map_err(|e| Error::Crypto(e.to_string()))?,
-                    );
-                    has_creation_time = true;
-                }
-                SubpacketData::KeyExpirationTime(_) => {
-                    new_hashed_subpackets.push(
-                        Subpacket::regular(SubpacketData::KeyExpirationTime(expiry_duration))
-                            .map_err(|e| Error::Crypto(e.to_string()))?,
-                    );
-                    has_expiry_time = true;
-                }
-                SubpacketData::SignatureExpirationTime(_) => {
-                    // Drop any prior signature-expiration limit so the renewed
-                    // direct-key signature stays live for the new key expiry.
-                }
-                _ => {
-                    new_hashed_subpackets.push(subpacket.clone());
-                }
-            }
-        }
-
-        if !has_creation_time {
-            new_hashed_subpackets.push(
-                Subpacket::regular(SubpacketData::SignatureCreationTime(now))
-                    .map_err(|e| Error::Crypto(e.to_string()))?,
-            );
-        }
-
-        if !has_expiry_time {
-            new_hashed_subpackets.push(
-                Subpacket::regular(SubpacketData::KeyExpirationTime(expiry_duration))
-                    .map_err(|e| Error::Crypto(e.to_string()))?,
-            );
-        }
-
-        let new_unhashed_subpackets: Vec<Subpacket> =
-            existing_config.unhashed_subpackets().cloned().collect();
+        let (new_hashed_subpackets, new_unhashed_subpackets) = rebuild_expiry_subpackets(
+            existing_config,
+            &secret_key.primary_key,
+            now,
+            expiry_duration,
+        )?;
 
         let mut config =
             SignatureConfig::from_key(&mut rng, &secret_key.primary_key, SignatureType::Key)
@@ -1153,7 +1194,9 @@ pub fn update_primary_expiry(
         new_direct_signatures.push(sig);
     }
 
-    // Create new self-certification signatures for each user ID
+    // Create new self-certification signatures for each user ID while preserving
+    // advertised features, algorithm/AEAD preferences, key flags, and primary-UID
+    // markers from the newest verified self-certification.
     let mut new_users: Vec<SignedUser> = Vec::new();
 
     for signed_user in &secret_key.details.users {
@@ -1164,41 +1207,23 @@ pub fn update_primary_expiry(
             continue;
         };
 
-        // Build the hashed subpackets including expiry
-        let mut hashed_subpackets = vec![
-            Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now()))
-                .map_err(|e| Error::Crypto(e.to_string()))?,
-            Subpacket::regular(SubpacketData::IssuerFingerprint(
-                secret_key.primary_key.fingerprint(),
-            ))
-            .map_err(|e| Error::Crypto(e.to_string()))?,
-            Subpacket::regular(SubpacketData::KeyExpirationTime(expiry_duration))
-                .map_err(|e| Error::Crypto(e.to_string()))?,
-        ];
+        let existing_config = existing_self_cert.config().ok_or_else(|| {
+            Error::Crypto("Cannot read existing self-certification config".to_string())
+        })?;
 
-        // Copy flags only from a self-certification that the primary actually issued.
-        let flags = existing_self_cert.key_flags();
-        hashed_subpackets.push(
-            Subpacket::regular(SubpacketData::KeyFlags(flags))
-                .map_err(|e| Error::Crypto(e.to_string()))?,
-        );
-
-        // Create the signature config
-        let mut config = SignatureConfig::from_key(
-            &mut rng,
+        let (new_hashed_subpackets, new_unhashed_subpackets) = rebuild_expiry_subpackets(
+            existing_config,
             &secret_key.primary_key,
-            SignatureType::CertPositive,
-        )
-        .map_err(|e| Error::Crypto(e.to_string()))?;
+            now,
+            expiry_duration,
+        )?;
 
-        config.hashed_subpackets = hashed_subpackets;
+        let mut config =
+            SignatureConfig::from_key(&mut rng, &secret_key.primary_key, existing_config.typ())
+                .map_err(|e| Error::Crypto(e.to_string()))?;
 
-        if secret_key.primary_key.version() <= KeyVersion::V4 {
-            config.unhashed_subpackets = vec![Subpacket::regular(SubpacketData::IssuerKeyId(
-                secret_key.primary_key.legacy_key_id(),
-            ))
-            .map_err(|e| Error::Crypto(e.to_string()))?];
-        }
+        config.hashed_subpackets = new_hashed_subpackets;
+        config.unhashed_subpackets = new_unhashed_subpackets;
 
         // Sign the user ID
         let sig = config
@@ -1211,11 +1236,15 @@ pub fn update_primary_expiry(
             )
             .map_err(|e| Error::Crypto(e.to_string()))?;
 
-        // Combine with existing signatures (add new sig, keep existing third-party certs)
+        // Replace verified self-certifications while preserving third-party
+        // certifications and UID revocations.
         let mut combined_sigs = vec![sig];
-        // Keep third-party certifications but not old self-signatures
         for existing_sig in &signed_user.signatures {
-            if existing_sig.typ() != Some(SignatureType::CertPositive) {
+            let is_old_self_cert = is_uid_certification_signature(existing_sig)
+                && existing_sig
+                    .verify_certification(primary_public, pgp::types::Tag::UserId, &signed_user.id)
+                    .is_ok();
+            if !is_old_self_cert {
                 combined_sigs.push(existing_sig.clone());
             }
         }

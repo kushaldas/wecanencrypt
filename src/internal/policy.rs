@@ -317,6 +317,23 @@ pub(crate) fn validate_direct_signature(
     Ok(())
 }
 
+/// Decryption of previously received ciphertexts must keep working after a
+/// V6 direct-key self-signature expires, while still rejecting V6 certificates
+/// that have no cryptographically verified direct-key self-signature at all.
+pub(crate) fn validate_direct_signature_for_decryption(
+    primary: &pgp::packet::PublicKey,
+    details: &pgp::composed::SignedKeyDetails,
+) -> Result<()> {
+    if primary.version() == KeyVersion::V6
+        && authoritative_direct_signature(primary, details, Timestamp::now()).is_none()
+    {
+        return Err(Error::InvalidInput(
+            "V6 certificate lacks a valid direct-key self-signature".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Read signing permission from the verified V6 direct-key signature
 /// or the most recent verified V4 self-certification on each user ID.
 pub(crate) fn can_details_sign(

@@ -110,7 +110,7 @@ pub fn decrypt_with_key(
     password: &str,
     allow_legacy: bool,
 ) -> Result<Vec<u8>> {
-    crate::internal::validate_direct_signature(
+    crate::internal::validate_direct_signature_for_decryption(
         secret_key.primary_key.public_key(),
         &secret_key.details,
     )?;
@@ -247,7 +247,7 @@ where
     F: FnMut(&[String]) -> Option<Vec<u8>>,
 {
     let secret_key = parse_secret_key(secret_key)?;
-    crate::internal::validate_direct_signature(
+    crate::internal::validate_direct_signature_for_decryption(
         secret_key.primary_key.public_key(),
         &secret_key.details,
     )?;

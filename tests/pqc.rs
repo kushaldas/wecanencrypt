@@ -257,6 +257,50 @@ fn migration_suite_with_classical_signatures() {
     ));
 }
 
+/// Updating primary expiry on the V4 migration suite must preserve the
+/// RFC 9980 section 7.1 SEIPDv2/AEAD/AES-256 preferences on the UID
+/// self-certification (both at creation time and on later renewals).
+#[test]
+fn v4_migration_suite_expiry_preserves_rfc9980_preferences() {
+    let initial_expiry =
+        jiff::Timestamp::from_second(jiff::Timestamp::now().as_second() + 86_400).unwrap();
+    let key = create_key(
+        "",
+        UID,
+        CipherSuite::Ed25519MlKem768,
+        None,
+        Some(initial_expiry),
+        None,
+        SubkeyFlags::encryption_only(),
+        true,
+        true,
+    )
+    .unwrap();
+
+    let extended_expiry =
+        jiff::Timestamp::from_second(jiff::Timestamp::now().as_second() + 172_800).unwrap();
+    let renewed = update_primary_expiry(&key.secret_key, extended_expiry, "").unwrap();
+    let renewed_pub = get_pub_key(&renewed).unwrap();
+
+    for cert_bytes in [key.public_key.as_bytes(), renewed_pub.as_bytes()] {
+        let (cert, _) = SignedPublicKey::from_armor_single(cert_bytes).unwrap();
+        let uid_sig = &cert.details.users[0].signatures[0];
+        assert!(uid_sig.features().is_some_and(|f| f.seipd_v2()));
+        assert!(uid_sig
+            .preferred_symmetric_algs()
+            .contains(&SymmetricKeyAlgorithm::AES256));
+        assert!(uid_sig
+            .preferred_aead_algs()
+            .contains(&(SymmetricKeyAlgorithm::AES256, AeadAlgorithm::Ocb)));
+        assert!(uid_sig.is_primary());
+    }
+
+    let info = parse_key_bytes(renewed_pub.as_bytes(), false).unwrap();
+    assert_eq!(info.expiration_time, Some(extended_expiry));
+    let encrypted = encrypt_bytes(renewed_pub.as_bytes(), DATA, false).unwrap();
+    assert_eq!(decrypt_bytes(&renewed, &encrypted, "").unwrap(), DATA);
+}
+
 /// A V6 UID certification cannot replace the direct-key self-signature,
 /// even if the data signature and subkey binding both verify.
 #[test]
