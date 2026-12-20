@@ -158,6 +158,7 @@ pub(crate) fn get_algorithm_name(key: &impl KeyDetails) -> String {
         PublicKeyAlgorithm::ECDSA => "ECDSA".to_string(),
         PublicKeyAlgorithm::X25519 => "X25519".to_string(),
         PublicKeyAlgorithm::X448 => "X448".to_string(),
+        alg if alg.is_pqc() => classify_key_algorithm(key).name().to_string(),
         PublicKeyAlgorithm::Ed448 => "Ed448".to_string(),
         PublicKeyAlgorithm::DSA => "DSA".to_string(),
         PublicKeyAlgorithm::Elgamal => "Elgamal".to_string(),
@@ -171,7 +172,7 @@ pub(crate) fn get_algorithm_name(key: &impl KeyDetails) -> String {
 pub(crate) fn classify_key_algorithm(key: &impl KeyDetails) -> crate::types::KeyAlgorithm {
     use crate::types::KeyAlgorithm;
     use pgp::crypto::public_key::PublicKeyAlgorithm;
-    use pgp::types::{EcdhPublicParams, PublicParams};
+    use pgp::types::{EcdhPublicParamsCurve, PublicParams};
 
     match key.algorithm() {
         PublicKeyAlgorithm::RSA | PublicKeyAlgorithm::RSAEncrypt | PublicKeyAlgorithm::RSASign => {
@@ -184,19 +185,32 @@ pub(crate) fn classify_key_algorithm(key: &impl KeyDetails) -> crate::types::Key
         PublicKeyAlgorithm::Ed448 => KeyAlgorithm::Ed448,
         PublicKeyAlgorithm::X25519 => KeyAlgorithm::X25519,
         PublicKeyAlgorithm::X448 => KeyAlgorithm::X448,
+        #[cfg(feature = "pqc")]
+        PublicKeyAlgorithm::MlDsa65Ed25519 => KeyAlgorithm::MlDsa65Ed25519,
+        #[cfg(feature = "pqc")]
+        PublicKeyAlgorithm::MlDsa87Ed448 => KeyAlgorithm::MlDsa87Ed448,
+        #[cfg(feature = "pqc")]
+        PublicKeyAlgorithm::SlhDsaShake128s => KeyAlgorithm::SlhDsaShake128s,
+        #[cfg(feature = "pqc")]
+        PublicKeyAlgorithm::SlhDsaShake128f => KeyAlgorithm::SlhDsaShake128f,
+        #[cfg(feature = "pqc")]
+        PublicKeyAlgorithm::SlhDsaShake256s => KeyAlgorithm::SlhDsaShake256s,
+        #[cfg(feature = "pqc")]
+        PublicKeyAlgorithm::MlKem768X25519 => KeyAlgorithm::MlKem768X25519,
+        #[cfg(feature = "pqc")]
+        PublicKeyAlgorithm::MlKem1024X448 => KeyAlgorithm::MlKem1024X448,
         PublicKeyAlgorithm::ECDSA => KeyAlgorithm::Ecdsa,
         PublicKeyAlgorithm::ECDH => match key.public_params() {
-            PublicParams::ECDH(EcdhPublicParams::Curve25519Legacy { .. }) => {
-                KeyAlgorithm::EcdhCurve25519
-            }
-            PublicParams::ECDH(EcdhPublicParams::P256 { .. })
-            | PublicParams::ECDH(EcdhPublicParams::P384 { .. })
-            | PublicParams::ECDH(EcdhPublicParams::P521 { .. }) => KeyAlgorithm::EcdhNist,
-            PublicParams::ECDH(EcdhPublicParams::Brainpool256 { .. })
-            | PublicParams::ECDH(EcdhPublicParams::Brainpool384 { .. })
-            | PublicParams::ECDH(EcdhPublicParams::Brainpool512 { .. }) => {
-                KeyAlgorithm::EcdhBrainpool
-            }
+            PublicParams::ECDH(params) => match &params.curve_params {
+                EcdhPublicParamsCurve::Curve25519Legacy { .. } => KeyAlgorithm::EcdhCurve25519,
+                EcdhPublicParamsCurve::P256 { .. }
+                | EcdhPublicParamsCurve::P384 { .. }
+                | EcdhPublicParamsCurve::P521 { .. } => KeyAlgorithm::EcdhNist,
+                EcdhPublicParamsCurve::Brainpool256 { .. }
+                | EcdhPublicParamsCurve::Brainpool384 { .. }
+                | EcdhPublicParamsCurve::Brainpool512 { .. } => KeyAlgorithm::EcdhBrainpool,
+                _ => KeyAlgorithm::Unknown,
+            },
             _ => KeyAlgorithm::Unknown,
         },
         _ => KeyAlgorithm::Unknown,
@@ -214,7 +228,7 @@ pub(crate) fn get_key_bit_size(key: &impl KeyDetails) -> usize {
             match key.public_params() {
                 pgp::types::PublicParams::RSA(ref rsa) => {
                     use rsa::traits::PublicKeyParts;
-                    rsa.key.n().bits()
+                    rsa.key.n().bit_width() as usize
                 }
                 _ => 0,
             }
@@ -222,6 +236,8 @@ pub(crate) fn get_key_bit_size(key: &impl KeyDetails) -> usize {
         PublicKeyAlgorithm::EdDSALegacy | PublicKeyAlgorithm::Ed25519 => 256,
         PublicKeyAlgorithm::X25519 => 256,
         PublicKeyAlgorithm::X448 => 448,
+        // Composite parameters contain both public keys in their wire encoding.
+        alg if alg.is_pqc() => key.public_params().write_len() * 8,
         PublicKeyAlgorithm::Ed448 => 448,
         PublicKeyAlgorithm::ECDH => {
             // Could be 256 (Curve25519) or other sizes
@@ -232,4 +248,35 @@ pub(crate) fn get_key_bit_size(key: &impl KeyDetails) -> usize {
         PublicKeyAlgorithm::Elgamal => 2048,
         _ => 0,
     }
+}
+
+/// Reconstruct the RSA key for SSH signing and card provisioning.
+///
+/// Derive storage widths from the public modulus. The RSA constructor validates
+/// the components and computes the CRT values required by the card.
+pub(crate) fn rsa_private_key(
+    public: &pgp::types::RsaPublicParams,
+    secret: &pgp::crypto::rsa::SecretKey,
+) -> Result<rsa::PrivateKey> {
+    use rsa::{traits::PublicKeyParts, BoxedUint};
+
+    let (d, p, q, u) = secret.to_bytes()?;
+    let (d, p, q, _u) = (
+        Zeroizing::new(d),
+        Zeroizing::new(p),
+        Zeroizing::new(q),
+        Zeroizing::new(u),
+    );
+    let bits = public.key.n_bits_precision();
+    let decode = |bytes: &[u8], width| {
+        BoxedUint::from_be_slice(bytes, width)
+            .map_err(|e| Error::Crypto(format!("Invalid RSA component: {e}")))
+    };
+    rsa::PrivateKey::from_components(
+        public.key.n().clone().get(),
+        public.key.e().clone(),
+        decode(&d, bits)?,
+        vec![decode(&p, bits / 2)?, decode(&q, bits / 2)?],
+    )
+    .map_err(|e| Error::Crypto(format!("Invalid RSA key: {e}")))
 }

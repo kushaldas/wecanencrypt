@@ -7,10 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.18.1] - 2026-12-20
+## [0.19.0] - 2026-12-20
+
+### Added
+
+- The opt-in `pqc` feature supports all seven RFC 9980 algorithms in
+  software. `draft-pqc` remains an alias. Five V6 signature suites and one
+  V4/V6 hybrid encryption suite are available through `CipherSuite`.
+- Key inspection and storage identify composite and SLH-DSA algorithms.
+  `SigningPublicKey::Pqc` carries complete public signing parameters.
+
+### Changed
+
+- Update the re-exported `pgp` crate to 0.23.0 and align RustCrypto and
+  rand dependencies. Consumers sharing rPGP types should update together.
+  See [dependency compatibility](docs/ecosystem.md).
 
 ### Fixed
 
+- Use verified V6 direct-key signatures for primary flags and expiry.
+  Reject incomplete V6 certificates for message operations.
+- Apply certificate revocation and signing permissions when verifying
+  signatures inside encrypted messages.
 - Software and smartcard cleartext signing now require valid UTF-8 and
   remove one optional leading UTF-8 byte order mark. Invalid UTF-8,
   including BOM-marked UTF-16 from Windows PowerShell 5.1, returns

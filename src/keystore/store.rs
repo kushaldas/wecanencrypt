@@ -2203,7 +2203,7 @@ mod tests {
         use pgp::packet::{self, SignatureConfig, SignatureType, Subpacket, SubpacketData};
         use pgp::ser::Serialize;
         use pgp::types::{KeyDetails as _, KeyVersion, Password, Timestamp};
-        use rand::thread_rng;
+        use rand::rng;
 
         // Victim key - the one we want to falsely mark as revoked.
         let victim = create_key_simple("pw_v", &["Victim <v@example.com>"]).unwrap();
@@ -2238,7 +2238,7 @@ mod tests {
         // the signature doesn't matter - what matters is that the
         // issuer is the *attacker's* primary key, so verifying it
         // against the *victim's* primary key will fail.
-        let mut rng = thread_rng();
+        let mut rng = rng();
         let mut config = SignatureConfig::from_key(
             &mut rng,
             &attacker_secret.primary_key,

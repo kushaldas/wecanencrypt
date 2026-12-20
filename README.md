@@ -1,7 +1,7 @@
 # wecanencrypt
 
 Simple Rust OpenPGP library for encryption, signing, and key management, built
-on top of [rpgp](https://github.com/rpgp/rpgp) (pgp v0.22).
+on top of [rpgp](https://github.com/rpgp/rpgp) (pgp v0.23).
 
 ## Features
 
@@ -48,6 +48,52 @@ let encrypted = encrypt_bytes(public_key.as_bytes(), plaintext, true)?;
 let decrypted = decrypt_bytes(&key.secret_key, &encrypted, "passphrase")?;
 assert_eq!(decrypted, plaintext);
 ```
+
+## Post-quantum OpenPGP
+
+Enable `pqc` and choose a suite explicitly. Existing key defaults are
+unchanged. This example creates a V6 certificate with a certification
+primary, a signing subkey, an encryption subkey and an authentication subkey.
+
+```rust
+use wecanencrypt::{
+    create_key_v6_simple, decrypt_bytes, encrypt_bytes, sign_bytes_detached,
+    verify_bytes_detached, CipherSuite,
+};
+
+let key = create_key_v6_simple(
+    "passphrase",
+    &["Alice <alice@example.org>"],
+    CipherSuite::MlDsa65Ed25519,
+)?;
+let public = key.public_key.as_bytes();
+let data = b"hello";
+let signature = sign_bytes_detached(&key.secret_key, data, "passphrase")?;
+assert!(verify_bytes_detached(public, data, signature.as_bytes())?);
+let encrypted = encrypt_bytes(public, data, false)?;
+assert_eq!(decrypt_bytes(&key.secret_key, &encrypted, "passphrase")?, data);
+```
+
+| Suite | Signing and certification | Encryption |
+| --- | --- | --- |
+| `MlDsa65Ed25519` | ML-DSA-65+Ed25519 | ML-KEM-768+X25519 |
+| `MlDsa87Ed448` | ML-DSA-87+Ed448 | ML-KEM-1024+X448 |
+| `SlhDsaShake128s` | SLH-DSA-SHAKE-128s | ML-KEM-768+X25519 |
+| `SlhDsaShake128f` | SLH-DSA-SHAKE-128f | ML-KEM-768+X25519 |
+| `SlhDsaShake256s` | SLH-DSA-SHAKE-256s | ML-KEM-1024+X448 |
+| `Ed25519MlKem768` | Ed25519 (classical) | ML-KEM-768+X25519 |
+
+All five post-quantum signature suites require V6. The migration suite
+`Ed25519MlKem768` also works with V4 via `create_key` and requires an
+encryption subkey. Both peers need [RFC 9980](https://www.rfc-editor.org/rfc/rfc9980.html)
+support. SLH-DSA signatures are large and can take time to generate.
+
+Encryption includes every usable encryption subkey. For post-quantum
+confidentiality, check that all recipients use only composite encryption
+subkeys, including hidden recipients. SSH and OpenPGP-card operations
+cannot use these new algorithms. See [ADR 0006](docs/adr/0006-rfc9980-software-key-suites.md)
+and [ADR 0007](docs/adr/0007-v6-direct-key-signatures.md) for the suite
+choices and V6 certificate checks.
 
 ## Cleartext signing on Windows
 
@@ -195,6 +241,12 @@ Other policy decisions:
 
 ## Running Tests
 
+### RFC 9980 algorithms and interoperability
+
+```bash
+cargo test --locked --release --features pqc --test pqc
+```
+
 ### Run all tests in the tests/ directory
 
 ```bash
@@ -234,7 +286,8 @@ Note: Card tests automatically reset the card to factory defaults before each te
 - `card-pcsc`: Desktop PC/SC smart-card support (requires `libpcsclite-dev` on Linux)
 - `card-external`: Mobile or custom smart-card backend provider
 - `dane`: DNS DANE OPENPGPKEY key discovery (RFC 7929)
-- `draft-pqc`: Post-quantum cryptography support via rPGP’s `pqc` feature (RFC 9980); the feature name is retained for compatibility
+- `pqc` enables RFC 9980 post-quantum software keys.
+- `draft-pqc` remains a compatibility alias for `pqc`.
 
 `card::CardHash` retains its digest-carrying variants (for example,
 `CardHash::SHA256([u8; 32])`) and is now defined by this library rather than
@@ -263,7 +316,7 @@ Then:
 The publish workflow verifies that the tag matches the crate version, runs `cargo publish --dry-run`, and then publishes via crates.io trusted publishing.
 The repository must be configured as a trusted publisher in crates.io before the first tagged release, with the GitHub Actions environment set to `release` to match `.github/workflows/publish.yml`.
 
-The docs.rs build is configured to document `keystore`, `network`, `card`, and `dane`, while leaving the opt-in `draft-pqc` feature out of the default published docs.
+The docs.rs build includes `keystore`, `network`, `card`, `dane`, and `pqc`.
 
 ## License
 

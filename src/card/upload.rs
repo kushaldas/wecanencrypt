@@ -4,6 +4,9 @@
 //! Uses openpgp-card's key import API for structured key upload with proper
 //! algorithm attribute negotiation and TLV encoding.
 //!
+//! RFC 9980 keys have no representation in the supported card slots.
+//! The upload helpers never split a composite key into individual components.
+//!
 //! # V6 (RFC 9580) certificates cannot be uploaded to any current card
 //!
 //! V6 keys use 32-byte SHA2-256 fingerprints. OpenPGP Smart Card
@@ -686,9 +689,9 @@ fn extract_key_info(
         }
         // ECDH (Cv25519 and NIST curves)
         (PublicParams::ECDH(ecdh_pub), PlainSecretParams::ECDH(ecdh_priv)) => {
-            use pgp::types::EcdhPublicParams;
-            match ecdh_pub {
-                EcdhPublicParams::Curve25519Legacy { p, .. } => {
+            use pgp::types::EcdhPublicParamsCurve;
+            match &ecdh_pub.curve_params {
+                EcdhPublicParamsCurve::Curve25519Legacy { p, .. } => {
                     // CV25519 scalar: rpgp stores little-endian, card expects big-endian
                     let scalar_le = ecdh_priv.to_bytes();
                     let scalar_be: Vec<u8> = scalar_le.iter().rev().copied().collect();
@@ -703,7 +706,7 @@ fn extract_key_info(
                         },
                     })
                 }
-                EcdhPublicParams::P256 { p, .. } => Ok(KeyUploadInfo {
+                EcdhPublicParamsCurve::P256 { p, .. } => Ok(KeyUploadInfo {
                     fingerprint,
                     timestamp,
                     key_material: KeyMaterial::Ecc {
@@ -713,7 +716,7 @@ fn extract_key_info(
                         ecc_type: EccType::ECDH,
                     },
                 }),
-                EcdhPublicParams::P384 { p, .. } => Ok(KeyUploadInfo {
+                EcdhPublicParamsCurve::P384 { p, .. } => Ok(KeyUploadInfo {
                     fingerprint,
                     timestamp,
                     key_material: KeyMaterial::Ecc {
@@ -723,7 +726,7 @@ fn extract_key_info(
                         ecc_type: EccType::ECDH,
                     },
                 }),
-                EcdhPublicParams::P521 { p, .. } => Ok(KeyUploadInfo {
+                EcdhPublicParamsCurve::P521 { p, .. } => Ok(KeyUploadInfo {
                     fingerprint,
                     timestamp,
                     key_material: KeyMaterial::Ecc {
@@ -739,44 +742,37 @@ fn extract_key_info(
         // RSA
         (PublicParams::RSA(rsa_pub), PlainSecretParams::RSA(rsa_priv)) => {
             use rsa::traits::{PrivateKeyParts, PublicKeyParts};
-            use rsa::{BigUint, RsaPrivateKey};
 
-            let (d, p, q, _u) = rsa_priv.to_bytes()?;
-            let n_bn = rsa_pub.key.n().clone();
-            let e_bn = rsa_pub.key.e().clone();
-            let d_bn = BigUint::from_bytes_be(&d);
-            let p_bn = BigUint::from_bytes_be(&p);
-            let q_bn = BigUint::from_bytes_be(&q);
-
-            let mut rsa_key = RsaPrivateKey::from_components(n_bn, e_bn, d_bn, vec![p_bn, q_bn])
-                .map_err(|e| format!("Invalid RSA key: {}", e))?;
-            rsa_key
-                .precompute()
-                .map_err(|e| format!("RSA precompute failed: {}", e))?;
-
+            let rsa_key =
+                crate::internal::rsa_private_key(rsa_pub, rsa_priv).map_err(|e| e.to_string())?;
+            let [p, q] = rsa_key.primes() else {
+                return Err("Card upload requires two RSA primes".to_string().into());
+            };
             let dp1 = rsa_key
                 .dp()
                 .ok_or_else(|| String::from("Missing dp1"))?
-                .to_bytes_be();
+                .to_be_bytes()
+                .into_vec();
             let dq1 = rsa_key
                 .dq()
                 .ok_or_else(|| String::from("Missing dq1"))?
-                .to_bytes_be();
+                .to_be_bytes()
+                .into_vec();
             let pq = rsa_key
                 .qinv()
                 .ok_or_else(|| String::from("Missing qinv"))?
-                .to_biguint()
-                .ok_or_else(|| String::from("qinv is negative"))?
-                .to_bytes_be();
+                .retrieve()
+                .to_be_bytes()
+                .into_vec();
 
             Ok(KeyUploadInfo {
                 fingerprint,
                 timestamp,
                 key_material: KeyMaterial::Rsa {
-                    e: rsa_pub.key.e().to_bytes_be(),
-                    n: rsa_pub.key.n().to_bytes_be(),
-                    p: Zeroizing::new(p),
-                    q: Zeroizing::new(q),
+                    e: rsa_pub.key.e_bytes().into_vec(),
+                    n: rsa_pub.key.n_bytes().into_vec(),
+                    p: Zeroizing::new(p.to_be_bytes().into_vec()),
+                    q: Zeroizing::new(q.to_be_bytes().into_vec()),
                     dp1: Zeroizing::new(dp1),
                     dq1: Zeroizing::new(dq1),
                     pq: Zeroizing::new(pq),
@@ -788,39 +784,39 @@ fn extract_key_info(
             use pgp::types::EcdsaPublicParams;
             match ecdsa_pub {
                 EcdsaPublicParams::P256 { key } => {
-                    use p256::elliptic_curve::sec1::ToEncodedPoint;
+                    use p256::elliptic_curve::sec1::ToSec1Point;
                     Ok(KeyUploadInfo {
                         fingerprint,
                         timestamp,
                         key_material: KeyMaterial::Ecc {
                             scalar: Zeroizing::new(ecdsa_priv.to_bytes()),
-                            public_key: key.to_encoded_point(false).as_bytes().to_vec(),
+                            public_key: key.to_sec1_point(false).as_bytes().to_vec(),
                             oid: OID_NIST_P256.to_vec(),
                             ecc_type: EccType::ECDSA,
                         },
                     })
                 }
                 EcdsaPublicParams::P384 { key } => {
-                    use p384::elliptic_curve::sec1::ToEncodedPoint;
+                    use p384::elliptic_curve::sec1::ToSec1Point;
                     Ok(KeyUploadInfo {
                         fingerprint,
                         timestamp,
                         key_material: KeyMaterial::Ecc {
                             scalar: Zeroizing::new(ecdsa_priv.to_bytes()),
-                            public_key: key.to_encoded_point(false).as_bytes().to_vec(),
+                            public_key: key.to_sec1_point(false).as_bytes().to_vec(),
                             oid: OID_NIST_P384.to_vec(),
                             ecc_type: EccType::ECDSA,
                         },
                     })
                 }
                 EcdsaPublicParams::P521 { key } => {
-                    use p521::elliptic_curve::sec1::ToEncodedPoint;
+                    use p521::elliptic_curve::sec1::ToSec1Point;
                     Ok(KeyUploadInfo {
                         fingerprint,
                         timestamp,
                         key_material: KeyMaterial::Ecc {
                             scalar: Zeroizing::new(ecdsa_priv.to_bytes()),
-                            public_key: key.to_encoded_point(false).as_bytes().to_vec(),
+                            public_key: key.to_sec1_point(false).as_bytes().to_vec(),
                             oid: OID_NIST_P521.to_vec(),
                             ecc_type: EccType::ECDSA,
                         },
@@ -844,6 +840,22 @@ mod tests {
             .to_zoned_datetime(jiff::tz::TimeZone::UTC)
             .unwrap()
             .timestamp()
+    }
+
+    /// Exercise slot selection without connecting to a card or sending APDUs.
+    #[cfg(feature = "pqc")]
+    #[test]
+    fn composite_keys_have_no_card_representation() {
+        let key =
+            parse_secret_key(include_bytes!("../../tests/files/rfc9980/a3-secret.asc")).unwrap();
+        for slot in [
+            CardKeySlot::Signing,
+            CardKeySlot::Authentication,
+            CardKeySlot::Decryption,
+        ] {
+            assert!(find_key_for_slot(&key, &Password::empty(), slot).is_err());
+        }
+        assert!(extract_primary_key_info(&key, &Password::empty()).is_err());
     }
 
     fn expired_subkey_secret_key() -> SignedSecretKey {
@@ -915,7 +927,7 @@ mod tests {
         }
     }
 
-    /// Regression test for the legacy `PublicParams::ECDH(EcdhPublicParams::Curve25519Legacy)`
+    /// Regression test for the legacy `PublicParams::ECDH(EcdhPublicParamsCurve::Curve25519Legacy)`
     /// arm. The V6 tests above cover the raw-packet `PublicParams::Ed25519` /
     /// `PublicParams::X25519` paths; this one drives the older MPI-based
     /// V4 representation used by `CipherSuite::Cv25519` (as opposed to

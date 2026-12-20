@@ -32,7 +32,7 @@ use pgp::types::{
     EskType, Fingerprint, KeyDetails, KeyVersion, Mpi, Password, PkeskBytes, PkeskVersion,
     PublicParams, SignatureBytes, Timestamp,
 };
-use rand::thread_rng;
+use rand::rng;
 
 /// Sign bytes using the signing key on the smart card.
 ///
@@ -814,8 +814,10 @@ fn decrypt_session_key_on_card(
 
 /// Check if ECDH params indicate a CV25519 key (legacy Curve25519)
 fn is_cv25519_key(params: &pgp::types::EcdhPublicParams) -> bool {
-    use pgp::types::EcdhPublicParams;
-    matches!(params, EcdhPublicParams::Curve25519Legacy { .. })
+    matches!(
+        params.curve_params,
+        pgp::types::EcdhPublicParamsCurve::Curve25519Legacy { .. }
+    )
 }
 
 /// Strip the 0x40 prefix from CV25519 public points
@@ -841,28 +843,10 @@ fn ecdh_unwrap_session_key(
     fingerprint: &Fingerprint,
 ) -> Result<Vec<u8>> {
     use pgp::crypto::ecdh::derive_session_key;
-    use pgp::crypto::hash::HashAlgorithm;
-    use pgp::crypto::sym::SymmetricKeyAlgorithm;
-    use pgp::types::EcdhPublicParams;
-
-    // Get the KDF parameters based on the curve type
-    let (hash_algo, sym_algo): (HashAlgorithm, SymmetricKeyAlgorithm) = match ecdh_params {
-        EcdhPublicParams::Curve25519Legacy { hash, alg_sym, .. } => (*hash, *alg_sym),
-        EcdhPublicParams::P256 { hash, alg_sym, .. } => (*hash, *alg_sym),
-        EcdhPublicParams::P384 { hash, alg_sym, .. } => (*hash, *alg_sym),
-        EcdhPublicParams::P521 { hash, alg_sym, .. } => (*hash, *alg_sym),
-        EcdhPublicParams::Brainpool256 { hash, alg_sym, .. } => (*hash, *alg_sym),
-        EcdhPublicParams::Brainpool384 { hash, alg_sym, .. } => (*hash, *alg_sym),
-        EcdhPublicParams::Brainpool512 { hash, alg_sym, .. } => (*hash, *alg_sym),
-        EcdhPublicParams::Unsupported { curve, .. } => {
-            return Err(Error::Crypto(format!(
-                "Unsupported ECDH curve: {:?}",
-                curve
-            )));
-        }
-    };
-
-    let curve = ecdh_params.curve();
+    if let pgp::types::EcdhPublicParamsCurve::Unsupported { curve, .. } = &ecdh_params.curve_params
+    {
+        return Err(Error::Crypto(format!("Unsupported ECDH curve: {curve:?}")));
+    }
 
     // Use rpgp's derive_session_key which handles KDF and AES key unwrap correctly
     // The function returns Zeroizing<Vec<u8>>, so we convert to Vec<u8>
@@ -870,9 +854,9 @@ fn ecdh_unwrap_session_key(
         shared_secret,
         encrypted_session_key,
         encrypted_session_key.len(),
-        curve,
-        hash_algo,
-        sym_algo,
+        ecdh_params.curve_params.curve(),
+        ecdh_params.hash,
+        ecdh_params.alg_sym,
         fingerprint.as_bytes(),
     )
     .map(|zeroizing| zeroizing.to_vec())
@@ -1734,7 +1718,7 @@ pub fn sign_and_encrypt_to_multiple_on_card(
     let (encryption_keys, recipients_version) =
         crate::encrypt::collect_encryption_keys(recipient_keys)?;
 
-    let mut rng = thread_rng();
+    let mut rng = rng();
     // CardSigningKey ignores the password (PIN flows through self.pin), but
     // MessageBuilder::sign still requires a Password - pass an empty one.
     let empty_pwd: Password = "".into();
@@ -1856,7 +1840,7 @@ pub fn sign_and_encrypt_to_multiple_on_card_with_hidden(
     let card_signing_key =
         get_card_signing_key(&public_key, pin, ident, SigningKeyUsage::DataSignature)?;
 
-    let mut rng = thread_rng();
+    let mut rng = rng();
     let empty_pwd: Password = "".into();
     let hash_alg = card_signing_key.hash_alg;
 
@@ -1955,7 +1939,7 @@ pub fn sign_text_cleartext_on_card(
     let card_signing_key =
         get_card_signing_key(&public_key, pin, ident, SigningKeyUsage::DataSignature)?;
 
-    let mut rng = thread_rng();
+    let mut rng = rng();
     let empty_pwd: Password = "".into();
 
     let csm = CleartextSignedMessage::sign(&mut rng, text, &card_signing_key, &empty_pwd)

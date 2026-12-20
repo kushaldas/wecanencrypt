@@ -19,7 +19,7 @@ use pgp::crypto::aead::{AeadAlgorithm, ChunkSize};
 use pgp::crypto::sym::SymmetricKeyAlgorithm;
 use pgp::packet::{Packet, PacketParser, PublicKeyEncryptedSessionKey};
 use pgp::types::{KeyDetails, KeyVersion, Password};
-use rand::thread_rng;
+use rand::rng;
 
 use crate::error::{Error, Result};
 use crate::internal::{
@@ -189,9 +189,10 @@ pub fn encrypt_bytes_to_multiple_v2(
 
 /// Encrypt bytes to multiple recipients with a specific symmetric algorithm.
 ///
-/// Uses SEIPD v1 (RFC 4880, integrity-protected with MDC).
-/// Like [`encrypt_bytes_to_multiple`], but allows choosing the symmetric cipher.
-/// RFC 9580 requires implementations to support both AES-128 and AES-256.
+/// Uses the recipient version to choose SEIPD v1 or v2, just like
+/// [`encrypt_bytes_to_multiple`]. If any V4 recipient uses ML-KEM-768+X25519,
+/// RFC 9980 section 4.3.1 requires AES-128, AES-192 or AES-256. Other
+/// choices return [`Error::InvalidInput`].
 ///
 /// # Arguments
 /// * `recipient_keys` - Slice of recipient public keys (armored or binary)
@@ -236,7 +237,24 @@ pub fn encrypt_bytes_to_multiple_with_algo(
         return encrypt_with_seipd_v2(&encryption_keys, plaintext, armor, sym_algo);
     }
 
-    let mut rng = thread_rng();
+    // V4 uses a v3 PKESK. A single session key is shared by all recipients,
+    // so even one composite subkey restricts the cipher for the whole message.
+    if encryption_keys
+        .iter()
+        .any(|key| key.key.algorithm().is_pqc())
+        && !matches!(
+            sym_algo,
+            SymmetricKeyAlgorithm::AES128
+                | SymmetricKeyAlgorithm::AES192
+                | SymmetricKeyAlgorithm::AES256
+        )
+    {
+        return Err(Error::InvalidInput(
+            "V4 ML-KEM recipients require AES-128, AES-192 or AES-256".into(),
+        ));
+    }
+
+    let mut rng = rng();
 
     // Build the encrypted message using SEIPD v1 (MDC)
     let mut builder =
@@ -382,7 +400,7 @@ pub fn sign_and_encrypt_to_multiple(
             return Err(Error::NoSigningSubkey);
         };
 
-    let mut rng = thread_rng();
+    let mut rng = rng();
     let signer_pwd: Password = signer_password.into();
 
     // The SEIPD-typed MessageBuilder's `sign` and `encrypt_to_key` methods
@@ -518,7 +536,7 @@ pub fn sign_and_encrypt_to_multiple_with_hidden(
             return Err(Error::NoSigningSubkey);
         };
 
-    let mut rng = thread_rng();
+    let mut rng = rng();
     let signer_pwd: Password = signer_password.into();
 
     if recipients_version == KeyVersion::V6 {
@@ -611,7 +629,7 @@ pub fn encrypt_bytes_to_multiple_with_hidden(
     let (visible_subkeys, hidden_subkeys, recipients_version) =
         collect_visible_and_hidden_keys(visible_recipient_keys, hidden_recipient_keys)?;
 
-    let mut rng = thread_rng();
+    let mut rng = rng();
 
     if recipients_version == KeyVersion::V6 {
         let mut builder = MessageBuilder::from_bytes("", plaintext.to_vec()).seipd_v2(
@@ -749,6 +767,7 @@ pub(crate) fn collect_encryption_keys(
 
     for key_data in recipient_keys {
         let public_key = parse_public_key(key_data)?;
+        crate::internal::validate_direct_signature(&public_key.primary_key, &public_key.details)?;
         let primary_version = public_key.primary_key.version();
         match recipients_version {
             None => recipients_version = Some(primary_version),
@@ -803,7 +822,7 @@ fn encrypt_with_seipd_v2(
     armor: bool,
     sym_algo: SymmetricKeyAlgorithm,
 ) -> Result<Vec<u8>> {
-    let mut rng = thread_rng();
+    let mut rng = rng();
 
     let mut builder = MessageBuilder::from_bytes("", plaintext.to_vec()).seipd_v2(
         &mut rng,

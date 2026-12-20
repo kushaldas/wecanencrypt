@@ -60,6 +60,36 @@
 //! | `Rsa2k` | RSA 2048-bit | RSA 2048-bit | Slow |
 //! | `Rsa4k` | RSA 4096-bit | RSA 4096-bit | Very Slow |
 //!
+//! ## Post-quantum OpenPGP
+//!
+//! Enable the `pqc` feature and choose an [RFC 9980](https://www.rfc-editor.org/rfc/rfc9980.html)
+//! suite explicitly. The following V6 certificate combines ML-DSA-65 and
+//! Ed25519 for certification and signing, and ML-KEM-768 and X25519 for
+//! encryption. Use the same message APIs as for classical certificates.
+//!
+//! ```no_run
+//! # #[cfg(feature = "pqc")]
+//! # fn example() -> wecanencrypt::Result<()> {
+//! use wecanencrypt::{create_key_v6_simple, decrypt_bytes, encrypt_bytes,
+//!                      sign_bytes_detached, verify_bytes_detached, CipherSuite};
+//!
+//! let key = create_key_v6_simple("passphrase", &["Alice <alice@example.org>"],
+//!                                CipherSuite::MlDsa65Ed25519)?;
+//! let public = key.public_key.as_bytes();
+//! let data = b"hello";
+//! let signature = sign_bytes_detached(&key.secret_key, data, "passphrase")?;
+//! assert!(verify_bytes_detached(public, data, signature.as_bytes())?);
+//! let encrypted = encrypt_bytes(public, data, false)?;
+//! assert_eq!(decrypt_bytes(&key.secret_key, &encrypted, "passphrase")?, data);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! Every recipient encryption subkey must use a composite KEM for a message
+//! to have post-quantum confidentiality. A classical recipient can recover
+//! the same session key. Check [`KeyAlgorithm`] when choosing recipients.
+//! Current SSH and OpenPGP-card operations cannot use RFC 9980 key material.
+//!
 //! ## Features
 //!
 //! - `keystore` (default): SQLite-backed key storage.
@@ -68,7 +98,7 @@
 //! - `card`: transport-agnostic OpenPGP-card operations.
 //! - `card-pcsc`: desktop PC/SC transport; implies `card`.
 //! - `card-external`: mobile or custom transport provider; implies `card`.
-//! - `draft-pqc`: exposes rPGP's `pqc` support (RFC 9980); retained feature name for compatibility.
+//! - `pqc` enables RFC 9980 software keys. `draft-pqc` remains an alias.
 //!
 //! ## Security Defaults
 //!

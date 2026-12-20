@@ -17,23 +17,20 @@ use pgp::packet::{
     PacketTrait, Signature, SignatureConfig, SignatureType, Subpacket, SubpacketData, UserId,
 };
 use pgp::types::{KeyDetails, KeyVersion, PacketHeaderVersion, Password, SignedUser, Timestamp};
-use rand::thread_rng;
+use rand::rng;
 use std::time::SystemTime;
 use zeroize::Zeroizing;
 
 use crate::error::{Error, Result};
 use crate::internal::{
-    extract_uid_email, fingerprint_to_hex, is_primary_secret_key_revoked, parse_key,
-    parse_public_key, parse_secret_key, public_key_to_armored, secret_key_to_bytes,
-    validate_secret_signing_usage, SigningKeyUsage,
+    binding_hash_allowed, extract_uid_email, fingerprint_to_hex,
+    most_recent_verified_subkey_binding, parse_key, parse_public_key, parse_secret_key,
+    public_key_to_armored, secret_key_to_bytes, validate_secret_signing_usage, SigningKeyUsage,
 };
 use crate::types::{CertificationType, CipherSuite, GeneratedKey, SubkeyFlags};
 
 fn ensure_secret_primary_not_revoked(secret_key: &SignedSecretKey) -> Result<()> {
-    if is_primary_secret_key_revoked(secret_key) {
-        return Err(Error::KeyRevoked);
-    }
-    Ok(())
+    validate_secret_signing_usage(secret_key, SigningKeyUsage::KeyMaintenance)
 }
 
 fn ensure_secret_primary_usable_for_external_certification(
@@ -66,6 +63,19 @@ fn create_key_internal(
         ));
     }
 
+    if key_version == KeyVersion::V4 && !cipher.is_allowed_for_v4() {
+        return Err(Error::InvalidInput(format!(
+            "{} requires V6 keys. Use create_key_v6 or create_key_v6_simple.",
+            cipher.name()
+        )));
+    }
+    #[cfg(feature = "pqc")]
+    if cipher == CipherSuite::Ed25519MlKem768 && !which_keys.encryption {
+        return Err(Error::InvalidInput(
+            "Ed25519MlKem768 requires an encryption subkey".into(),
+        ));
+    }
+
     // RFC 9580 §9.2 forbids Ed25519Legacy + ECDH(Curve25519) under V6. Reject
     // the combo up front so the error message points at the mistake.
     if key_version == KeyVersion::V6 && !cipher.is_allowed_for_v6() {
@@ -75,15 +85,15 @@ fn create_key_internal(
         )));
     }
 
-    let mut rng = thread_rng();
+    let mut rng = rng();
 
     // Get key types for primary and subkeys
     let primary_key_type = cipher.primary_key_type();
     let encryption_key_type = cipher.encryption_key_type();
+    let uses_pqc = encryption_key_type.to_alg().is_pqc();
 
-    // Note: Key expiration is set via self-signatures after generation in pgp 0.19.
-    // The builder does not support setting expiration during key creation,
-    // but creation time CAN be set via the created_at field.
+    // The builder sets creation time. Apply expiry to the self-signatures
+    // after generating and binding all subkeys.
     let creation_timestamp = match creation_time {
         Some(dt) => {
             let systime: SystemTime = dt
@@ -182,6 +192,15 @@ fn create_key_internal(
         .can_encrypt(EncryptionCaps::None)
         .primary_user_id(user_ids[0].to_string());
 
+    // Advertise the RFC 9980 section 7.1 preferences for both packet formats.
+    if uses_pqc {
+        use pgp::crypto::{aead::AeadAlgorithm, sym::SymmetricKeyAlgorithm::AES256};
+        key_params
+            .feature_seipd_v2(true)
+            .preferred_symmetric_algorithms(vec![AES256].into())
+            .preferred_aead_algorithms(vec![(AES256, AeadAlgorithm::Ocb)].into());
+    }
+
     if let Some(ts) = creation_timestamp {
         key_params.created_at(ts);
     }
@@ -258,10 +277,15 @@ fn create_key_internal(
 
 /// Generate a V4 (RFC 4880) OpenPGP key pair.
 ///
-/// This is the compatibility-first entry point: it produces the key format
-/// that every existing OpenPGP implementation understands. For V6 (RFC 9580)
-/// use [`create_key_v6`]; both share the same parameter list so call sites
-/// can switch versions by changing one function name.
+/// For V6 (RFC 9580) use [`create_key_v6`] with the same arguments.
+/// With `pqc`, `Ed25519MlKem768` combines Ed25519 signatures with a required
+/// ML-KEM-768+X25519 encryption subkey. Both peers need RFC 9980 support
+/// for encryption even though the certificate uses V4 packets.
+///
+/// # Errors
+/// Returns [`Error::InvalidInput`] for an empty user ID list, a V6-only
+/// suite, or a migration suite without its encryption subkey. Generation
+/// and serialization failures are reported through [`Error`].
 ///
 /// # Arguments
 /// * `password` - Password to protect the secret key
@@ -317,15 +341,20 @@ pub fn create_key(
 
 /// Generate a V6 (RFC 9580) OpenPGP key pair.
 ///
-/// Parameter list mirrors [`create_key`] exactly; the only difference is the
-/// packet version produced. The legacy [`CipherSuite::Cv25519`] is forbidden
-/// under V6 (RFC 9580 §9.2) and returns `Error::InvalidInput`; use
-/// [`CipherSuite::Cv25519Modern`] or [`CipherSuite::Cv448Modern`] instead.
+/// Accepts the same arguments as [`create_key`]. With `pqc`, choose a
+/// composite ML-DSA or hash-based SLH-DSA suite for RFC 9980 signatures.
+/// The primary always certifies. Set `can_primary_sign` to allow document
+/// signatures by the primary, including when omitting the signing subkey.
 /// All subkeys are V6 to satisfy the primary/subkey version-parity rule in
 /// RFC 9580 §10.1.1.
 ///
 /// Password-protected V6 secret keys use rpgp's V6 defaults (Argon2id S2K +
 /// AES-256 + OCB) per RFC 9580 §3.7.2.
+///
+/// # Errors
+/// Returns [`Error::InvalidInput`] for legacy [`CipherSuite::Cv25519`],
+/// missing user IDs, or `Ed25519MlKem768` without an encryption subkey.
+/// Key generation, expiry updates, and serialization can also fail.
 ///
 /// # Example
 ///
@@ -396,10 +425,15 @@ pub fn create_key_simple(password: &str, user_ids: &[&str]) -> Result<GeneratedK
 
 /// Generate a V6 (RFC 9580) key with default settings.
 ///
-/// Convenience wrapper around [`create_key`] that produces a V6 key with all
-/// subkeys and no expiration. Unlike [`create_key_simple`], V6 cannot use the
-/// legacy [`CipherSuite::Cv25519`] suite - callers must pick one of the modern
-/// suites. The default here is [`CipherSuite::Cv25519Modern`] (Ed25519 + X25519).
+/// Calls [`create_key_v6`] with a certification-only primary and separate
+/// encryption, signing and authentication subkeys. None expire by default.
+/// Enabling `pqc` adds RFC 9980 suites such as `MlDsa65Ed25519`. These
+/// generate larger certificates and signatures. SLH-DSA key generation
+/// and signing in particular can take considerable time.
+///
+/// # Errors
+/// Propagates [`create_key_v6`] errors, including [`Error::InvalidInput`]
+/// when the selected suite is incompatible with V6.
 ///
 /// # Arguments
 /// * `password` - Password to protect the secret key
@@ -738,22 +772,8 @@ where
     matches!(
         sig.typ(),
         Some(SignatureType::SubkeyBinding) | Some(SignatureType::SubkeyRevocation)
-    ) && sig.verify_subkey_binding(primary, subkey_key).is_ok()
-}
-
-fn most_recent_verified_subkey_binding<'a, K>(
-    primary: &pgp::packet::PublicKey,
-    signatures: &'a [Signature],
-    subkey_key: &K,
-) -> Option<&'a Signature>
-where
-    K: pgp::types::KeyDetails + pgp::ser::Serialize,
-{
-    signatures
-        .iter()
-        .filter(|sig| sig.typ() == Some(SignatureType::SubkeyBinding))
-        .filter(|sig| sig.verify_subkey_binding(primary, subkey_key).is_ok())
-        .max_by_key(|sig| sig.created().map(|t| t.as_secs()).unwrap_or(0))
+    ) && (sig.typ() != Some(SignatureType::SubkeyBinding) || binding_hash_allowed(sig, subkey_key))
+        && sig.verify_subkey_binding(primary, subkey_key).is_ok()
 }
 
 /// True if `sig` is a direct-key signature (0x1F) or self key-revocation
@@ -787,8 +807,7 @@ fn renew_subkey_binding(
     binding: &Signature,
     expiry: pgp::types::ExpirationDuration,
 ) -> Result<Signature> {
-    let mut config =
-        SignatureConfig::from_key(&mut thread_rng(), primary, SignatureType::SubkeyBinding)?;
+    let mut config = SignatureConfig::from_key(&mut rng(), primary, SignatureType::SubkeyBinding)?;
     config.hashed_subpackets = vec![
         Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now()))?,
         Subpacket::regular(SubpacketData::IssuerFingerprint(primary.fingerprint()))?,
@@ -1049,7 +1068,7 @@ pub fn update_primary_expiry(
     expiry_time: jiff::Timestamp,
     password: &str,
 ) -> Result<Vec<u8>> {
-    let mut rng = thread_rng();
+    let mut rng = rng();
     let secret_key = parse_secret_key(key_data)?;
     ensure_secret_primary_not_revoked(&secret_key)?;
     let password = Password::from(password);
@@ -1253,7 +1272,7 @@ pub fn update_primary_expiry(
 /// assert_eq!(info.user_ids.len(), 2);
 /// ```
 pub fn add_uid(key_data: &[u8], uid: &str, password: &str) -> Result<Vec<u8>> {
-    let mut rng = thread_rng();
+    let mut rng = rng();
     let secret_key = parse_secret_key(key_data)?;
     ensure_secret_primary_not_revoked(&secret_key)?;
     let password = Password::from(password);
@@ -1318,7 +1337,7 @@ pub fn add_uid(key_data: &[u8], uid: &str, password: &str) -> Result<Vec<u8>> {
 /// let revoked = revoke_uid(&with_uid, "Old Email <old@example.com>", "password").unwrap();
 /// ```
 pub fn revoke_uid(key_data: &[u8], uid: &str, password: &str) -> Result<Vec<u8>> {
-    let mut rng = thread_rng();
+    let mut rng = rng();
     let secret_key = parse_secret_key(key_data)?;
     ensure_secret_primary_not_revoked(&secret_key)?;
     let password = Password::from(password);
@@ -1410,7 +1429,7 @@ pub fn revoke_uid(key_data: &[u8], uid: &str, password: &str) -> Result<Vec<u8>>
 /// let revoked = revoke_key(&key.secret_key, "password").unwrap();
 /// ```
 pub fn revoke_key(key_data: &[u8], password: &str) -> Result<Vec<u8>> {
-    let mut rng = thread_rng();
+    let mut rng = rng();
     let secret_key = parse_secret_key(key_data)?;
     let password = Password::from(password);
 
@@ -1498,7 +1517,7 @@ pub fn revoke_key(key_data: &[u8], password: &str) -> Result<Vec<u8>> {
 /// assert_eq!(decrypted, b"test");
 /// ```
 pub fn update_password(key_data: &[u8], old_password: &str, new_password: &str) -> Result<Vec<u8>> {
-    let mut rng = thread_rng();
+    let mut rng = rng();
     let secret_key = parse_secret_key(key_data)?;
     let old_pw = Password::from(old_password);
     let new_pw = Password::from(new_password);
@@ -1578,7 +1597,7 @@ pub fn certify_key(
     user_ids: Option<&[&str]>,
     password: &str,
 ) -> Result<Vec<u8>> {
-    let mut rng = thread_rng();
+    let mut rng = rng();
 
     // Parse the certifier's secret key
     let certifier = parse_secret_key(certifier_data)?;

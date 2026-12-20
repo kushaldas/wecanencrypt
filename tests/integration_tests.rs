@@ -489,7 +489,7 @@ mod signing {
     }
 
     fn raw_primary_detached_signature(secret_key: &SignedSecretKey, data: &[u8]) -> String {
-        let mut rng = rand::thread_rng();
+        let mut rng = rand::rng();
         let signature = DetachedSignature::sign_binary_data(
             &mut rng,
             &secret_key.primary_key,
@@ -504,7 +504,7 @@ mod signing {
     }
 
     fn raw_primary_inline_signature(secret_key: &SignedSecretKey, data: &[u8]) -> Vec<u8> {
-        let mut rng = rand::thread_rng();
+        let mut rng = rand::rng();
         let mut builder = MessageBuilder::from_bytes("", data.to_vec());
         builder.sign(
             &secret_key.primary_key,
@@ -518,7 +518,7 @@ mod signing {
     }
 
     fn raw_primary_cleartext_signature(secret_key: &SignedSecretKey, data: &[u8]) -> Vec<u8> {
-        let mut rng = rand::thread_rng();
+        let mut rng = rand::rng();
         let text = String::from_utf8_lossy(data);
         CleartextSignedMessage::sign(
             &mut rng,
@@ -1126,7 +1126,7 @@ mod key_flag_policy {
     ) -> Vec<u8> {
         let secret_key = parse_secret(secret_data);
         let password_obj: Password = password.into();
-        let mut rng = rand::thread_rng();
+        let mut rng = rand::rng();
 
         let mut new_users = Vec::new();
         for signed_user in &secret_key.details.users {
@@ -1201,7 +1201,7 @@ mod key_flag_policy {
         sign_flag: bool,
         auth_flag: bool,
     ) -> Signature {
-        let mut rng = rand::thread_rng();
+        let mut rng = rand::rng();
         let mut flags = KeyFlags::default();
         flags.set_sign(sign_flag);
         flags.set_authentication(auth_flag);
@@ -1643,7 +1643,7 @@ mod merge_secret_dispatch {
     }
 
     fn attacker_signed_uid(attacker: &SignedSecretKey, uid: &str) -> SignedUser {
-        let mut rng = rand::thread_rng();
+        let mut rng = rand::rng();
         let user_id = UserId::from_str(PacketHeaderVersion::New, uid).expect("create UID");
         let mut config =
             SignatureConfig::from_key(&mut rng, &attacker.primary_key, SignatureType::CertPositive)

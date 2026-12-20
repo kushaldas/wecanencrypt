@@ -24,13 +24,12 @@ use std::time::SystemTime;
 use pgp::composed::{SignedPublicKey, SignedPublicSubKey, SignedSecretKey, SignedSecretSubKey};
 use pgp::packet::{Signature, SignatureType};
 use pgp::ser::Serialize;
-use pgp::types::{KeyDetails, SignedUser, Tag, VerifyingKey};
+use pgp::types::{KeyDetails, KeyVersion, SignedUser, Tag, VerifyingKey};
 
 use crate::error::{Error, Result};
 
 /// Purpose-specific policy for signing-capable keys.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // KeyMaintenance is used only with the `card` feature
 pub(crate) enum SigningKeyUsage {
     /// Ordinary document, message, or detached signatures.
     DataSignature,
@@ -85,18 +84,37 @@ pub(crate) fn is_secret_subkey_revoked(
     any_verified_subkey_revocation(primary, &subkey.signatures, subkey.key.public_key())
 }
 
+/// RFC 9980 section 7.2 also applies to a classical primary certifying
+/// a composite encryption subkey. Inspect the bound key, not the issuer.
+pub(crate) fn binding_hash_allowed(sig: &Signature, subkey: &impl KeyDetails) -> bool {
+    use pgp::crypto::hash::HashAlgorithm::{Md5, Ripemd160, Sha1};
+    !subkey.algorithm().is_pqc() || !matches!(sig.hash_alg(), None | Some(Md5 | Sha1 | Ripemd160))
+}
+
+/// Share binding policy between key selection, metadata and renewal.
+pub(crate) fn most_recent_verified_subkey_binding<'a, K>(
+    primary: &pgp::packet::PublicKey,
+    signatures: &'a [Signature],
+    subkey_key: &K,
+) -> Option<&'a Signature>
+where
+    K: pgp::types::KeyDetails + pgp::ser::Serialize,
+{
+    signatures
+        .iter()
+        .filter(|sig| sig.typ() == Some(SignatureType::SubkeyBinding))
+        .filter(|sig| binding_hash_allowed(sig, subkey_key))
+        .filter(|sig| sig.verify_subkey_binding(primary, subkey_key).is_ok())
+        .max_by_key(|sig| sig.created().map(|t| t.as_secs()).unwrap_or(0))
+}
+
 /// Find the most recent cryptographically verified binding signature for a
 /// public subkey.
 pub(crate) fn most_recent_verified_binding_sig<'a>(
     primary: &pgp::packet::PublicKey,
     subkey: &'a SignedPublicSubKey,
 ) -> Option<&'a pgp::packet::Signature> {
-    subkey
-        .signatures
-        .iter()
-        .filter(|sig| sig.typ() == Some(SignatureType::SubkeyBinding))
-        .filter(|sig| sig.verify_subkey_binding(primary, &subkey.key).is_ok())
-        .max_by_key(|sig| sig.created().map(|t| t.as_secs()).unwrap_or(0))
+    most_recent_verified_subkey_binding(primary, &subkey.signatures, &subkey.key)
 }
 
 /// Find the most recent cryptographically verified binding signature for a
@@ -105,15 +123,7 @@ pub(crate) fn most_recent_verified_secret_binding_sig<'a>(
     primary: &pgp::packet::PublicKey,
     subkey: &'a SignedSecretSubKey,
 ) -> Option<&'a pgp::packet::Signature> {
-    subkey
-        .signatures
-        .iter()
-        .filter(|sig| sig.typ() == Some(SignatureType::SubkeyBinding))
-        .filter(|sig| {
-            sig.verify_subkey_binding(primary, subkey.key.public_key())
-                .is_ok()
-        })
-        .max_by_key(|sig| sig.created().map(|t| t.as_secs()).unwrap_or(0))
+    most_recent_verified_subkey_binding(primary, &subkey.signatures, subkey.key.public_key())
 }
 
 /// Check whether a verified subkey binding signature grants signing use.
@@ -244,20 +254,44 @@ fn most_recent_verified_self_sig<'a>(
         .max_by_key(|sig| sig.created().map(|t| t.as_secs()).unwrap_or(0))
 }
 
-/// Check if key details have the signing flag set on the most recent
-/// self-signature.
-///
-/// Per RFC 4880 §5.2.3.3, only the most recent self-signature per UID
-/// is authoritative. This checks whether any UID's most recent
-/// self-signature grants the signing capability.
-///
-/// This is the single source of truth for primary-key signing-capability checks.
-/// The self-signature must verify against `primary` before its key flags are
-/// trusted.
+/// RFC 9580 puts V6 primary-key metadata on a direct-key self-signature.
+/// Verify the issuer before comparing creation times or trusting flags.
+fn verified_direct_signature<'a>(
+    primary: &pgp::packet::PublicKey,
+    details: &'a pgp::composed::SignedKeyDetails,
+) -> Option<&'a Signature> {
+    details
+        .direct_signatures
+        .iter()
+        .filter(|sig| sig.typ() == Some(SignatureType::Key) && sig.verify_key(primary).is_ok())
+        .max_by_key(|sig| sig.created())
+}
+
+/// A V6 certificate requires a valid direct-key self-signature, even when
+/// the operation uses a subkey. V4 certificates can rely on UID bindings.
+pub(crate) fn validate_direct_signature(
+    primary: &pgp::packet::PublicKey,
+    details: &pgp::composed::SignedKeyDetails,
+) -> Result<()> {
+    if primary.version() == KeyVersion::V6 && verified_direct_signature(primary, details).is_none()
+    {
+        return Err(Error::InvalidInput(
+            "V6 certificate lacks a valid direct-key self-signature".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Read signing permission from the verified V6 direct-key signature
+/// or the most recent verified V4 self-certification on each user ID.
 pub(crate) fn can_details_sign(
     primary: &pgp::packet::PublicKey,
     details: &pgp::composed::SignedKeyDetails,
 ) -> bool {
+    if primary.version() == KeyVersion::V6 {
+        return verified_direct_signature(primary, details)
+            .is_some_and(|sig| sig.key_flags().sign());
+    }
     for user in &details.users {
         if let Some(sig) = most_recent_verified_self_sig(primary, user) {
             if sig.key_flags().sign() {
@@ -290,6 +324,10 @@ pub(crate) fn can_secret_primary_sign(key: &SignedSecretKey) -> bool {
 /// signatures when explicitly uploaded to the card's signing slot.
 #[cfg(feature = "card")]
 pub(crate) fn can_primary_certify(key: &SignedPublicKey) -> bool {
+    if key.primary_key.version() == KeyVersion::V6 {
+        return verified_direct_signature(&key.primary_key, &key.details)
+            .is_some_and(|sig| sig.key_flags().certify());
+    }
     key.details.users.iter().any(|u| {
         most_recent_verified_self_sig(&key.primary_key, u)
             .map(|sig| sig.key_flags().certify())
@@ -314,13 +352,14 @@ pub(crate) fn is_primary_secret_key_revoked(key: &SignedSecretKey) -> bool {
         .any(|sig| sig.verify_key(primary_pub).is_ok())
 }
 
-/// Check if the primary key is valid for verification (not revoked).
+/// Check revocation and the required V6 direct-key signature before verification.
 ///
 /// Note: Expiry is NOT checked here because expired keys should still
 /// verify old signatures - expiry means "don't create new signatures",
 /// not "existing signatures are invalid".
 pub(crate) fn is_primary_key_valid_for_verification(key: &SignedPublicKey) -> bool {
     !is_primary_key_revoked(key)
+        && validate_direct_signature(&key.primary_key, &key.details).is_ok()
 }
 
 /// Compute primary-key expiration from key details and creation time.
@@ -329,13 +368,19 @@ pub(crate) fn is_primary_key_valid_for_verification(key: &SignedPublicKey) -> bo
 /// Both `SignedPublicKey` and `SignedSecretKey` share `details: SignedKeyDetails`,
 /// so callers can pass `&key.details` regardless of key type.
 ///
-/// Per RFC 4880, newer self-signatures supersede older ones. We find
-/// the self-signature with the latest creation timestamp that contains
-/// a key expiration subpacket.
+/// V6 uses the latest verified direct-key signature, including removal of
+/// an earlier expiry. V4 retains the latest UID certification with an expiry.
 pub(crate) fn primary_expiration_from_details(
-    creation_time: SystemTime,
+    primary: &pgp::packet::PublicKey,
     details: &pgp::composed::SignedKeyDetails,
 ) -> Option<SystemTime> {
+    let creation_time: SystemTime = primary.created_at().into();
+    if primary.version() == KeyVersion::V6 {
+        let duration = verified_direct_signature(primary, details)?
+            .key_expiration_time()?
+            .as_secs()?;
+        return Some(creation_time + std::time::Duration::from_secs(duration.into()));
+    }
     let mut newest_created: Option<SystemTime> = None;
     let mut newest_validity = None;
 
@@ -385,9 +430,9 @@ pub(crate) fn validate_public_signing_usage(
         return Err(Error::KeyRevoked);
     }
 
+    validate_direct_signature(&key.primary_key, &key.details)?;
     if matches!(usage, SigningKeyUsage::DataSignature) {
-        let creation_time: SystemTime = key.primary_key.created_at().into();
-        if let Some(exp) = primary_expiration_from_details(creation_time, &key.details) {
+        if let Some(exp) = primary_expiration_from_details(&key.primary_key, &key.details) {
             if exp < SystemTime::now() {
                 return Err(Error::KeyExpired);
             }
@@ -407,9 +452,11 @@ pub(crate) fn validate_secret_signing_usage(
         return Err(Error::KeyRevoked);
     }
 
+    validate_direct_signature(key.primary_key.public_key(), &key.details)?;
     if matches!(usage, SigningKeyUsage::DataSignature) {
-        let creation_time: SystemTime = key.primary_key.created_at().into();
-        if let Some(exp) = primary_expiration_from_details(creation_time, &key.details) {
+        if let Some(exp) =
+            primary_expiration_from_details(key.primary_key.public_key(), &key.details)
+        {
             if exp < SystemTime::now() {
                 return Err(Error::KeyExpired);
             }
@@ -433,7 +480,7 @@ pub(crate) fn validate_primary_key_signing_usage(
 ///
 /// Convenience wrapper over [`primary_expiration_from_details`] for `SignedPublicKey`.
 pub(crate) fn get_key_expiration(key: &SignedPublicKey) -> Option<SystemTime> {
-    primary_expiration_from_details(key.primary_key.created_at().into(), &key.details)
+    primary_expiration_from_details(&key.primary_key, &key.details)
 }
 
 /// Return the first primary-key revocation signature that cryptographically
