@@ -24,7 +24,7 @@ use std::time::SystemTime;
 use pgp::composed::{SignedPublicKey, SignedPublicSubKey, SignedSecretKey, SignedSecretSubKey};
 use pgp::packet::{Signature, SignatureType};
 use pgp::ser::Serialize;
-use pgp::types::{KeyDetails, KeyVersion, SignedUser, Tag, VerifyingKey};
+use pgp::types::{KeyDetails, KeyVersion, SignedUser, Tag, Timestamp, VerifyingKey};
 
 use crate::error::{Error, Result};
 
@@ -255,15 +255,30 @@ fn most_recent_verified_self_sig<'a>(
 }
 
 /// RFC 9580 puts V6 primary-key metadata on a direct-key self-signature.
-/// Verify the issuer before comparing creation times or trusting flags.
+/// Select the newest verified signature live at the reference time.
+/// Signature expiration is relative to the signature's own creation time
+/// (RFC 9580 section 5.2.3.18), independently of key expiration.
 fn verified_direct_signature<'a>(
     primary: &pgp::packet::PublicKey,
     details: &'a pgp::composed::SignedKeyDetails,
+    at: Timestamp,
 ) -> Option<&'a Signature> {
     details
         .direct_signatures
         .iter()
-        .filter(|sig| sig.typ() == Some(SignatureType::Key) && sig.verify_key(primary).is_ok())
+        .filter(|sig| sig.typ() == Some(SignatureType::Key))
+        .filter(|sig| {
+            let Some(created) = sig.created() else {
+                return false;
+            };
+            let Some(age) = at.as_secs().checked_sub(created.as_secs()) else {
+                return false;
+            };
+            sig.signature_expiration_time()
+                .and_then(|duration| duration.as_secs())
+                .is_none_or(|lifetime| age < lifetime)
+        })
+        .filter(|sig| sig.verify_key(primary).is_ok())
         .max_by_key(|sig| sig.created())
 }
 
@@ -273,7 +288,8 @@ pub(crate) fn validate_direct_signature(
     primary: &pgp::packet::PublicKey,
     details: &pgp::composed::SignedKeyDetails,
 ) -> Result<()> {
-    if primary.version() == KeyVersion::V6 && verified_direct_signature(primary, details).is_none()
+    if primary.version() == KeyVersion::V6
+        && verified_direct_signature(primary, details, Timestamp::now()).is_none()
     {
         return Err(Error::InvalidInput(
             "V6 certificate lacks a valid direct-key self-signature".into(),
@@ -289,7 +305,7 @@ pub(crate) fn can_details_sign(
     details: &pgp::composed::SignedKeyDetails,
 ) -> bool {
     if primary.version() == KeyVersion::V6 {
-        return verified_direct_signature(primary, details)
+        return verified_direct_signature(primary, details, Timestamp::now())
             .is_some_and(|sig| sig.key_flags().sign());
     }
     for user in &details.users {
@@ -325,7 +341,7 @@ pub(crate) fn can_secret_primary_sign(key: &SignedSecretKey) -> bool {
 #[cfg(feature = "card")]
 pub(crate) fn can_primary_certify(key: &SignedPublicKey) -> bool {
     if key.primary_key.version() == KeyVersion::V6 {
-        return verified_direct_signature(&key.primary_key, &key.details)
+        return verified_direct_signature(&key.primary_key, &key.details, Timestamp::now())
             .is_some_and(|sig| sig.key_flags().certify());
     }
     key.details.users.iter().any(|u| {
@@ -352,14 +368,35 @@ pub(crate) fn is_primary_secret_key_revoked(key: &SignedSecretKey) -> bool {
         .any(|sig| sig.verify_key(primary_pub).is_ok())
 }
 
-/// Check revocation and the required V6 direct-key signature before verification.
-///
-/// Note: Expiry is NOT checked here because expired keys should still
-/// verify old signatures - expiry means "don't create new signatures",
-/// not "existing signatures are invalid".
-pub(crate) fn is_primary_key_valid_for_verification(key: &SignedPublicKey) -> bool {
-    !is_primary_key_revoked(key)
-        && validate_direct_signature(&key.primary_key, &key.details).is_ok()
+/// Signing permissions on a non-revoked certificate. Individual subkeys
+/// must still pass their own binding and revocation checks.
+#[derive(PartialEq, Eq)]
+pub(crate) enum VerificationScope {
+    PrimaryAndSubkeys,
+    SubkeysOnly,
+}
+
+/// Evaluate V6 metadata at the data signature's hashed creation time.
+/// Later changes to the direct signature must not alter historical flags.
+pub(crate) fn verification_scope(
+    key: &SignedPublicKey,
+    sig: &Signature,
+) -> Option<VerificationScope> {
+    if is_primary_key_revoked(key) {
+        return None;
+    }
+    let primary_can_sign = if key.primary_key.version() == KeyVersion::V6 {
+        verified_direct_signature(&key.primary_key, &key.details, sig.created()?)?
+            .key_flags()
+            .sign()
+    } else {
+        can_primary_sign(key)
+    };
+    Some(if primary_can_sign {
+        VerificationScope::PrimaryAndSubkeys
+    } else {
+        VerificationScope::SubkeysOnly
+    })
 }
 
 /// Compute primary-key expiration from key details and creation time.
@@ -376,7 +413,7 @@ pub(crate) fn primary_expiration_from_details(
 ) -> Option<SystemTime> {
     let creation_time: SystemTime = primary.created_at().into();
     if primary.version() == KeyVersion::V6 {
-        let duration = verified_direct_signature(primary, details)?
+        let duration = verified_direct_signature(primary, details, Timestamp::now())?
             .key_expiration_time()?
             .as_secs()?;
         return Some(creation_time + std::time::Duration::from_secs(duration.into()));

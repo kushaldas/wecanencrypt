@@ -631,6 +631,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ssh_sign_imported_rsa_with_unequal_prime_sizes() {
+        use pgp::crypto::public_key::PublicKeyAlgorithm;
+        use pgp::ser::Serialize;
+        use pgp::types::{KeyVersion, Mpi};
+        use sha2::Digest;
+
+        // A 2049-bit key has 1024- and 1025-bit primes. Encode the MPIs
+        // without limb padding, as they appear in an imported OpenPGP key.
+        let secret = pgp::crypto::rsa::SecretKey::generate(&mut rand::rng(), 2049).unwrap();
+        let public = PublicParams::RSA((&secret).into());
+        let (d, p, q, u) = secret.to_bytes().unwrap();
+        let mut encoded = Vec::new();
+        for component in [d, p, q, u] {
+            Mpi::from_slice(&component).to_writer(&mut encoded).unwrap();
+        }
+        let imported = PlainSecretParams::try_from_reader_no_checksum(
+            encoded.as_slice(),
+            KeyVersion::V4,
+            PublicKeyAlgorithm::RSA,
+            &public,
+        )
+        .unwrap();
+
+        let digest = sha2::Sha256::digest(b"SSH authentication");
+        let result =
+            ssh_raw_sign_with_params(&public, &imported, &digest, SshHashAlgorithm::Sha256)
+                .unwrap();
+        let SshSignResult::Rsa(signature) = result else {
+            panic!("expected RSA signature");
+        };
+        let PublicParams::RSA(params) = public else {
+            unreachable!();
+        };
+        params
+            .key
+            .verify(
+                rsa::Pkcs1v15Sign::new::<rsa::sha2::Sha256>(),
+                &digest,
+                &signature,
+            )
+            .unwrap();
+    }
+
+    #[test]
     fn test_base64_encode() {
         assert_eq!(base64_encode(b""), "");
         assert_eq!(base64_encode(b"f"), "Zg==");

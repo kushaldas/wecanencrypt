@@ -252,8 +252,9 @@ pub(crate) fn get_key_bit_size(key: &impl KeyDetails) -> usize {
 
 /// Reconstruct the RSA key for SSH signing and card provisioning.
 ///
-/// Derive storage widths from the public modulus. The RSA constructor validates
-/// the components and computes the CRT values required by the card.
+/// Decode each factor at its encoded width. The wide-prime constructor
+/// validates the components and uses a public modulus-derived width for
+/// private operations, even when the primes have different sizes.
 pub(crate) fn rsa_private_key(
     public: &pgp::types::RsaPublicParams,
     secret: &pgp::crypto::rsa::SecretKey,
@@ -267,16 +268,17 @@ pub(crate) fn rsa_private_key(
         Zeroizing::new(q),
         Zeroizing::new(u),
     );
-    let bits = public.key.n_bits_precision();
-    let decode = |bytes: &[u8], width| {
+    let decode = |bytes: &[u8]| {
+        // rPGP bounds RSA components to the size of the modulus.
+        let width = bytes.len() as u32 * 8;
         BoxedUint::from_be_slice(bytes, width)
             .map_err(|e| Error::Crypto(format!("Invalid RSA component: {e}")))
     };
-    rsa::PrivateKey::from_components(
+    rsa::PrivateKey::from_components_with_wide_primes(
         public.key.n().clone().get(),
         public.key.e().clone(),
-        decode(&d, bits)?,
-        vec![decode(&p, bits / 2)?, decode(&q, bits / 2)?],
+        decode(&d)?,
+        vec![decode(&p)?, decode(&q)?],
     )
     .map_err(|e| Error::Crypto(format!("Invalid RSA key: {e}")))
 }

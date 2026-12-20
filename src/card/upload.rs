@@ -748,22 +748,25 @@ fn extract_key_info(
             let [p, q] = rsa_key.primes() else {
                 return Err("Card upload requires two RSA primes".to_string().into());
             };
-            let dp1 = rsa_key
-                .dp()
-                .ok_or_else(|| String::from("Missing dp1"))?
-                .to_be_bytes()
-                .into_vec();
-            let dq1 = rsa_key
-                .dq()
-                .ok_or_else(|| String::from("Missing dq1"))?
-                .to_be_bytes()
-                .into_vec();
+            // The card template uses half-modulus fields. Remove the wide
+            // constructor's zero padding without truncating significant bytes.
+            let field_len = rsa_key.size() / 2;
+            let card_field = |value: &rsa::BoxedUint| -> pgp::errors::Result<_> {
+                let bytes = Zeroizing::new(value.to_be_bytes().into_vec());
+                let (padding, field) = bytes.split_at(bytes.len() - field_len);
+                if padding.iter().any(|&byte| byte != 0) {
+                    return Err("RSA component exceeds the card field width"
+                        .to_string()
+                        .into());
+                }
+                Ok(Zeroizing::new(field.to_vec()))
+            };
+            let dp1 = rsa_key.dp().ok_or_else(|| String::from("Missing dp1"))?;
+            let dq1 = rsa_key.dq().ok_or_else(|| String::from("Missing dq1"))?;
             let pq = rsa_key
                 .qinv()
                 .ok_or_else(|| String::from("Missing qinv"))?
-                .retrieve()
-                .to_be_bytes()
-                .into_vec();
+                .retrieve();
 
             Ok(KeyUploadInfo {
                 fingerprint,
@@ -771,11 +774,11 @@ fn extract_key_info(
                 key_material: KeyMaterial::Rsa {
                     e: rsa_pub.key.e_bytes().into_vec(),
                     n: rsa_pub.key.n_bytes().into_vec(),
-                    p: Zeroizing::new(p.to_be_bytes().into_vec()),
-                    q: Zeroizing::new(q.to_be_bytes().into_vec()),
-                    dp1: Zeroizing::new(dp1),
-                    dq1: Zeroizing::new(dq1),
-                    pq: Zeroizing::new(pq),
+                    p: card_field(p)?,
+                    q: card_field(q)?,
+                    dp1: card_field(dp1)?,
+                    dq1: card_field(dq1)?,
+                    pq: card_field(&pq)?,
                 },
             })
         }
@@ -834,6 +837,28 @@ mod tests {
     use super::*;
 
     const TEST_PASSWORD: &str = "card-upload-test";
+
+    #[test]
+    fn rsa_card_fields_preserve_half_modulus_width() {
+        let secret = pgp::crypto::rsa::SecretKey::generate(&mut rand::rng(), 2048).unwrap();
+        let public = PublicParams::RSA((&secret).into());
+        let info = extract_key_info(&public, &PlainSecretParams::RSA(secret), 0, vec![]).unwrap();
+        let KeyMaterial::Rsa {
+            n,
+            p,
+            q,
+            dp1,
+            dq1,
+            pq,
+            ..
+        } = info.key_material
+        else {
+            panic!("expected RSA key material");
+        };
+        for component in [p, q, dp1, dq1, pq] {
+            assert_eq!(component.len(), n.len() / 2);
+        }
+    }
 
     fn dt(year: i16, month: i8, day: i8) -> jiff::Timestamp {
         jiff::civil::date(year, month, day)

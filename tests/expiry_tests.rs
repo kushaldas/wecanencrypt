@@ -569,3 +569,201 @@ mod signing_subkey_renewal {
         }
     }
 }
+
+mod v6_direct_signatures {
+    use pgp::composed::{Deserializable, DetachedSignature, SignedSecretKey};
+    use pgp::packet::{
+        KeyFlags, Signature, SignatureConfig, SignatureType, Subpacket, SubpacketData,
+    };
+    use pgp::ser::Serialize;
+    use pgp::types::{ExpirationDuration, KeyDetails, Password, Timestamp};
+    use wecanencrypt::{
+        create_key_v6, encrypt_bytes, parse_key_bytes, sign_bytes_detached, verify_bytes_detached,
+        CipherSuite, Error, SubkeyFlags,
+    };
+
+    const START: u32 = 1_700_000_000;
+    const DATA: &[u8] = b"historical document";
+
+    fn key() -> SignedSecretKey {
+        let generated = create_key_v6(
+            "",
+            &["Alice <alice@example.org>"],
+            CipherSuite::Cv25519Modern,
+            Some(jiff::Timestamp::from_second(i64::from(START - 100)).unwrap()),
+            None,
+            None,
+            SubkeyFlags::all(),
+            true,
+            false,
+        )
+        .unwrap();
+        SignedSecretKey::from_bytes(generated.secret_key.as_slice()).unwrap()
+    }
+
+    fn config(key: &SignedSecretKey, typ: SignatureType, time: u32) -> SignatureConfig {
+        let mut config =
+            SignatureConfig::from_key(&mut rand::rng(), &key.primary_key, typ).unwrap();
+        config.hashed_subpackets = vec![
+            Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::from_secs(
+                time,
+            )))
+            .unwrap(),
+            Subpacket::regular(SubpacketData::IssuerFingerprint(
+                key.primary_key.fingerprint(),
+            ))
+            .unwrap(),
+        ];
+        config
+    }
+
+    fn direct(key: &SignedSecretKey, time: u32, lifetime: u32, sign: bool) -> Signature {
+        let mut config = config(key, SignatureType::Key, time);
+        let mut flags = KeyFlags::default();
+        flags.set_certify(true);
+        flags.set_sign(sign);
+        let duration = std::num::NonZeroU32::new(lifetime).map_or(
+            ExpirationDuration::NoExpiration,
+            ExpirationDuration::from_secs,
+        );
+        config.hashed_subpackets.extend([
+            Subpacket::regular(SubpacketData::KeyFlags(flags)).unwrap(),
+            Subpacket::critical(SubpacketData::SignatureExpirationTime(duration)).unwrap(),
+        ]);
+        config
+            .sign_key(
+                &key.primary_key,
+                &Password::empty(),
+                key.primary_key.public_key(),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn expired_direct_signature_disables_new_operations_even_with_subkeys() {
+        let mut key = key();
+        key.details.direct_signatures = vec![direct(&key, START, 60, true)];
+        let public = key.to_public_key().to_bytes().unwrap();
+        let secret = key.to_bytes().unwrap();
+        assert!(matches!(
+            sign_bytes_detached(&secret, DATA, ""),
+            Err(Error::InvalidInput(_))
+        ));
+        assert!(matches!(
+            encrypt_bytes(&public, DATA, false),
+            Err(Error::InvalidInput(_))
+        ));
+        assert!(!parse_key_bytes(&public, false).unwrap().can_primary_sign);
+    }
+
+    #[test]
+    fn direct_signature_must_be_live_when_the_document_was_signed() {
+        let mut key = key();
+        key.details.direct_signatures = vec![direct(&key, START, 60, true)];
+        let public = key.to_public_key().to_bytes().unwrap();
+        for (time, valid) in [
+            (START - 1, false),
+            (START, true),
+            (START + 59, true),
+            (START + 60, false),
+        ] {
+            let signature = config(&key, SignatureType::Binary, time)
+                .sign(&key.primary_key, &Password::empty(), DATA)
+                .unwrap();
+            let detached = DetachedSignature::new(signature).to_bytes().unwrap();
+            assert_eq!(
+                verify_bytes_detached(&public, DATA, &detached).unwrap(),
+                valid,
+                "time {time}"
+            );
+        }
+    }
+
+    #[test]
+    fn historical_message_verification_uses_the_signers_direct_signature_at_signing() {
+        use pgp::composed::{CleartextSignedMessage, MessageBuilder, SubpacketConfig};
+        use pgp::crypto::aead::{AeadAlgorithm, ChunkSize};
+        use wecanencrypt::{
+            decrypt_and_verify, verify_and_extract_bytes, verify_bytes, DecryptVerifySignature,
+            SymmetricKeyAlgorithm,
+        };
+
+        let recipient = key();
+        let recipient_public = recipient.to_public_key();
+        let mut signer = key();
+        signer.details.direct_signatures = vec![direct(&signer, START, 60, true)];
+        let public = signer.to_public_key().to_bytes().unwrap();
+        let mut rng = rand::rng();
+        for (time, valid) in [(START + 59, true), (START + 60, false)] {
+            let clear = CleartextSignedMessage::new(
+                std::str::from_utf8(DATA).unwrap(),
+                config(&signer, SignatureType::Text, time),
+                &signer.primary_key,
+                &Password::empty(),
+            )
+            .unwrap()
+            .to_armored_bytes(None.into())
+            .unwrap();
+            let signed = || {
+                let sig = config(&signer, SignatureType::Binary, time);
+                let mut builder = MessageBuilder::from_bytes("", DATA);
+                builder.sign_with_subpackets(
+                    &signer.primary_key,
+                    Password::empty(),
+                    sig.hash_alg,
+                    SubpacketConfig::UserDefined {
+                        hashed: sig.hashed_subpackets,
+                        unhashed: vec![],
+                    },
+                );
+                builder
+            };
+            let inline = signed().to_vec(&mut rng).unwrap();
+            for message in [clear, inline] {
+                assert_eq!(verify_bytes(&public, &message).unwrap(), valid);
+                let result = verify_and_extract_bytes(&public, &message);
+                if valid {
+                    assert_eq!(result.unwrap(), DATA);
+                } else {
+                    assert!(matches!(result, Err(Error::VerificationFailed)));
+                }
+            }
+
+            let mut encrypted = signed().seipd_v2(
+                &mut rng,
+                SymmetricKeyAlgorithm::AES256,
+                AeadAlgorithm::Ocb,
+                ChunkSize::default(),
+            );
+            encrypted
+                .encrypt_to_key(&mut rng, &recipient_public.public_subkeys[0])
+                .unwrap();
+            let ciphertext = encrypted.to_vec(&mut rng).unwrap();
+            let result =
+                decrypt_and_verify(&recipient.to_bytes().unwrap(), &ciphertext, "", |_| {
+                    Some(public.clone())
+                })
+                .unwrap();
+            if valid {
+                assert!(matches!(
+                    result.signature,
+                    DecryptVerifySignature::Good { .. }
+                ));
+            } else {
+                assert_eq!(result.signature, DecryptVerifySignature::Bad);
+            }
+        }
+    }
+
+    #[test]
+    fn expired_direct_signature_does_not_override_a_live_signature() {
+        let mut key = key();
+        key.details.direct_signatures = vec![
+            direct(&key, START, 0, true),
+            direct(&key, START + 10, 60, false),
+        ];
+        let public = key.to_public_key().to_bytes().unwrap();
+        assert!(parse_key_bytes(&public, false).unwrap().can_primary_sign);
+        assert!(encrypt_bytes(&public, DATA, false).is_ok());
+    }
+}
