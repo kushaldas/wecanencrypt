@@ -5,7 +5,7 @@ on top of [rpgp](https://github.com/rpgp/rpgp) (pgp v0.23).
 
 ## Features
 
-- **Key Generation**: Create OpenPGP keys with multiple cipher suites (Cv25519, Cv25519Modern, Cv448Modern, NIST P-256/P-384/P-521, RSA-2048/4096)
+- **Key Generation** supports V4 and V6 OpenPGP keys, including optional [post-quantum suites](#post-quantum-openpgp).
 - **Encryption/Decryption**: Encrypt to one or multiple recipients, automatically using SEIPD v1 for V4 recipients and SEIPD v2 AEAD for V6 recipients; reject legacy SED by default
 - **Signing/Verification**: Inline, cleartext, and detached signatures with subkey preference; verification filters to signing-capable subkeys only
 - **Key Merging**: Proper packet-level merge with signature deduplication, following the rpgpie/rsop algorithm
@@ -20,23 +20,31 @@ on top of [rpgp](https://github.com/rpgp/rpgp) (pgp v0.23).
 
 ## Cipher Suites
 
-| Suite | Primary Key | Encryption Subkey | Speed |
-|-------|-------------|-------------------|-------|
-| `Cv25519` (default) | EdDSA Legacy | ECDH Curve25519Legacy | Fast |
-| `Cv25519Modern` | Ed25519 (RFC 9580) | X25519 | Fast |
-| `Cv448Modern` | Ed448 (RFC 9580) | X448 | Fast |
-| `NistP256` | ECDSA P-256 | ECDH P-256 | Fast |
-| `NistP384` | ECDSA P-384 | ECDH P-384 | Fast |
-| `NistP521` | ECDSA P-521 | ECDH P-521 | Fast |
-| `Rsa2k` | RSA 2048-bit | RSA 2048-bit | Slow |
-| `Rsa4k` | RSA 4096-bit | RSA 4096-bit | Very Slow |
+V6 key generation supports **13 suites**. Seven classical suites are available
+without extra features. Enabling `pqc` adds [six more suites](#post-quantum-openpgp)
+with hybrid encryption. Each suite pairs a signing and certification algorithm
+with an encryption algorithm.
+
+### Classical suites
+
+| Suite | Key versions | Signing and certification | Encryption | Speed |
+| --- | --- | --- | --- | --- |
+| `Cv25519` (default) | V4 only | EdDSA Legacy | ECDH Curve25519Legacy | Fast |
+| `Cv25519Modern` | V4, V6 | Ed25519 (RFC 9580) | X25519 | Fast |
+| `Cv448Modern` | V4, V6 | Ed448 (RFC 9580) | X448 | Fast |
+| `NistP256` | V4, V6 | ECDSA P-256 | ECDH P-256 | Fast |
+| `NistP384` | V4, V6 | ECDSA P-384 | ECDH P-384 | Fast |
+| `NistP521` | V4, V6 | ECDSA P-521 | ECDH P-521 | Fast |
+| `Rsa2k` | V4, V6 | RSA 2048-bit | RSA 2048-bit | Slow |
+| `Rsa4k` | V4, V6 | RSA 4096-bit | RSA 4096-bit | Very slow |
 
 ## Usage
+
+`create_key_simple` generates a V4 key with the legacy `Cv25519` suite.
 
 ```rust
 use wecanencrypt::{create_key_simple, encrypt_bytes, decrypt_bytes, get_pub_key};
 
-// Generate a new key
 let key = create_key_simple("passphrase", &["Alice <alice@example.com>"])?;
 let public_key = get_pub_key(&key.secret_key)?;
 
@@ -49,11 +57,44 @@ let decrypted = decrypt_bytes(&key.secret_key, &encrypted, "passphrase")?;
 assert_eq!(decrypted, plaintext);
 ```
 
+### Generate a V6 key
+
+Pass a suite explicitly to `create_key_v6_simple`. For Curve25519, choose
+`Cv25519Modern`. The helper creates a certification-only primary key and
+separate signing, encryption and authentication subkeys, all V6.
+
+```rust
+use wecanencrypt::{create_key_v6_simple, CipherSuite};
+
+let key = create_key_v6_simple(
+    "passphrase",
+    &["Alice <alice@example.org>"],
+    CipherSuite::Cv25519Modern,
+)?;
+```
+
+Use `create_key_v6` to customize subkeys and expiration dates. If your
+application lets users select a suite, check `suite.is_allowed_for_v6()`
+before offering it.
+
 ## Post-quantum OpenPGP
 
-Enable `pqc` and choose a suite explicitly. Existing key defaults are
-unchanged. This example creates a V6 certificate with a certification
-primary, a signing subkey, an encryption subkey and an authentication subkey.
+Enable the `pqc` feature to use any of these six suites with the same V6
+helpers. The first five provide post-quantum signatures. The migration suite
+`Ed25519MlKem768` keeps classical Ed25519 signatures and requires a hybrid
+encryption subkey. It also works with V4 via `create_key`.
+
+| Suite | Key versions | Signing and certification | Encryption |
+| --- | --- | --- | --- |
+| `MlDsa65Ed25519` | V6 only | ML-DSA-65+Ed25519 | ML-KEM-768+X25519 |
+| `MlDsa87Ed448` | V6 only | ML-DSA-87+Ed448 | ML-KEM-1024+X448 |
+| `SlhDsaShake128s` | V6 only | SLH-DSA-SHAKE-128s | ML-KEM-768+X25519 |
+| `SlhDsaShake128f` | V6 only | SLH-DSA-SHAKE-128f | ML-KEM-768+X25519 |
+| `SlhDsaShake256s` | V6 only | SLH-DSA-SHAKE-256s | ML-KEM-1024+X448 |
+| `Ed25519MlKem768` | V4, V6 | Ed25519 (classical) | ML-KEM-768+X25519 |
+
+Both peers need [RFC 9980](https://www.rfc-editor.org/rfc/rfc9980.html)
+support. SLH-DSA signatures are large and can take time to generate.
 
 ```rust
 use wecanencrypt::{
@@ -73,20 +114,6 @@ assert!(verify_bytes_detached(public, data, signature.as_bytes())?);
 let encrypted = encrypt_bytes(public, data, false)?;
 assert_eq!(decrypt_bytes(&key.secret_key, &encrypted, "passphrase")?, data);
 ```
-
-| Suite | Signing and certification | Encryption |
-| --- | --- | --- |
-| `MlDsa65Ed25519` | ML-DSA-65+Ed25519 | ML-KEM-768+X25519 |
-| `MlDsa87Ed448` | ML-DSA-87+Ed448 | ML-KEM-1024+X448 |
-| `SlhDsaShake128s` | SLH-DSA-SHAKE-128s | ML-KEM-768+X25519 |
-| `SlhDsaShake128f` | SLH-DSA-SHAKE-128f | ML-KEM-768+X25519 |
-| `SlhDsaShake256s` | SLH-DSA-SHAKE-256s | ML-KEM-1024+X448 |
-| `Ed25519MlKem768` | Ed25519 (classical) | ML-KEM-768+X25519 |
-
-All five post-quantum signature suites require V6. The migration suite
-`Ed25519MlKem768` also works with V4 via `create_key` and requires an
-encryption subkey. Both peers need [RFC 9980](https://www.rfc-editor.org/rfc/rfc9980.html)
-support. SLH-DSA signatures are large and can take time to generate.
 
 Encryption includes every usable encryption subkey. For post-quantum
 confidentiality, check that all recipients use only composite encryption
