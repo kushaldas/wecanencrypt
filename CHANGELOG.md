@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.1] - 2026-12-21
+
+### Fixed
+
+- Merging V4 certificates now preserves expiry removal regardless of merge
+  order, even when the same User ID appears in multiple packets. Expired
+  and future-dated self-certifications no longer override a current expiry.
+- `add_uid` no longer restores an expired certification's key lifetime while
+  another verified User ID remains live without an expiry. When all verified
+  self-signatures have expired, it preserves the last effective key lifetime.
+- V4 data signing now requires a live, verified self-signature. Signing
+  subkeys remain usable without a User ID when the certificate has a valid
+  direct-key self-signature or User Attribute self-certification.
+- The keystore refreshes cached V4 expirations on upgrade and keeps key
+  summaries current as self-certifications take effect or expire.
+
 ## [0.19.0] - 2026-12-21
 
 ### Fixed
