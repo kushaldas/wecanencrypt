@@ -25,7 +25,7 @@ use crate::error::{Error, Result};
 use crate::internal::{
     authoritative_direct_signature, binding_hash_allowed, extract_uid_email, fingerprint_to_hex,
     most_recent_verified_subkey_binding, parse_key, parse_public_key, parse_secret_key,
-    public_key_to_armored, secret_key_to_bytes, v4_expiry_certification,
+    public_key_to_armored, secret_key_to_bytes, v4_expiry_for_maintenance,
     validate_secret_signing_usage, SigningKeyUsage,
 };
 use crate::types::{CertificationType, CipherSuite, GeneratedKey, SubkeyFlags};
@@ -1275,9 +1275,9 @@ fn apply_primary_expiry(
 /// Prefer the primary UID for flags and preferences. Expiry is key-wide
 /// and may have been renewed on another UID. Copy only hashed subpackets
 /// and leave the primary marker on the original UID.
-fn v4_uid_metadata(key: &SignedSecretKey) -> impl Iterator<Item = &Subpacket> {
+fn v4_uid_metadata(key: &SignedSecretKey, at: Timestamp) -> impl Iterator<Item = &Subpacket> {
     let primary = key.primary_key.public_key();
-    let expiry = v4_expiry_certification(primary, &key.details)
+    let expiry = v4_expiry_for_maintenance(primary, &key.details, at)
         .and_then(Signature::config)
         .and_then(|config| {
             config
@@ -1348,14 +1348,15 @@ pub fn add_uid(key_data: &[u8], uid: &str, password: &str) -> Result<Vec<u8>> {
         .map_err(|e| Error::Crypto(e.to_string()))?;
 
     let mut config = SignatureConfig::from_key(&mut rng, primary, SignatureType::CertPositive)?;
+    let now = Timestamp::now();
     config.hashed_subpackets = vec![
-        Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now()))?,
+        Subpacket::regular(SubpacketData::SignatureCreationTime(now))?,
         Subpacket::regular(SubpacketData::IssuerFingerprint(primary.fingerprint()))?,
     ];
     if primary.version() == KeyVersion::V4 {
         config
             .hashed_subpackets
-            .extend(v4_uid_metadata(&secret_key).cloned());
+            .extend(v4_uid_metadata(&secret_key, now).cloned());
         config.unhashed_subpackets = vec![Subpacket::regular(SubpacketData::IssuerKeyId(
             primary.legacy_key_id(),
         ))?];

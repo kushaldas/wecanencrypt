@@ -194,7 +194,7 @@ fn extract_key_info(
     let key_id = keyid_to_hex(&public_key.primary_key);
     let creation_time = system_time_to_datetime(public_key.primary_key.created_at().into());
 
-    // Read the V6 direct-key signature or V4 user certifications.
+    // Read the effective expiry from verified, live self-signatures.
     let expiration_time =
         crate::internal::get_key_expiration(public_key).map(system_time_to_datetime);
 

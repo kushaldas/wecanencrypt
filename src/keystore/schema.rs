@@ -22,7 +22,9 @@ use crate::internal::{
 ///   window so expiry stays current without parsing keys at read time.
 /// - `20261222` (v6): replace static V4 expiry with verified UID
 ///   certification windows, including removals and fallback on expiration.
-pub const SCHEMA_VERSION: u32 = 20261222;
+/// - `20261223` (v7): include direct-key and User Attribute self-signatures
+///   in the V4 expiry cache.
+pub const SCHEMA_VERSION: u32 = 20261223;
 
 /// Initialize the database schema.
 pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
@@ -81,7 +83,8 @@ fn migrate(conn: &Connection, from_version: u32) -> rusqlite::Result<()> {
     }
 
     let tx = conn.unchecked_transaction()?;
-    if from_version < 20261222 {
+    // Reuse the idempotent v6 backfill for v7 so older stores need only one pass.
+    if from_version < 20261223 {
         migrate_v6(&tx)?;
     }
     tx.execute("DELETE FROM schema_version", [])?;

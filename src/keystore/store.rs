@@ -66,7 +66,7 @@ fn summary_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<KeySummary> {
 /// - `keys`: Stores the raw key data and metadata
 /// - `user_ids`: Indexes user IDs and emails for search
 /// - `subkeys`: Indexes subkey fingerprints and key IDs
-/// - `v4_expirations`: Verified UID certifications and their validity periods
+/// - `v4_expirations`: Verified V4 self-signatures and their validity periods
 /// - `v6_expirations`: Verified direct signatures and their validity periods
 /// - `pending_v6_expirations`: Keys awaiting a build with algorithm support
 ///

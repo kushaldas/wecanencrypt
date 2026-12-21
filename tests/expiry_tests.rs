@@ -585,6 +585,8 @@ mod v4_expiry_selection {
 
     const START: u32 = 1_700_000_000;
     const LIFETIME: u32 = 3_600;
+    const DURATION: ExpirationDuration =
+        ExpirationDuration::from_secs(std::num::NonZeroU32::new(LIFETIME).unwrap());
 
     fn key() -> SignedSecretKey {
         let generated = create_key(
@@ -875,8 +877,7 @@ mod v4_expiry_selection {
         key.to_bytes().unwrap()
     }
 
-    #[test]
-    fn signing_subkey_accepts_live_v4_self_signatures_without_a_uid() {
+    fn signing_subkey_cert() -> SignedSecretKey {
         let generated = create_key(
             "",
             &["Alice <alice@example.org>"],
@@ -889,7 +890,12 @@ mod v4_expiry_selection {
             false,
         )
         .unwrap();
-        let base = SignedSecretKey::from_bytes(generated.secret_key.as_slice()).unwrap();
+        SignedSecretKey::from_bytes(generated.secret_key.as_slice()).unwrap()
+    }
+
+    #[test]
+    fn signing_subkey_accepts_live_v4_self_signatures_without_a_uid() {
+        let base = signing_subkey_cert();
 
         // Keep the signing subkey unchanged and supply just one self-signature.
         for typ in [SignatureType::Key, SignatureType::CertPositive] {
@@ -912,23 +918,139 @@ mod v4_expiry_selection {
                 Err(Error::InvalidInput(_))
             ));
 
-            let duration =
-                ExpirationDuration::from_secs(std::num::NonZeroU32::new(LIFETIME).unwrap());
             let expired_sig = without_uid(
                 &base,
                 typ,
-                Some(SubpacketData::SignatureExpirationTime(duration)),
+                Some(SubpacketData::SignatureExpirationTime(DURATION)),
             );
             assert!(matches!(
                 sign_bytes_detached(&expired_sig, data, ""),
                 Err(Error::InvalidInput(_))
             ));
             let expired_key =
-                without_uid(&base, typ, Some(SubpacketData::KeyExpirationTime(duration)));
+                without_uid(&base, typ, Some(SubpacketData::KeyExpirationTime(DURATION)));
             assert!(matches!(
                 sign_bytes_detached(&expired_key, data, ""),
                 Err(Error::KeyExpired)
             ));
+        }
+    }
+
+    #[test]
+    fn add_uid_preserves_last_effective_expiry_after_final_certification_expires() {
+        let mut base = key();
+        base.details.users.truncate(1);
+        let finite = certification_with_sig_expiry(&base, 0, START, Some(LIFETIME), Some(7_200));
+        // A short-lived removal expired first. A future renewal has never applied.
+        base.details.users[0].signatures = vec![
+            finite,
+            certification_with_sig_expiry(&base, 0, START + 10, None, Some(30)),
+            certification(&base, 0, Timestamp::now().as_secs() + 3_600, Some(86_400)),
+        ];
+        let secret = base.to_bytes().unwrap();
+        assert_eq!(expiration(&secret), None);
+        assert!(matches!(
+            sign_bytes_detached(&secret, b"expired certification", ""),
+            Err(Error::InvalidInput(_))
+        ));
+
+        let updated = add_uid(&secret, "Extra <extra@example.org>", "").unwrap();
+        let expires = jiff::Timestamp::from_second(i64::from(START - 100 + LIFETIME)).unwrap();
+        assert_eq!(expiration(&updated), Some(expires));
+        assert!(matches!(
+            sign_bytes_detached(&updated, b"expired primary", ""),
+            Err(Error::KeyExpired)
+        ));
+
+        // A removal still effective at the end of the final window wins the tie.
+        base.details.users[0].signatures[1] =
+            certification_with_sig_expiry(&base, 0, START + 10, None, Some(7_190));
+        let updated = add_uid(&base.to_bytes().unwrap(), "Extra <extra@example.org>", "").unwrap();
+        assert_eq!(expiration(&updated), None);
+    }
+
+    #[test]
+    fn add_uid_inherits_direct_key_and_attribute_expiry() {
+        let base = signing_subkey_cert();
+        for typ in [SignatureType::Key, SignatureType::CertPositive] {
+            let secret = without_uid(&base, typ, Some(SubpacketData::KeyExpirationTime(DURATION)));
+            let updated = add_uid(&secret, "Extra <extra@example.org>", "").unwrap();
+            let parsed = SignedSecretKey::from_bytes(updated.as_slice()).unwrap();
+            let sig = &parsed.details.users[0].signatures[0];
+            assert_eq!(sig.key_expiration_time(), Some(DURATION), "{typ:?}");
+            assert!(!sig.key_flags().sign());
+            assert!(matches!(
+                sign_bytes_detached(&updated, b"expired primary", ""),
+                Err(Error::KeyExpired)
+            ));
+        }
+    }
+
+    #[test]
+    fn uid_without_expiry_cannot_mask_direct_key_or_attribute_expiry() {
+        let base = signing_subkey_cert();
+        let expires = jiff::Timestamp::from_second(i64::from(START - 100 + LIFETIME)).unwrap();
+        for typ in [SignatureType::Key, SignatureType::CertPositive] {
+            let secret = without_uid(&base, typ, Some(SubpacketData::KeyExpirationTime(DURATION)));
+            let mut mixed = SignedSecretKey::from_bytes(secret.as_slice()).unwrap();
+            mixed.details.users = base.details.users.clone();
+            let bytes = mixed.to_bytes().unwrap();
+            assert!(matches!(
+                sign_bytes_detached(&bytes, b"expired primary", ""),
+                Err(Error::KeyExpired)
+            ));
+            assert_eq!(expiration(&bytes), Some(expires), "{typ:?}");
+
+            // A verified removal on the same UID still takes precedence.
+            mixed.details.users[0].signatures = vec![
+                certification(&base, 0, START, Some(LIFETIME)),
+                certification(&base, 0, START + 10, None),
+            ];
+            let removed = mixed.to_bytes().unwrap();
+            assert_eq!(expiration(&removed), None);
+            sign_bytes_detached(&removed, b"expiry removed", "").unwrap();
+            let updated = add_uid(&removed, "Extra <extra@example.org>", "").unwrap();
+            assert_eq!(expiration(&updated), None);
+        }
+    }
+
+    #[cfg(feature = "keystore")]
+    #[test]
+    fn keystore_refreshes_v4_expiry_from_non_uid_self_signatures() {
+        let base = signing_subkey_cert();
+        let expires = jiff::Timestamp::from_second(i64::from(START - 100 + LIFETIME)).unwrap();
+        for typ in [SignatureType::Key, SignatureType::CertPositive] {
+            let secret = without_uid(&base, typ, Some(SubpacketData::KeyExpirationTime(DURATION)));
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("store.db");
+            let store = wecanencrypt::KeyStore::open(&path).unwrap();
+            let fp = store.import_key(&secret).unwrap();
+            let check = |store: &wecanencrypt::KeyStore| {
+                assert_eq!(
+                    store.get_key_info(&fp).unwrap().expiration_time,
+                    Some(expires)
+                );
+                assert_eq!(
+                    store.get_key_summary(&fp).unwrap().expiration_time,
+                    Some(expires)
+                );
+                assert_eq!(
+                    store.list_keys_summary().unwrap()[0].expiration_time,
+                    Some(expires)
+                );
+            };
+            check(&store);
+            drop(store);
+
+            // The previous cache only recorded UID expiry windows.
+            rusqlite::Connection::open(&path)
+                .unwrap()
+                .execute_batch(
+                    "DELETE FROM v4_expirations;
+                     UPDATE schema_version SET version = 20261222;",
+                )
+                .unwrap();
+            check(&wecanencrypt::KeyStore::open(&path).unwrap());
         }
     }
 
