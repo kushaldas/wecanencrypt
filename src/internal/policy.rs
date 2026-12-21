@@ -223,7 +223,7 @@ pub(crate) fn can_subkey_sign(
         .unwrap_or(false)
 }
 
-fn is_uid_certification_signature(sig: &pgp::packet::Signature) -> bool {
+fn is_certification_signature(sig: &pgp::packet::Signature) -> bool {
     matches!(
         sig.typ(),
         Some(SignatureType::CertGeneric)
@@ -233,25 +233,55 @@ fn is_uid_certification_signature(sig: &pgp::packet::Signature) -> bool {
     )
 }
 
-/// Find the most recent cryptographically verified self-signature for a user ID.
-///
-/// Per RFC 4880 §5.2.3.3, newer self-signatures supersede older ones.
-/// Only the self-signature with the latest creation timestamp is
-/// authoritative for key flags, preferences, and other properties.
-///
-/// Returns `None` if the user has no verified self-certification.
-fn most_recent_verified_self_sig<'a>(
+/// Signature lifetimes start at signature creation, independently of key expiry.
+fn signature_window(sig: &Signature) -> Option<std::ops::Range<i64>> {
+    let start = i64::from(sig.created()?.as_secs());
+    let end = sig
+        .signature_expiration_time()
+        .and_then(|duration| duration.as_secs())
+        .map_or(i64::MAX, |seconds| start + i64::from(seconds));
+    Some(start..end)
+}
+
+fn is_signature_live_at(sig: &Signature, at: Timestamp) -> bool {
+    signature_window(sig).is_some_and(|window| window.contains(&i64::from(at.as_secs())))
+}
+
+/// For each distinct raw UID, return the most recent cryptographically verified
+/// self-certification live at `at`.
+fn live_verified_v4_uid_certs_at<'a>(
     primary: &pgp::packet::PublicKey,
-    user: &'a pgp::types::SignedUser,
-) -> Option<&'a pgp::packet::Signature> {
-    user.signatures
-        .iter()
-        .filter(|sig| is_uid_certification_signature(sig))
-        .filter(|sig| {
-            sig.verify_certification(primary, Tag::UserId, &user.id)
-                .is_ok()
-        })
-        .max_by_key(|sig| sig.created().map(|t| t.as_secs()).unwrap_or(0))
+    details: &'a pgp::composed::SignedKeyDetails,
+    at: Timestamp,
+) -> Vec<&'a Signature> {
+    let mut latest_by_uid: std::collections::HashMap<&[u8], (Timestamp, &'a Signature)> =
+        std::collections::HashMap::new();
+    for user in &details.users {
+        for sig in &user.signatures {
+            if !is_certification_signature(sig) || !is_signature_live_at(sig, at) {
+                continue;
+            }
+            if sig
+                .verify_certification(primary, Tag::UserId, &user.id)
+                .is_err()
+            {
+                continue;
+            }
+            let Some(created) = sig.created() else {
+                continue;
+            };
+            latest_by_uid
+                .entry(user.id.id())
+                .and_modify(|(prev_created, prev_sig)| {
+                    if created >= *prev_created {
+                        *prev_created = created;
+                        *prev_sig = sig;
+                    }
+                })
+                .or_insert((created, sig));
+        }
+    }
+    latest_by_uid.into_values().map(|(_, sig)| sig).collect()
 }
 
 /// Old V6 certificates can carry both the provisional, non-expiring
@@ -268,8 +298,7 @@ pub(crate) fn direct_signature_order(sig: &Signature) -> impl Ord {
     )
 }
 
-/// RFC 9580 puts V6 primary-key metadata on a direct-key self-signature.
-/// Select the newest verified signature live at the reference time.
+/// Select the newest verified direct-key self-signature live at the reference time.
 /// Signature expiration is relative to the signature's own creation time
 /// (RFC 9580 section 5.2.3.18), independently of key expiration.
 fn verified_direct_signature<'a>(
@@ -281,17 +310,7 @@ fn verified_direct_signature<'a>(
         .direct_signatures
         .iter()
         .filter(|sig| sig.typ() == Some(SignatureType::Key))
-        .filter(|sig| {
-            let Some(created) = sig.created() else {
-                return false;
-            };
-            let Some(age) = at.as_secs().checked_sub(created.as_secs()) else {
-                return false;
-            };
-            sig.signature_expiration_time()
-                .and_then(|duration| duration.as_secs())
-                .is_none_or(|lifetime| age < lifetime)
-        })
+        .filter(|sig| is_signature_live_at(sig, at))
         .filter(|sig| sig.verify_key(primary).is_ok())
         .max_by_key(|sig| direct_signature_order(sig))
 }
@@ -348,24 +367,27 @@ pub(crate) fn validate_direct_signature_for_decryption(
     Ok(())
 }
 
+fn can_details_sign_at(
+    primary: &pgp::packet::PublicKey,
+    details: &pgp::composed::SignedKeyDetails,
+    at: Timestamp,
+) -> bool {
+    if primary.version() == KeyVersion::V6 {
+        return verified_direct_signature(primary, details, at)
+            .is_some_and(|sig| sig.key_flags().sign());
+    }
+    live_verified_v4_uid_certs_at(primary, details, at)
+        .into_iter()
+        .any(|sig| sig.key_flags().sign())
+}
+
 /// Read signing permission from the verified V6 direct-key signature
-/// or the most recent verified V4 self-certification on each user ID.
+/// or the most recent live verified V4 self-certification on each user ID.
 pub(crate) fn can_details_sign(
     primary: &pgp::packet::PublicKey,
     details: &pgp::composed::SignedKeyDetails,
 ) -> bool {
-    if primary.version() == KeyVersion::V6 {
-        return verified_direct_signature(primary, details, Timestamp::now())
-            .is_some_and(|sig| sig.key_flags().sign());
-    }
-    for user in &details.users {
-        if let Some(sig) = most_recent_verified_self_sig(primary, user) {
-            if sig.key_flags().sign() {
-                return true;
-            }
-        }
-    }
-    false
+    can_details_sign_at(primary, details, Timestamp::now())
 }
 
 /// Check if primary key can sign (has signing flag).
@@ -381,24 +403,23 @@ pub(crate) fn can_secret_primary_sign(key: &SignedSecretKey) -> bool {
 }
 
 /// Check if primary key has the certify flag on the most recent
-/// self-signature.
+/// live self-signature.
 ///
-/// Per RFC 4880 §5.2.3.3, only the most recent self-signature is
+/// Per RFC 4880 §5.2.3.3, only the most recent valid self-signature is
 /// authoritative for key flags.
 ///
 /// Used by card operations: a Certify-capable primary key can produce
 /// signatures when explicitly uploaded to the card's signing slot.
 #[cfg(feature = "card")]
 pub(crate) fn can_primary_certify(key: &SignedPublicKey) -> bool {
+    let at = Timestamp::now();
     if key.primary_key.version() == KeyVersion::V6 {
-        return verified_direct_signature(&key.primary_key, &key.details, Timestamp::now())
+        return verified_direct_signature(&key.primary_key, &key.details, at)
             .is_some_and(|sig| sig.key_flags().certify());
     }
-    key.details.users.iter().any(|u| {
-        most_recent_verified_self_sig(&key.primary_key, u)
-            .map(|sig| sig.key_flags().certify())
-            .unwrap_or(false)
-    })
+    live_verified_v4_uid_certs_at(&key.primary_key, &key.details, at)
+        .into_iter()
+        .any(|sig| sig.key_flags().certify())
 }
 
 /// Check if the primary key is revoked by a cryptographically valid
@@ -441,6 +462,9 @@ pub(crate) fn verification_scope(
             .sign()
     } else {
         can_primary_sign(key)
+            || sig
+                .created()
+                .is_some_and(|at| can_details_sign_at(&key.primary_key, &key.details, at))
     };
     Some(if primary_can_sign {
         VerificationScope::PrimaryAndSubkeys
@@ -459,28 +483,141 @@ pub(crate) fn primary_expiration_from_signature(
     Some(SystemTime::from(primary.created_at()) + std::time::Duration::from_secs(duration.into()))
 }
 
-/// Select the newest verified V4 self-certification that explicitly sets
-/// key expiry, including an explicit removal. A newer certification that
-/// omits expiry leaves it unchanged. Keep the first packet on timestamp ties.
-pub(crate) fn v4_expiry_certification<'a>(
+/// Verified V4 expiry candidates in descending priority, with half-open
+/// validity windows in Unix seconds. Parsing and keystore summaries must
+/// agree even when a certification starts or expires after import.
+///
+/// A UID that has never specified a key lifetime contributes no window.
+/// Its self-certification can still be live when all expiry windows have ended.
+pub(crate) fn v4_expiry_windows<'a>(
     primary: &pgp::packet::PublicKey,
     details: &'a pgp::composed::SignedKeyDetails,
-) -> Option<&'a Signature> {
-    let mut latest: Option<&Signature> = None;
+) -> Vec<(&'a Signature, std::ops::Range<i64>)> {
+    let mut certifications = Vec::new();
     for user in &details.users {
         for sig in &user.signatures {
-            if is_uid_certification_signature(sig)
-                && sig.key_expiration_time().is_some()
-                && latest.is_none_or(|prev| sig.created() > prev.created())
+            let Some(window) = signature_window(sig) else {
+                continue;
+            };
+            if is_certification_signature(sig)
                 && sig
                     .verify_certification(primary, Tag::UserId, &user.id)
                     .is_ok()
             {
-                latest = Some(sig);
+                certifications.push((window, user.id.id(), sig));
             }
         }
     }
-    latest
+
+    // Process oldest first. On ties, a finite lifetime wins over removal,
+    // with shorter lifetimes preferred as for V6 direct signatures.
+    certifications.sort_by_key(|(window, _, sig)| {
+        let expiry = sig.key_expiration_time().and_then(|d| d.as_secs());
+        (window.start, expiry.map(std::cmp::Reverse))
+    });
+
+    // Identical UID packets share history, even when merge left them split.
+    // An omission can clear an expiry only while an earlier explicit setting
+    // on that UID is still live. A new UID alone cannot clear another's expiry.
+    let mut explicit_until = std::collections::HashMap::new();
+    let mut windows = Vec::new();
+    for (mut window, uid, sig) in certifications {
+        if sig.key_expiration_time().is_some() {
+            let latest_end = explicit_until.entry(uid).or_insert(window.end);
+            *latest_end = (*latest_end).max(window.end);
+        } else {
+            let Some(&until) = explicit_until.get(uid) else {
+                continue;
+            };
+            window.end = window.end.min(until);
+        }
+        if !window.is_empty() {
+            windows.push((sig, window));
+        }
+    }
+    windows.reverse();
+
+    // A UID with no expiry history must not mask a direct-key or User
+    // Attribute self-signature. Keep an actual UID removal ahead of both.
+    let direct = details
+        .direct_signatures
+        .iter()
+        .filter(|sig| sig.typ() == Some(SignatureType::Key) && sig.verify_key(primary).is_ok());
+    let attributes = details.user_attributes.iter().flat_map(|attr| {
+        attr.signatures.iter().filter(move |sig| {
+            is_certification_signature(sig)
+                && sig
+                    .verify_certification(primary, Tag::UserAttribute, &attr.attr)
+                    .is_ok()
+        })
+    });
+    let fallback_start = windows.len();
+    windows.extend(
+        direct
+            .chain(attributes)
+            .filter_map(|sig| Some((sig, signature_window(sig)?))),
+    );
+    windows[fallback_start..].sort_by_key(|(sig, _)| {
+        std::cmp::Reverse((
+            sig.typ() == Some(SignatureType::Key),
+            direct_signature_order(sig),
+        ))
+    });
+    windows
+}
+
+/// Select the highest-priority verified V4 expiry source live at `at`.
+fn v4_expiry_certification_at<'a>(
+    primary: &pgp::packet::PublicKey,
+    details: &'a pgp::composed::SignedKeyDetails,
+    at: Timestamp,
+) -> Option<&'a Signature> {
+    let at = i64::from(at.as_secs());
+    v4_expiry_windows(primary, details)
+        .into_iter()
+        .find_map(|(sig, window)| window.contains(&at).then_some(sig))
+}
+
+/// Select the V4 self-signature that supplies the key lifetime for a new UID.
+///
+/// A live expiry window takes priority. If no window covers `at` but a verified
+/// UID self-certification is live, return `None` so the new UID carries no expiry.
+/// Only when no verified self-signature is live may the new UID inherit the
+/// last effective lifetime. Historical signatures cannot authorize signing.
+pub(crate) fn v4_expiry_for_maintenance<'a>(
+    primary: &pgp::packet::PublicKey,
+    details: &'a pgp::composed::SignedKeyDetails,
+    at: Timestamp,
+) -> Option<&'a Signature> {
+    let at_secs = i64::from(at.as_secs());
+    let windows = v4_expiry_windows(primary, details);
+    if let Some((sig, _)) = windows.iter().find(|(_, window)| window.contains(&at_secs)) {
+        return Some(sig);
+    }
+
+    // The highest-priority window ending last was effective just before
+    // expiry. Keep the first on ties, including an intentional removal.
+    let (historical, _) = windows
+        .into_iter()
+        .filter(|(_, window)| window.end <= at_secs)
+        .min_by_key(|(_, window)| std::cmp::Reverse(window.end))?;
+
+    live_verified_v4_uid_certs_at(primary, details, at)
+        .is_empty()
+        .then_some(historical)
+}
+
+fn primary_expiration_from_details_at(
+    primary: &pgp::packet::PublicKey,
+    details: &pgp::composed::SignedKeyDetails,
+    at: Timestamp,
+) -> Option<SystemTime> {
+    let sig = if primary.version() == KeyVersion::V6 {
+        verified_direct_signature(primary, details, at)?
+    } else {
+        v4_expiry_certification_at(primary, details, at)?
+    };
+    primary_expiration_from_signature(primary, sig)
 }
 
 /// Compute primary-key expiration from key details and creation time.
@@ -489,18 +626,63 @@ pub(crate) fn v4_expiry_certification<'a>(
 /// Both `SignedPublicKey` and `SignedSecretKey` share `details: SignedKeyDetails`,
 /// so callers can pass `&key.details` regardless of key type.
 ///
-/// V6 uses the latest verified direct-key signature, including removal of
-/// an earlier expiry. V4 retains the latest UID certification with an expiry.
+/// V6 uses the latest verified direct-key signature. V4 prefers UID expiry
+/// history, then direct-key signatures, then User Attribute certifications.
 pub(crate) fn primary_expiration_from_details(
     primary: &pgp::packet::PublicKey,
     details: &pgp::composed::SignedKeyDetails,
 ) -> Option<SystemTime> {
-    let sig = if primary.version() == KeyVersion::V6 {
-        verified_direct_signature(primary, details, Timestamp::now())?
-    } else {
-        v4_expiry_certification(primary, details)?
+    primary_expiration_from_details_at(primary, details, Timestamp::now())
+}
+
+enum PrimarySigningAuthority {
+    /// A live verified self-signature exists, with an optional key expiry.
+    Live(Option<SystemTime>),
+    /// No live verified self-signature exists at the reference time.
+    Missing,
+}
+
+fn primary_signing_authority_at(
+    primary: &pgp::packet::PublicKey,
+    details: &pgp::composed::SignedKeyDetails,
+    at: Timestamp,
+) -> PrimarySigningAuthority {
+    let sig = match primary.version() {
+        KeyVersion::V6 => verified_direct_signature(primary, details, at),
+        KeyVersion::V4 => {
+            let expiry = v4_expiry_certification_at(primary, details, at);
+            // A plain UID can establish authority without setting a lifetime.
+            if expiry.is_none() && !live_verified_v4_uid_certs_at(primary, details, at).is_empty() {
+                return PrimarySigningAuthority::Live(None);
+            }
+            expiry
+        }
+        _ => None,
     };
-    primary_expiration_from_signature(primary, sig)
+    let Some(sig) = sig else {
+        return PrimarySigningAuthority::Missing;
+    };
+    PrimarySigningAuthority::Live(primary_expiration_from_signature(primary, sig))
+}
+
+fn validate_data_signing_at(
+    primary: &pgp::packet::PublicKey,
+    details: &pgp::composed::SignedKeyDetails,
+    now: SystemTime,
+) -> Result<()> {
+    let at = Timestamp::try_from(now).unwrap_or_else(|_| Timestamp::now());
+    match primary_signing_authority_at(primary, details, at) {
+        PrimarySigningAuthority::Missing => {
+            let msg = if primary.version() == KeyVersion::V6 {
+                "V6 certificate lacks a valid direct-key self-signature"
+            } else {
+                "V4 certificate lacks a valid self-signature"
+            };
+            Err(Error::InvalidInput(msg.into()))
+        }
+        PrimarySigningAuthority::Live(Some(exp)) if exp < now => Err(Error::KeyExpired),
+        PrimarySigningAuthority::Live(_) => Ok(()),
+    }
 }
 
 /// Validate whether the primary of a public key may be used for a
@@ -515,12 +697,7 @@ pub(crate) fn validate_public_signing_usage(
     }
 
     if matches!(usage, SigningKeyUsage::DataSignature) {
-        validate_direct_signature(&key.primary_key, &key.details)?;
-        if let Some(exp) = primary_expiration_from_details(&key.primary_key, &key.details) {
-            if exp < SystemTime::now() {
-                return Err(Error::KeyExpired);
-            }
-        }
+        validate_data_signing_at(&key.primary_key, &key.details, SystemTime::now())?;
     }
 
     Ok(())
@@ -537,14 +714,11 @@ pub(crate) fn validate_secret_signing_usage(
     }
 
     if matches!(usage, SigningKeyUsage::DataSignature) {
-        validate_direct_signature(key.primary_key.public_key(), &key.details)?;
-        if let Some(exp) =
-            primary_expiration_from_details(key.primary_key.public_key(), &key.details)
-        {
-            if exp < SystemTime::now() {
-                return Err(Error::KeyExpired);
-            }
-        }
+        validate_data_signing_at(
+            key.primary_key.public_key(),
+            &key.details,
+            SystemTime::now(),
+        )?;
     }
 
     Ok(())
@@ -610,4 +784,210 @@ pub(crate) fn verified_user_id_revocation<'a>(
             sig.verify_certification(primary, Tag::UserId, &user.id)
                 .is_ok()
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{create_key, CipherSuite, SubkeyFlags};
+    use pgp::packet::{SignatureConfig, Subpacket, SubpacketData};
+    use pgp::types::{ExpirationDuration, Password};
+    use std::num::NonZeroU32;
+    use std::time::Duration;
+
+    #[test]
+    fn v4_expiry_respects_half_open_signature_windows_and_uid_isolation() {
+        const START: u32 = 1_700_000_000;
+        let created_time = jiff::Timestamp::from_second(i64::from(START - 100)).unwrap();
+        let generated = create_key(
+            "",
+            &["Alice <alice@example.org>", "Alice <work@example.org>"],
+            CipherSuite::Cv25519,
+            Some(created_time),
+            None,
+            None,
+            SubkeyFlags::encryption_only(),
+            true,
+            true,
+        )
+        .unwrap();
+        let mut key = crate::internal::parse_secret_key(&generated.secret_key).unwrap();
+        let cert = |uid: usize, offset: u32, sig_lifetime: Option<u32>, key_expiry: Option<u32>| {
+            let mut cfg = SignatureConfig::from_key(
+                &mut rand::rng(),
+                &key.primary_key,
+                SignatureType::CertPositive,
+            )
+            .unwrap();
+            let duration =
+                |seconds| ExpirationDuration::from_secs(NonZeroU32::new(seconds).unwrap());
+            cfg.hashed_subpackets = vec![
+                Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::from_secs(
+                    START + offset,
+                )))
+                .unwrap(),
+                Subpacket::regular(SubpacketData::IssuerFingerprint(
+                    key.primary_key.fingerprint(),
+                ))
+                .unwrap(),
+            ];
+            if let Some(seconds) = sig_lifetime {
+                cfg.hashed_subpackets.push(
+                    Subpacket::regular(SubpacketData::SignatureExpirationTime(duration(seconds)))
+                        .unwrap(),
+                );
+            }
+            if let Some(seconds) = key_expiry {
+                cfg.hashed_subpackets.push(
+                    Subpacket::regular(SubpacketData::KeyExpirationTime(duration(seconds)))
+                        .unwrap(),
+                );
+            }
+            cfg.sign_certification(
+                &key.primary_key,
+                key.primary_key.public_key(),
+                &Password::empty(),
+                Tag::UserId,
+                &key.details.users[uid].id,
+            )
+            .unwrap()
+        };
+
+        // UID 0 has an explicit expiry valid on [10, 60) and a later removal valid on [20, 100).
+        // UID 1 has an explicit expiry valid on [15, ∞).
+        // Once UID 0's explicit certification expires at 60, UID 0's still-live omission
+        // must stop clearing UID 1's active expiry.
+        let sigs0 = vec![
+            cert(0, 10, Some(50), Some(3_600)),
+            cert(0, 20, Some(80), None),
+        ];
+        let sigs1 = vec![cert(1, 15, None, Some(7_200))];
+        key.details.users[0].signatures = sigs0;
+        key.details.users[1].signatures = sigs1;
+
+        let primary = key.primary_key.public_key();
+        let expected_exp = |secs: u32| {
+            Some(SystemTime::from(primary.created_at()) + Duration::from_secs(secs.into()))
+        };
+
+        for (offset, expected) in [
+            (9, None),
+            (10, expected_exp(3_600)),
+            (14, expected_exp(3_600)),
+            (15, expected_exp(7_200)),
+            (19, expected_exp(7_200)),
+            (20, None),
+            (59, None),
+            (60, expected_exp(7_200)),
+            (100, expected_exp(7_200)),
+        ] {
+            assert_eq!(
+                primary_expiration_from_details_at(
+                    primary,
+                    &key.details,
+                    Timestamp::from_secs(START + offset)
+                ),
+                expected,
+                "unexpected expiry at offset {offset}"
+            );
+        }
+    }
+
+    #[test]
+    fn v4_data_signing_rejects_missing_or_expired_final_self_certification() {
+        const START: u32 = 1_700_000_000;
+        let created_time = jiff::Timestamp::from_second(i64::from(START - 100)).unwrap();
+        let generated = create_key(
+            "",
+            &["Alice <alice@example.org>"],
+            CipherSuite::Cv25519,
+            Some(created_time),
+            None,
+            None,
+            SubkeyFlags::encryption_only(),
+            true,
+            true,
+        )
+        .unwrap();
+        let mut key = crate::internal::parse_secret_key(&generated.secret_key).unwrap();
+        let mut flags = pgp::packet::KeyFlags::default();
+        flags.set_certify(true);
+        flags.set_sign(true);
+
+        let mut cfg = SignatureConfig::from_key(
+            &mut rand::rng(),
+            &key.primary_key,
+            SignatureType::CertPositive,
+        )
+        .unwrap();
+        let duration = |seconds| ExpirationDuration::from_secs(NonZeroU32::new(seconds).unwrap());
+        cfg.hashed_subpackets = vec![
+            Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::from_secs(
+                START + 10,
+            )))
+            .unwrap(),
+            Subpacket::regular(SubpacketData::IssuerFingerprint(
+                key.primary_key.fingerprint(),
+            ))
+            .unwrap(),
+            Subpacket::regular(SubpacketData::KeyFlags(flags)).unwrap(),
+            Subpacket::regular(SubpacketData::KeyExpirationTime(duration(3_600))).unwrap(),
+            Subpacket::regular(SubpacketData::SignatureExpirationTime(duration(7_200))).unwrap(),
+        ];
+        let cert = cfg
+            .sign_certification(
+                &key.primary_key,
+                key.primary_key.public_key(),
+                &Password::empty(),
+                Tag::UserId,
+                &key.details.users[0].id,
+            )
+            .unwrap();
+        key.details.users[0].signatures = vec![cert];
+
+        let primary = key.primary_key.public_key();
+        let at_sys = |offset: u32| SystemTime::from(Timestamp::from_secs(START + offset));
+
+        // Before self-certification creation: no live authority.
+        assert!(!can_details_sign_at(
+            primary,
+            &key.details,
+            Timestamp::from_secs(START + 9)
+        ));
+        assert!(matches!(
+            validate_data_signing_at(primary, &key.details, at_sys(9)),
+            Err(Error::InvalidInput(_))
+        ));
+
+        // While self-certification is live and key is unexpired: allowed.
+        assert!(can_details_sign_at(
+            primary,
+            &key.details,
+            Timestamp::from_secs(START + 10)
+        ));
+        assert!(validate_data_signing_at(primary, &key.details, at_sys(10)).is_ok());
+
+        // Key lifetime (START - 100 + 3600 = START + 3500) elapsed while cert is still live.
+        assert!(can_details_sign_at(
+            primary,
+            &key.details,
+            Timestamp::from_secs(START + 3_501)
+        ));
+        assert!(matches!(
+            validate_data_signing_at(primary, &key.details, at_sys(3_501)),
+            Err(Error::KeyExpired)
+        ));
+
+        // Final self-certification expires at START + 7210: must remain rejected
+        // rather than falling back to unlimited expiry.
+        assert!(!can_details_sign_at(
+            primary,
+            &key.details,
+            Timestamp::from_secs(START + 7_210)
+        ));
+        assert!(matches!(
+            validate_data_signing_at(primary, &key.details, at_sys(7_210)),
+            Err(Error::InvalidInput(_))
+        ));
+    }
 }

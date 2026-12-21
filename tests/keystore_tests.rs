@@ -1320,3 +1320,185 @@ fn test_keystore_certify_uid() {
         "Target UID should have certifications after being certified"
     );
 }
+
+#[test]
+fn v4_upgrade_recalculates_cached_expirations_and_handles_duplicate_uids() {
+    use pgp::composed::{Deserializable, SignedSecretKey};
+    use pgp::packet::{Signature, SignatureConfig, SignatureType, Subpacket, SubpacketData};
+    use pgp::ser::Serialize;
+    use pgp::types::{ExpirationDuration, KeyDetails, Password, SignedUser, Tag, Timestamp};
+    use std::num::NonZeroU32;
+    use wecanencrypt::{create_key, CipherSuite, SubkeyFlags};
+
+    const START: u32 = 1_700_000_000;
+    const LIFETIME: u32 = 3_600;
+    let expires = jiff::Timestamp::from_second(i64::from(START + LIFETIME - 100)).unwrap();
+
+    let make_key = |uid: &str| {
+        let generated = create_key(
+            "",
+            &[uid],
+            CipherSuite::Cv25519,
+            Some(jiff::Timestamp::from_second(i64::from(START - 100)).unwrap()),
+            None,
+            None,
+            SubkeyFlags::encryption_only(),
+            true,
+            true,
+        )
+        .unwrap();
+        SignedSecretKey::from_bytes(generated.secret_key.as_slice()).unwrap()
+    };
+
+    let cert = |key: &SignedSecretKey,
+                created: u32,
+                key_expiry: Option<u32>,
+                sig_expiry: Option<u32>|
+     -> Signature {
+        let mut cfg = SignatureConfig::from_key(
+            &mut rand::rng(),
+            &key.primary_key,
+            SignatureType::CertPositive,
+        )
+        .unwrap();
+        cfg.hashed_subpackets = vec![
+            Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::from_secs(
+                created,
+            )))
+            .unwrap(),
+            Subpacket::regular(SubpacketData::IssuerFingerprint(
+                key.primary_key.fingerprint(),
+            ))
+            .unwrap(),
+        ];
+        if let Some(seconds) = sig_expiry {
+            cfg.hashed_subpackets.push(
+                Subpacket::regular(SubpacketData::SignatureExpirationTime(
+                    ExpirationDuration::from_secs(NonZeroU32::new(seconds).unwrap()),
+                ))
+                .unwrap(),
+            );
+        }
+        if let Some(seconds) = key_expiry {
+            cfg.hashed_subpackets.push(
+                Subpacket::regular(SubpacketData::KeyExpirationTime(
+                    ExpirationDuration::from_secs(NonZeroU32::new(seconds).unwrap()),
+                ))
+                .unwrap(),
+            );
+        }
+        cfg.sign_certification(
+            &key.primary_key,
+            key.primary_key.public_key(),
+            &Password::empty(),
+            Tag::UserId,
+            &key.details.users[0].id,
+        )
+        .unwrap()
+    };
+
+    // 1. V4 key whose expiry was removed by a newer live certification.
+    let mut removed = make_key("Removed <removed@example.org>");
+    removed.details.users[0].signatures = vec![
+        cert(&removed, START, Some(LIFETIME), None),
+        cert(&removed, START + 10, None, None),
+    ];
+
+    // 2. V4 key whose newer removal certification has already expired.
+    let mut expired_removal = make_key("ExpiredRemoval <expired@example.org>");
+    expired_removal.details.users[0].signatures = vec![
+        cert(&expired_removal, START, Some(LIFETIME), None),
+        cert(&expired_removal, START + 10, None, Some(30)),
+    ];
+
+    // 3. V4 key with duplicate UID packets where the second removes expiry.
+    let mut duplicate_uid = make_key("Duplicate <dup@example.org>");
+    let dup_id = duplicate_uid.details.users[0].id.clone();
+    duplicate_uid.details.users = vec![
+        SignedUser::new(
+            dup_id.clone(),
+            vec![cert(&duplicate_uid, START, Some(LIFETIME), None)],
+        ),
+        SignedUser::new(dup_id, vec![cert(&duplicate_uid, START + 10, None, None)]),
+    ];
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("store.db");
+    let store = KeyStore::open(&path).unwrap();
+    let fp_removed = store
+        .import_key(&removed.to_public_key().to_bytes().unwrap())
+        .unwrap();
+    let fp_expired = store
+        .import_key(&expired_removal.to_public_key().to_bytes().unwrap())
+        .unwrap();
+    let fp_dup = store
+        .import_key(&duplicate_uid.to_public_key().to_bytes().unwrap())
+        .unwrap();
+    drop(store);
+
+    // Simulate a schema v5 (20261221) store written before PR #44:
+    // v4_expirations does not exist yet, keys.expiration_time still caches
+    // stale static values, and an unreadable 40-char row is also present.
+    let corrupt_fp = "0123456789ABCDEF0123456789ABCDEF01234567";
+    let corrupt_cached = "2030-01-01T00:00:00Z";
+    {
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(
+            "DROP TABLE v4_expirations;
+             UPDATE schema_version SET version = 20261221;",
+        )
+        .unwrap();
+        let stale = expires.to_string();
+        db.execute(
+            "UPDATE keys SET expiration_time = ?1 WHERE fingerprint IN (?2, ?3)",
+            rusqlite::params![&stale, &fp_removed, &fp_dup],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE keys SET expiration_time = NULL WHERE fingerprint = ?1",
+            [&fp_expired],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO keys (fingerprint, key_data, is_secret, expiration_time)
+             VALUES (?1, ?2, 0, ?3)",
+            rusqlite::params![
+                corrupt_fp,
+                b"not a valid openpgp key".as_slice(),
+                corrupt_cached
+            ],
+        )
+        .unwrap();
+    }
+
+    // Reopen twice to verify the one-time migration recalculates all V4
+    // summaries, clears removed expiries, preserves corrupt legacy rows,
+    // and remains idempotent on subsequent opens.
+    for _ in 0..2 {
+        let store = KeyStore::open(&path).unwrap();
+        let summaries: std::collections::HashMap<_, _> = store
+            .list_keys_summary()
+            .unwrap()
+            .into_iter()
+            .map(|s| (s.fingerprint.clone(), s.expiration_time))
+            .collect();
+
+        for (fp, expected) in [
+            (&fp_removed, None),
+            (&fp_expired, Some(expires)),
+            (&fp_dup, None),
+        ] {
+            let info = store.get_key_info(fp).unwrap();
+            let summary = store.get_key_summary(fp).unwrap();
+            assert_eq!(info.expiration_time, expected);
+            assert_eq!(summary.expiration_time, info.expiration_time);
+            assert_eq!(summaries.get(fp).copied().flatten(), info.expiration_time);
+        }
+
+        // Corrupt row was skipped gracefully without losing its legacy cached value.
+        assert_eq!(
+            store.get_key_summary(corrupt_fp).unwrap().expiration_time,
+            Some(corrupt_cached.parse().unwrap())
+        );
+    }
+}
