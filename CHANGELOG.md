@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `add_uid` preserves verified V4 key flags, expiry, features and algorithm
+  preferences in Autocrypt exports for newly added addresses.
+
 ## [0.19.0] - 2026-12-20
 
 ### Added

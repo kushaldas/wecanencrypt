@@ -1271,10 +1271,40 @@ fn apply_primary_expiry(
     secret_key_to_bytes(&secret_key)
 }
 
+/// Select key-wide metadata from the latest verified certification on each
+/// V4 UID, preferring the primary UID. Identity-specific subpackets such as
+/// the primary marker and any unhashed data must stay on the original UID.
+fn v4_uid_metadata(key: &SignedSecretKey) -> impl Iterator<Item = &Subpacket> {
+    let primary = key.primary_key.public_key();
+    key.details
+        .users
+        .iter()
+        .filter_map(|user| most_recent_verified_uid_certification(primary, user))
+        .max_by_key(|sig| (sig.is_primary(), sig.created()))
+        .and_then(Signature::config)
+        .into_iter()
+        .flat_map(|config| config.hashed_subpackets())
+        .filter(|packet| {
+            matches!(
+                packet.data,
+                SubpacketData::KeyFlags(_)
+                    | SubpacketData::KeyExpirationTime(_)
+                    | SubpacketData::Features(_)
+                    | SubpacketData::PreferredSymmetricAlgorithms(_)
+                    | SubpacketData::PreferredHashAlgorithms(_)
+                    | SubpacketData::PreferredCompressionAlgorithms(_)
+                    | SubpacketData::PreferredAeadAlgorithms(_)
+                    | SubpacketData::PreferredEncryptionModes(_)
+            )
+        })
+}
+
 /// Add a new User ID to a key.
 ///
 /// Creates a new self-certification signature binding the new User ID
-/// to the primary key.
+/// to the primary key. V4 certifications inherit verified key flags, expiry,
+/// features and algorithm preferences so a single-UID export retains them.
+/// V6 keys carry this metadata on the direct-key signature.
 ///
 /// # Arguments
 /// * `key_data` - The key data (with secret key)
@@ -1300,43 +1330,39 @@ fn apply_primary_expiry(
 /// ```
 pub fn add_uid(key_data: &[u8], uid: &str, password: &str) -> Result<Vec<u8>> {
     let mut rng = rng();
-    let secret_key = parse_secret_key(key_data)?;
+    let mut secret_key = parse_secret_key(key_data)?;
     ensure_secret_primary_not_revoked(&secret_key)?;
     let password = Password::from(password);
+    let primary = &secret_key.primary_key;
 
-    // Create a new UserId packet
     let new_uid = UserId::from_str(PacketHeaderVersion::New, uid)
         .map_err(|e| Error::Crypto(e.to_string()))?;
 
-    // Sign the new user ID (self-certification)
-    let signed_user = new_uid
-        .sign(
-            &mut rng,
-            &secret_key.primary_key,
-            secret_key.primary_key.public_key(),
+    let mut config = SignatureConfig::from_key(&mut rng, primary, SignatureType::CertPositive)?;
+    config.hashed_subpackets = vec![
+        Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now()))?,
+        Subpacket::regular(SubpacketData::IssuerFingerprint(primary.fingerprint()))?,
+    ];
+    if primary.version() == KeyVersion::V4 {
+        config
+            .hashed_subpackets
+            .extend(v4_uid_metadata(&secret_key).cloned());
+        config.unhashed_subpackets = vec![Subpacket::regular(SubpacketData::IssuerKeyId(
+            primary.legacy_key_id(),
+        ))?];
+    }
+    let sig = config
+        .sign_certification(
+            primary,
+            primary.public_key(),
             &password,
+            new_uid.tag(),
+            &new_uid,
         )
         .map_err(|e| Error::Crypto(e.to_string()))?;
 
-    // Reconstruct the key with the new user ID
-    let mut users = secret_key.details.users.clone();
-    users.push(signed_user);
-
-    let new_details = SignedKeyDetails::new(
-        secret_key.details.revocation_signatures.clone(),
-        secret_key.details.direct_signatures.clone(),
-        users,
-        secret_key.details.user_attributes.clone(),
-    );
-
-    let new_secret_key = SignedSecretKey::new(
-        secret_key.primary_key.clone(),
-        new_details,
-        secret_key.public_subkeys.clone(),
-        secret_key.secret_subkeys.clone(),
-    );
-
-    Ok(secret_key_to_bytes(&new_secret_key)?.to_vec())
+    secret_key.details.users.push(new_uid.into_signed(sig));
+    Ok(secret_key_to_bytes(&secret_key)?.to_vec())
 }
 
 /// Revoke a User ID on a key.
@@ -1759,6 +1785,47 @@ mod tests {
         let info = crate::parse_key_bytes(&autocrypt, false).expect("parse");
         assert_eq!(info.user_ids.len(), 1, "only addr-matching UID kept");
         assert_eq!(info.user_ids[0].value, "Alice <alice@example.com>");
+    }
+
+    /// A foreign primary UID must not grant signing permission when the
+    /// only verified certification belongs to a non-primary UID.
+    #[test]
+    fn add_uid_inherits_only_verified_v4_metadata() {
+        let alice = create_key_simple("", &["Alice", "Alice <alice@example.org>"]).unwrap();
+        let bob = create_key(
+            "",
+            &["Bob"],
+            CipherSuite::Cv25519,
+            None,
+            None,
+            None,
+            SubkeyFlags::encryption_only(),
+            true,
+            false,
+        )
+        .unwrap();
+        let mut secret = parse_secret_key(&alice.secret_key).unwrap();
+        let foreign = parse_secret_key(&bob.secret_key)
+            .unwrap()
+            .details
+            .users
+            .remove(0);
+        assert!(foreign.signatures[0].is_primary());
+        assert!(foreign.signatures[0].key_flags().sign());
+        secret.details.users[0] = foreign;
+
+        let updated = add_uid(
+            &secret_key_to_bytes(&secret).unwrap(),
+            "Alice <work@example.org>",
+            "",
+        )
+        .unwrap();
+        let exported = export_public_for_autocrypt(&updated, "work@example.org").unwrap();
+        let cert = parse_public_key(&exported).unwrap();
+        let sig = &cert.details.users[0].signatures[0];
+        assert!(sig.key_flags().certify());
+        assert!(!sig.key_flags().sign());
+        assert!(!sig.is_primary());
     }
 
     /// Address match is case-insensitive on both local and domain parts -
