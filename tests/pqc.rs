@@ -257,9 +257,8 @@ fn migration_suite_with_classical_signatures() {
     ));
 }
 
-/// Updating primary expiry on the V4 migration suite must preserve the
-/// RFC 9980 section 7.1 SEIPDv2/AEAD/AES-256 preferences on the UID
-/// self-certification (both at creation time and on later renewals).
+/// Each V4 Autocrypt export must carry the primary key's metadata on
+/// its sole UID, including the RFC 9980 preferences after expiry renewal.
 #[test]
 fn v4_migration_suite_expiry_preserves_rfc9980_preferences() {
     let initial_expiry =
@@ -277,22 +276,53 @@ fn v4_migration_suite_expiry_preserves_rfc9980_preferences() {
     )
     .unwrap();
 
+    let work_uid = "Alice <work@example.org>";
+    let with_work = add_uid(&key.secret_key, work_uid, "").unwrap();
     let extended_expiry =
         jiff::Timestamp::from_second(jiff::Timestamp::now().as_second() + 172_800).unwrap();
-    let renewed = update_primary_expiry(&key.secret_key, extended_expiry, "").unwrap();
+    let renewed = update_primary_expiry(&with_work, extended_expiry, "").unwrap();
     let renewed_pub = get_pub_key(&renewed).unwrap();
 
-    for cert_bytes in [key.public_key.as_bytes(), renewed_pub.as_bytes()] {
-        let (cert, _) = SignedPublicKey::from_armor_single(cert_bytes).unwrap();
-        let uid_sig = &cert.details.users[0].signatures[0];
-        assert!(uid_sig.features().is_some_and(|f| f.seipd_v2()));
-        assert!(uid_sig
-            .preferred_symmetric_algs()
-            .contains(&SymmetricKeyAlgorithm::AES256));
-        assert!(uid_sig
-            .preferred_aead_algs()
-            .contains(&(SymmetricKeyAlgorithm::AES256, AeadAlgorithm::Ocb)));
-        assert!(uid_sig.is_primary());
+    let (original, _) = SignedPublicKey::from_armor_single(key.public_key.as_bytes()).unwrap();
+    let template = &original.details.users[0].signatures[0];
+    assert!(template.features().is_some_and(|f| f.seipd_v2()));
+    assert!(template
+        .preferred_symmetric_algs()
+        .contains(&SymmetricKeyAlgorithm::AES256));
+    assert!(template
+        .preferred_aead_algs()
+        .contains(&(SymmetricKeyAlgorithm::AES256, AeadAlgorithm::Ocb)));
+
+    for (secret, expiry) in [(&with_work, initial_expiry), (&renewed, extended_expiry)] {
+        for (addr, uid, primary) in [
+            ("alice@example.org", UID[0], true),
+            ("work@example.org", work_uid, false),
+        ] {
+            let exported = export_public_for_autocrypt(secret, addr).unwrap();
+            let info = parse_key_bytes(&exported, false).unwrap();
+            assert_eq!(info.user_ids.len(), 1);
+            assert_eq!(info.user_ids[0].value, uid);
+            assert_eq!(info.fingerprint, key.fingerprint);
+            assert_eq!(info.expiration_time, Some(expiry), "{addr}");
+            assert!(info.can_primary_sign);
+
+            let cert = SignedPublicKey::from_bytes(exported.as_slice()).unwrap();
+            cert.verify_bindings().unwrap();
+            let sig = &cert.details.users[0].signatures[0];
+            assert_eq!(sig.is_primary(), primary);
+            assert_eq!(sig.key_flags(), template.key_flags());
+            assert_eq!(sig.features(), template.features());
+            assert_eq!(
+                sig.preferred_symmetric_algs(),
+                template.preferred_symmetric_algs()
+            );
+            assert_eq!(sig.preferred_aead_algs(), template.preferred_aead_algs());
+            assert_eq!(sig.preferred_hash_algs(), template.preferred_hash_algs());
+            assert_eq!(
+                sig.preferred_compression_algs(),
+                template.preferred_compression_algs()
+            );
+        }
     }
 
     let info = parse_key_bytes(renewed_pub.as_bytes(), false).unwrap();
