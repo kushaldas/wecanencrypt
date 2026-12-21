@@ -23,7 +23,8 @@ use crate::types::{KeyInfo, KeySummary, SubkeySummary, UserIdSummary};
 use super::schema::{cache_v6_expirations, init_schema};
 
 // Both summary APIs use the same reference time for all rows. V4 keys
-// have no interval rows. V6 keys have no static expiration_time.
+// have no interval rows. A V6 key retains its legacy expiration_time
+// only while its direct signatures are awaiting backfill.
 const SUMMARY_QUERY: &str = "
     SELECT fingerprint, is_secret, primary_uid, cert_created_at,
            COALESCE(keys.expiration_time, (
@@ -61,6 +62,7 @@ fn summary_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<KeySummary> {
 /// - `user_ids`: Indexes user IDs and emails for search
 /// - `subkeys`: Indexes subkey fingerprints and key IDs
 /// - `v6_expirations`: Verified direct signatures and their validity periods
+/// - `pending_v6_expirations`: Keys awaiting a build with algorithm support
 ///
 /// # Thread Safety
 ///
@@ -1169,7 +1171,9 @@ impl KeyStore {
     /// OpenPGP blob on every row. All fields are read directly from
     /// normalized SQL columns populated at import time (or by the
     /// schema backfills for older rows). V6 expiry follows the newest
-    /// verified direct signature live at the time of the query. Use
+    /// verified direct signature live at the time of the query. A pending
+    /// PQC upgrade retains the previous cached value until a build with
+    /// `pqc` can verify the key. Use
     /// this for list / gallery views where the caller does not need
     /// the full signature graph; call [`KeyStore::get_key_info`] only
     /// when the user drills into a specific key.

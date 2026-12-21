@@ -641,6 +641,16 @@ mod tests {
         // without limb padding, as they appear in an imported OpenPGP key.
         let secret = pgp::crypto::rsa::SecretKey::generate(&mut rand::rng(), 2049).unwrap();
         let public = PublicParams::RSA((&secret).into());
+        // Metadata must report the modulus length even when storage is limb-aligned.
+        let packet = pgp::packet::PublicKey::new(
+            KeyVersion::V4,
+            PublicKeyAlgorithm::RSA,
+            pgp::types::Timestamp::now(),
+            None,
+            public.clone(),
+        )
+        .unwrap();
+        assert_eq!(crate::internal::get_key_bit_size(&packet), 2049);
         let (d, p, q, u) = secret.to_bytes().unwrap();
         let mut encoded = Vec::new();
         for component in [d, p, q, u] {

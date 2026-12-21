@@ -52,6 +52,13 @@ the first live window at read time. Upgrading a store backfills these
 windows from the stored certificates. Reimport replaces all windows in
 the same transaction as the key. V4 summaries retain their static expiry.
 
+If a build without `pqc` cannot verify a V6 primary during the upgrade,
+the store keeps the previous summary expiry and records the fingerprint
+for retry. Opening the store with `pqc` enabled rebuilds those windows
+and clears the pending entries in one transaction. Stores upgraded by
+earlier v5 builds recover missing windows on first open. Message
+operations continue to verify the supplied certificate independently.
+
 Regression tests cover primary signing without a signing subkey, a
 certification-only primary, missing and unrelated direct signatures,
 expiry renewal, revocation, and the published V6 certificate from

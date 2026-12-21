@@ -431,6 +431,71 @@ fn keystore_import_and_use() {
     assert!(verify_bytes(key.public_key.as_bytes(), &signed).unwrap());
 }
 
+/// A PQC-enabled build should repair both a deferred upgrade and an
+/// original schema-v5 store that had already lost its expiry windows.
+#[cfg(feature = "keystore")]
+#[test]
+fn reopen_backfills_pqc_expiry_without_reimport() {
+    let expiry = jiff::Timestamp::from_second(jiff::Timestamp::now().as_second() + 86400).unwrap();
+    let key = create_key_v6(
+        "",
+        UID,
+        CipherSuite::MlDsa65Ed25519,
+        None,
+        Some(expiry),
+        None,
+        SubkeyFlags::encryption_only(),
+        true,
+        true,
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.db");
+    let fp = KeyStore::open(&path)
+        .unwrap()
+        .import_key(key.public_key.as_bytes())
+        .unwrap();
+
+    for legacy_v5 in [true, false] {
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute("DELETE FROM v6_expirations", []).unwrap();
+        if legacy_v5 {
+            db.execute("DROP TABLE IF EXISTS pending_v6_expirations", [])
+                .unwrap();
+        } else {
+            db.execute(
+                "INSERT INTO pending_v6_expirations (fingerprint) VALUES (?1)",
+                [&fp],
+            )
+            .unwrap();
+            db.execute(
+                "UPDATE keys SET expiration_time = '2020-01-01T00:00:00Z'",
+                [],
+            )
+            .unwrap();
+        }
+        let store = KeyStore::open(&path).unwrap();
+        assert_eq!(
+            store.get_key_summary(&fp).unwrap().expiration_time,
+            Some(expiry)
+        );
+        assert_eq!(
+            store.list_keys_summary().unwrap()[0].expiration_time,
+            Some(expiry)
+        );
+        assert_eq!(
+            store.get_key_info(&fp).unwrap().expiration_time,
+            Some(expiry)
+        );
+        let pending: i64 = db
+            .query_row("SELECT COUNT(*) FROM pending_v6_expirations", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(pending, 0);
+    }
+}
+
 /// Combine both KEMs in one V6 message. The anonymous recipient uses
 /// the Ed25519 migration suite, which still encrypts with a composite key.
 #[test]
