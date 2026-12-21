@@ -25,6 +25,13 @@ and select the newest verified signature by creation time. Read signing
 and certification flags and key expiration from that signature. An absent
 expiration on the newest signature clears an older expiration.
 
+Initial issuance replaces the builder's provisional direct signature.
+Renewal keeps the published history. A renewal in the same second as
+its predecessor waits for the next whole second so both merge directions
+agree. For existing signatures tied on creation time, prefer the earliest
+finite key expiry, then signatures without signing and certification
+permissions, in that order.
+
 Require a verified direct-key signature for V6 software message operations,
 including operations using a subkey. Keep parsing available for inspection.
 Use the same primary and subkey authorization checks for verification
@@ -37,8 +44,13 @@ expiration.
 An incomplete V6 certificate or one with only another key's direct
 signature cannot authorize operations. A caller must obtain the complete
 certificate. Signature verification adds public-key operations to key
-selection. The library stores no verification result across calls because
-each call accepts a fresh certificate which may contain updates.
+selection. Message operations verify the supplied certificate on every call.
+
+Keystore schema v5 records the validity windows and primary expiration
+of verified V6 direct signatures in policy order. Summary queries select
+the first live window at read time. Upgrading a store backfills these
+windows from the stored certificates. Reimport replaces all windows in
+the same transaction as the key. V4 summaries retain their static expiry.
 
 Regression tests cover primary signing without a signing subkey, a
 certification-only primary, missing and unrelated direct signatures,

@@ -254,6 +254,20 @@ fn most_recent_verified_self_sig<'a>(
         .max_by_key(|sig| sig.created().map(|t| t.as_secs()).unwrap_or(0))
 }
 
+/// Old V6 certificates can carry both the provisional, non-expiring
+/// signature and a finite expiry issued in the same second. Resolve ties
+/// conservatively, independently of packet order and unhashed metadata.
+pub(crate) fn direct_signature_order(sig: &Signature) -> impl Ord {
+    let expiry = sig.key_expiration_time().and_then(|d| d.as_secs());
+    let flags = sig.key_flags();
+    (
+        sig.created(),
+        expiry.map(std::cmp::Reverse),
+        !flags.sign(),
+        !flags.certify(),
+    )
+}
+
 /// RFC 9580 puts V6 primary-key metadata on a direct-key self-signature.
 /// Select the newest verified signature live at the reference time.
 /// Signature expiration is relative to the signature's own creation time
@@ -279,7 +293,7 @@ fn verified_direct_signature<'a>(
                 .is_none_or(|lifetime| age < lifetime)
         })
         .filter(|sig| sig.verify_key(primary).is_ok())
-        .max_by_key(|sig| sig.created())
+        .max_by_key(|sig| direct_signature_order(sig))
 }
 
 /// Select the newest verified direct-key self-signature to renew:
@@ -297,7 +311,7 @@ pub(crate) fn authoritative_direct_signature<'a>(
             .iter()
             .filter(|sig| sig.typ() == Some(SignatureType::Key))
             .filter(|sig| sig.verify_key(primary).is_ok())
-            .max_by_key(|sig| sig.created())
+            .max_by_key(|sig| direct_signature_order(sig))
     })
 }
 
@@ -435,6 +449,16 @@ pub(crate) fn verification_scope(
     })
 }
 
+/// Key validity is relative to primary creation, independently of the
+/// lifetime of the direct signature containing it.
+pub(crate) fn direct_key_expiration(
+    primary: &pgp::packet::PublicKey,
+    sig: &Signature,
+) -> Option<SystemTime> {
+    let duration = sig.key_expiration_time()?.as_secs()?;
+    Some(SystemTime::from(primary.created_at()) + std::time::Duration::from_secs(duration.into()))
+}
+
 /// Compute primary-key expiration from key details and creation time.
 ///
 /// This is the single source of truth for primary-key expiry calculation.
@@ -449,10 +473,8 @@ pub(crate) fn primary_expiration_from_details(
 ) -> Option<SystemTime> {
     let creation_time: SystemTime = primary.created_at().into();
     if primary.version() == KeyVersion::V6 {
-        let duration = verified_direct_signature(primary, details, Timestamp::now())?
-            .key_expiration_time()?
-            .as_secs()?;
-        return Some(creation_time + std::time::Duration::from_secs(duration.into()));
+        let sig = verified_direct_signature(primary, details, Timestamp::now())?;
+        return direct_key_expiration(primary, sig);
     }
     let mut newest_created: Option<SystemTime> = None;
     let mut newest_validity = None;

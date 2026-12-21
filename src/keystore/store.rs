@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::{params, Connection};
 
-use pgp::types::KeyDetails;
+use pgp::types::{KeyDetails, KeyVersion, Timestamp};
 
 use crate::error::{Error, Result};
 use crate::internal::{
@@ -20,7 +20,33 @@ use crate::internal::{
 use crate::parse::parse_key_bytes;
 use crate::types::{KeyInfo, KeySummary, SubkeySummary, UserIdSummary};
 
-use super::schema::init_schema;
+use super::schema::{cache_v6_expirations, init_schema};
+
+// Both summary APIs use the same reference time for all rows. V4 keys
+// have no interval rows. V6 keys have no static expiration_time.
+const SUMMARY_QUERY: &str = "
+    SELECT fingerprint, is_secret, primary_uid, cert_created_at,
+           COALESCE(keys.expiration_time, (
+               SELECT e.expiration_time FROM v6_expirations e
+               WHERE e.fingerprint = keys.fingerprint
+                 AND e.valid_from <= ?1 AND (e.valid_until IS NULL OR e.valid_until > ?1)
+               ORDER BY e.priority LIMIT 1
+           )), is_revoked, revocation_time
+    FROM keys";
+
+fn summary_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<KeySummary> {
+    Ok(KeySummary {
+        fingerprint: row.get(0)?,
+        is_secret: row.get(1)?,
+        primary_uid: row.get(2)?,
+        creation_time: row.get::<_, Option<String>>(3)?.and_then(parse_rfc3339_utc),
+        expiration_time: row.get::<_, Option<String>>(4)?.and_then(parse_rfc3339_utc),
+        is_revoked: row.get(5)?,
+        revocation_time: row.get::<_, Option<String>>(6)?.and_then(parse_rfc3339_utc),
+        user_ids: vec![],
+        subkeys: vec![],
+    })
+}
 
 /// SQLite-backed key storage.
 ///
@@ -30,10 +56,11 @@ use super::schema::init_schema;
 ///
 /// # Database Schema
 ///
-/// The keystore uses three tables:
+/// The keystore uses these key indexes:
 /// - `keys`: Stores the raw key data and metadata
 /// - `user_ids`: Indexes user IDs and emails for search
 /// - `subkeys`: Indexes subkey fingerprints and key IDs
+/// - `v6_expirations`: Verified direct signatures and their validity periods
 ///
 /// # Thread Safety
 ///
@@ -178,9 +205,13 @@ impl KeyStore {
         // to re-parse the blob.
         let cert_created_at =
             system_time_to_datetime(public_key.primary_key.created_at().into()).to_string();
-        let expiration_time = get_key_expiration(&public_key)
-            .map(system_time_to_datetime)
-            .map(|dt| dt.to_string());
+        let expiration_time = if incoming_version == KeyVersion::V6 {
+            None
+        } else {
+            get_key_expiration(&public_key)
+                .map(system_time_to_datetime)
+                .map(|dt| dt.to_string())
+        };
         // Only count a revocation if it cryptographically verifies against
         // the primary key. rpgp parses KeyRevocation packets unverified, so
         // treating their presence as revocation would accept forged packets.
@@ -198,7 +229,8 @@ impl KeyStore {
         // wiping a key's card linkage on every re-import (tumpa-cli#32). An
         // in-place UPDATE issues no DELETE, so the cascade never triggers and
         // card associations survive.
-        self.conn.execute(
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
             "INSERT INTO keys (
                 fingerprint, key_data, is_secret, primary_uid,
                 is_revoked, revocation_time, expiration_time, cert_created_at,
@@ -225,8 +257,10 @@ impl KeyStore {
             ],
         )?;
 
+        cache_v6_expirations(&tx, &fingerprint, &public_key)?;
+
         // Update user IDs
-        self.conn.execute(
+        tx.execute(
             "DELETE FROM user_ids WHERE fingerprint = ?1",
             [&fingerprint],
         )?;
@@ -235,22 +269,21 @@ impl KeyStore {
             let uid = String::from_utf8_lossy(user.id.id()).to_string();
             let email = extract_uid_email(&uid);
 
-            self.conn.execute(
+            tx.execute(
                 "INSERT INTO user_ids (fingerprint, uid, email) VALUES (?1, ?2, ?3)",
                 params![&fingerprint, &uid, email],
             )?;
         }
 
         // Update subkeys
-        self.conn
-            .execute("DELETE FROM subkeys WHERE fingerprint = ?1", [&fingerprint])?;
+        tx.execute("DELETE FROM subkeys WHERE fingerprint = ?1", [&fingerprint])?;
 
         // Add primary key (cached algorithm + bit_length enable the
         // summary-view query to avoid re-parsing the blob).
         let primary_key_id = keyid_to_hex(&public_key.primary_key);
         let primary_algorithm = get_algorithm_name(&public_key.primary_key);
         let primary_bit_length = get_key_bit_size(&public_key.primary_key) as i64;
-        self.conn.execute(
+        tx.execute(
             "INSERT OR REPLACE INTO subkeys
                 (fingerprint, subkey_fingerprint, key_id, key_type, algorithm, bit_length)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -282,7 +315,7 @@ impl KeyStore {
             let algorithm = get_algorithm_name(&subkey.key);
             let bit_length = get_key_bit_size(&subkey.key) as i64;
 
-            self.conn.execute(
+            tx.execute(
                 "INSERT OR REPLACE INTO subkeys
                     (fingerprint, subkey_fingerprint, key_id, key_type, algorithm, bit_length)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -297,6 +330,7 @@ impl KeyStore {
             )?;
         }
 
+        tx.commit()?;
         Ok(fingerprint)
     }
 
@@ -1134,7 +1168,8 @@ impl KeyStore {
     /// Unlike [`KeyStore::list_keys`], this does **not** re-parse the
     /// OpenPGP blob on every row. All fields are read directly from
     /// normalized SQL columns populated at import time (or by the
-    /// schema v4 backfill for rows predating that migration). Use
+    /// schema backfills for older rows). V6 expiry follows the newest
+    /// verified direct signature live at the time of the query. Use
     /// this for list / gallery views where the caller does not need
     /// the full signature graph; call [`KeyStore::get_key_info`] only
     /// when the user drills into a specific key.
@@ -1153,34 +1188,15 @@ impl KeyStore {
     /// assert_eq!(summaries[0].primary_uid.as_deref(), Some("Alice <alice@example.com>"));
     /// ```
     pub fn list_keys_summary(&self) -> Result<Vec<KeySummary>> {
-        // 1) Primary-row columns.
-        let mut stmt = self.conn.prepare(
-            "SELECT fingerprint, is_secret, primary_uid,
-                    cert_created_at, expiration_time, is_revoked, revocation_time
-             FROM keys
-             ORDER BY updated_at DESC",
-        )?;
-        #[allow(clippy::type_complexity)]
-        let primaries: Vec<(
-            String,
-            i32,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            i32,
-            Option<String>,
-        )> = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                    row.get(6)?,
-                ))
-            })?
+        self.list_keys_summary_at(Timestamp::now())
+    }
+
+    fn list_keys_summary_at(&self, at: Timestamp) -> Result<Vec<KeySummary>> {
+        let mut stmt = self
+            .conn
+            .prepare(&format!("{SUMMARY_QUERY} ORDER BY updated_at DESC"))?;
+        let mut primaries = stmt
+            .query_map([at.as_secs()], summary_from_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         drop(stmt);
 
@@ -1188,7 +1204,7 @@ impl KeyStore {
             return Ok(Vec::new());
         }
 
-        // 2) All user_ids rows in one sweep, grouped by fingerprint.
+        // All user_ids rows in one sweep, grouped by fingerprint.
         let mut uids_by_fp: std::collections::HashMap<String, Vec<UserIdSummary>> =
             std::collections::HashMap::new();
         let mut stmt = self
@@ -1209,7 +1225,7 @@ impl KeyStore {
         }
         drop(stmt);
 
-        // 3) All subkey rows in one sweep, grouped by fingerprint.
+        // All subkey rows in one sweep, grouped by fingerprint.
         let mut subkeys_by_fp: std::collections::HashMap<String, Vec<SubkeySummary>> =
             std::collections::HashMap::new();
         let mut stmt = self.conn.prepare(
@@ -1239,33 +1255,13 @@ impl KeyStore {
         }
         drop(stmt);
 
-        // 4) Assemble.
-        let mut out = Vec::with_capacity(primaries.len());
-        for (
-            fingerprint,
-            is_secret,
-            primary_uid,
-            cert_created_at,
-            expiration_time,
-            is_revoked,
-            revocation_time,
-        ) in primaries
-        {
-            let user_ids = uids_by_fp.remove(&fingerprint).unwrap_or_default();
-            let subkeys = subkeys_by_fp.remove(&fingerprint).unwrap_or_default();
-            out.push(KeySummary {
-                fingerprint,
-                is_secret: is_secret != 0,
-                primary_uid,
-                user_ids,
-                subkeys,
-                creation_time: cert_created_at.and_then(parse_rfc3339_utc),
-                expiration_time: expiration_time.and_then(parse_rfc3339_utc),
-                is_revoked: is_revoked != 0,
-                revocation_time: revocation_time.and_then(parse_rfc3339_utc),
-            });
+        for summary in &mut primaries {
+            summary.user_ids = uids_by_fp.remove(&summary.fingerprint).unwrap_or_default();
+            summary.subkeys = subkeys_by_fp
+                .remove(&summary.fingerprint)
+                .unwrap_or_default();
         }
-        Ok(out)
+        Ok(primaries)
     }
 
     /// Fetch a single [`KeySummary`] by fingerprint. Same payload as
@@ -1285,30 +1281,16 @@ impl KeyStore {
     /// assert_eq!(summary.fingerprint, fingerprint);
     /// ```
     pub fn get_key_summary(&self, fingerprint: &str) -> Result<KeySummary> {
-        let primary: (
-            i32,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            i32,
-            Option<String>,
-        ) = self
+        self.get_key_summary_at(fingerprint, Timestamp::now())
+    }
+
+    fn get_key_summary_at(&self, fingerprint: &str, at: Timestamp) -> Result<KeySummary> {
+        let mut summary = self
             .conn
             .query_row(
-                "SELECT is_secret, primary_uid,
-                        cert_created_at, expiration_time, is_revoked, revocation_time
-                 FROM keys WHERE fingerprint = ?1",
-                [fingerprint],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                        row.get(5)?,
-                    ))
-                },
+                &format!("{SUMMARY_QUERY} WHERE fingerprint = ?2"),
+                params![at.as_secs(), fingerprint],
+                summary_from_row,
             )
             .map_err(|e| match e {
                 rusqlite::Error::QueryReturnedNoRows => Error::KeyNotFound(fingerprint.to_string()),
@@ -1346,19 +1328,9 @@ impl KeyStore {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         drop(sk_stmt);
 
-        let (is_secret, primary_uid, cert_created_at, expiration_time, is_revoked, revocation_time) =
-            primary;
-        Ok(KeySummary {
-            fingerprint: fingerprint.to_string(),
-            is_secret: is_secret != 0,
-            primary_uid,
-            user_ids,
-            subkeys,
-            creation_time: cert_created_at.and_then(parse_rfc3339_utc),
-            expiration_time: expiration_time.and_then(parse_rfc3339_utc),
-            is_revoked: is_revoked != 0,
-            revocation_time: revocation_time.and_then(parse_rfc3339_utc),
-        })
+        summary.user_ids = user_ids;
+        summary.subkeys = subkeys;
+        Ok(summary)
     }
 }
 
@@ -1940,6 +1912,120 @@ pub fn verify_file_detached_from_store(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v6_summary_tracks_direct_signature_windows_across_upgrade_and_reimport() {
+        use crate::{create_key_v6, CipherSuite, SubkeyFlags};
+        use pgp::packet::{SignatureConfig, SignatureType, Subpacket, SubpacketData};
+        use pgp::ser::Serialize;
+        use pgp::types::{ExpirationDuration, Password};
+        use std::num::NonZeroU32;
+
+        let start = 1_700_000_000;
+        let time = |offset: u32| jiff::Timestamp::from_second(i64::from(start + offset)).unwrap();
+        let generated = create_key_v6(
+            "",
+            &["Alice <alice@example.org>"],
+            CipherSuite::Cv25519Modern,
+            Some(time(0)),
+            None,
+            None,
+            SubkeyFlags::encryption_only(),
+            true,
+            false,
+        )
+        .unwrap();
+        let mut key = crate::internal::parse_secret_key(&generated.secret_key).unwrap();
+        let direct = |offset, lifetime, expiry| {
+            let mut cfg =
+                SignatureConfig::from_key(&mut rand::rng(), &key.primary_key, SignatureType::Key)
+                    .unwrap();
+            let duration =
+                |seconds| ExpirationDuration::from_secs(NonZeroU32::new(seconds).unwrap());
+            cfg.hashed_subpackets = vec![
+                Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::from_secs(
+                    start + offset,
+                )))
+                .unwrap(),
+                Subpacket::regular(SubpacketData::IssuerFingerprint(
+                    key.primary_key.fingerprint(),
+                ))
+                .unwrap(),
+                Subpacket::regular(SubpacketData::SignatureExpirationTime(duration(lifetime)))
+                    .unwrap(),
+            ];
+            if expiry != 0 {
+                cfg.hashed_subpackets.push(
+                    Subpacket::regular(SubpacketData::KeyExpirationTime(duration(expiry))).unwrap(),
+                );
+            }
+            cfg.sign_key(
+                &key.primary_key,
+                &Password::empty(),
+                key.primary_key.public_key(),
+            )
+            .unwrap()
+        };
+        key.details.direct_signatures = vec![
+            direct(10, 100, 3600),
+            direct(20, 20, 7200),
+            direct(25, 5, 0),
+            direct(20, 20, 9000), // Same timestamp, later expiry loses.
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.db");
+        let store = KeyStore::open(&path).unwrap();
+        let fp = store
+            .import_key(&key.to_public_key().to_bytes().unwrap())
+            .unwrap();
+        let check = |store: &KeyStore| {
+            for (offset, expected) in [
+                (9, None),
+                (10, Some(time(3600))),
+                (20, Some(time(7200))),
+                (25, None),
+                (30, Some(time(7200))),
+                (40, Some(time(3600))),
+                (110, None),
+            ] {
+                let at = Timestamp::from_secs(start + offset);
+                assert_eq!(
+                    store.get_key_summary_at(&fp, at).unwrap().expiration_time,
+                    expected
+                );
+                assert_eq!(
+                    store.list_keys_summary_at(at).unwrap()[0].expiration_time,
+                    expected
+                );
+            }
+        };
+        check(&store);
+
+        // Simulate the old static cache, including a stale UID-derived expiry.
+        store
+            .conn
+            .execute_batch(
+                "DROP TABLE v6_expirations;
+                 UPDATE keys SET expiration_time = '2030-01-01T00:00:00Z';
+                 UPDATE schema_version SET version = 20260421;",
+            )
+            .unwrap();
+        drop(store);
+        let store = KeyStore::open(&path).unwrap();
+        check(&store);
+        assert_eq!(
+            store.get_key_summary(&fp).unwrap().expiration_time,
+            store.get_key_info(&fp).unwrap().expiration_time
+        );
+
+        key.details.direct_signatures.truncate(1);
+        store.import_key(&key.to_bytes().unwrap()).unwrap();
+        let at = Timestamp::from_secs(start + 20);
+        assert_eq!(
+            store.get_key_summary_at(&fp, at).unwrap().expiration_time,
+            Some(time(3600))
+        );
+    }
 
     #[test]
     fn reads_legacy_cached_timestamp() {

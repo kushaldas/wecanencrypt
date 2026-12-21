@@ -643,6 +643,94 @@ mod v6_direct_signatures {
     }
 
     #[test]
+    fn initial_v6_expiry_and_immediate_renewal_survive_merging() {
+        for suite in [
+            CipherSuite::Cv25519Modern,
+            #[cfg(feature = "pqc")]
+            CipherSuite::MlDsa65Ed25519,
+        ] {
+            let now = jiff::Timestamp::now().as_second();
+            let expiry = jiff::Timestamp::from_second(now + 86_400).unwrap();
+            let extended = jiff::Timestamp::from_second(now + 172_800).unwrap();
+            let generated = create_key_v6(
+                "",
+                &["Alice <alice@example.org>"],
+                suite,
+                None,
+                Some(expiry),
+                None,
+                SubkeyFlags::encryption_only(),
+                true,
+                true,
+            )
+            .unwrap();
+            let secret = SignedSecretKey::from_bytes(generated.secret_key.as_slice()).unwrap();
+            assert_eq!(secret.details.direct_signatures.len(), 1);
+            let original = generated.public_key.as_bytes();
+            assert_eq!(
+                parse_key_bytes(original, false).unwrap().expiration_time,
+                Some(expiry)
+            );
+
+            let renewed = update_primary_expiry(&generated.secret_key, extended, "").unwrap();
+            let updated = get_pub_key(&renewed).unwrap();
+            let updated = updated.as_bytes();
+            for merged in [
+                wecanencrypt::merge_keys(original, updated).unwrap(),
+                wecanencrypt::merge_keys(updated, original).unwrap(),
+            ] {
+                assert_eq!(
+                    parse_key_bytes(&merged, false).unwrap().expiration_time,
+                    Some(extended)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn same_second_direct_signatures_prefer_finite_expiry_in_either_order() {
+        let mut key = key();
+        let mut cfg = config(&key, SignatureType::Key, START);
+        cfg.hashed_subpackets.push(
+            Subpacket::regular(SubpacketData::KeyExpirationTime(
+                ExpirationDuration::from_secs(std::num::NonZeroU32::new(3600).unwrap()),
+            ))
+            .unwrap(),
+        );
+        let finite = cfg
+            .sign_key(
+                &key.primary_key,
+                &Password::empty(),
+                key.primary_key.public_key(),
+            )
+            .unwrap();
+        key.details.direct_signatures = vec![finite, direct(&key, START, 0, true)];
+        for _ in 0..2 {
+            let info = parse_key_bytes(&key.to_public_key().to_bytes().unwrap(), false).unwrap();
+            assert_eq!(
+                info.expiration_time,
+                Some(jiff::Timestamp::from_second(i64::from(START + 3500)).unwrap())
+            );
+            key.details.direct_signatures.reverse();
+        }
+    }
+
+    #[test]
+    fn renewal_requires_a_verified_v6_direct_signature_even_with_a_signed_uid() {
+        let mut cert = key();
+        let unrelated = key();
+        let expiry =
+            jiff::Timestamp::from_second(jiff::Timestamp::now().as_second() + 86_400).unwrap();
+        for signatures in [vec![], unrelated.details.direct_signatures] {
+            cert.details.direct_signatures = signatures;
+            assert!(matches!(
+                update_primary_expiry(&cert.to_bytes().unwrap(), expiry, ""),
+                Err(Error::InvalidInput(message)) if message.contains("direct-key")
+            ));
+        }
+    }
+
+    #[test]
     fn expired_direct_signature_disables_new_operations_even_with_subkeys() {
         let mut key = key();
         key.details.direct_signatures = vec![direct(&key, START, 60, true)];

@@ -230,19 +230,12 @@ fn create_key_internal(
     let public_key = secret_key.to_public_key();
     let fingerprint = fingerprint_to_hex(&public_key.primary_key);
 
-    // Export secret key (binary, zeroized on drop)
-    let mut final_secret_key_bytes: Zeroizing<Vec<u8>> = secret_key_to_bytes(&secret_key)?;
-
-    // Apply primary key expiration if requested
-    if can_primary_expire {
-        if let Some(exp_time) = expiration_time {
-            final_secret_key_bytes = Zeroizing::new(update_primary_expiry(
-                &final_secret_key_bytes,
-                exp_time,
-                password,
-            )?);
-        }
-    }
+    // The builder's provisional direct signature has never been published.
+    // Replace it before exporting either half of the new certificate.
+    let mut final_secret_key_bytes = match expiration_time.filter(|_| can_primary_expire) {
+        Some(expiry) => apply_primary_expiry(secret_key, expiry, password, ExpiryUpdate::Initial)?,
+        None => secret_key_to_bytes(&secret_key)?,
+    };
 
     // Apply subkey expiration if requested
     if let Some(subkey_exp_time) = subkeys_expiration {
@@ -1098,22 +1091,10 @@ fn rebuild_expiry_subpackets(
 
 /// Update the primary key expiration time.
 ///
-/// Updates all signatures that contain key expiration information.
-///
-/// # Signatures Updated
-///
-/// This function updates two types of signatures that can contain key expiration:
-///
-/// 1. **Direct key signatures (signature type 0x1f)** - These are signatures
-///    directly on the primary key itself. GPG uses these as the authoritative
-///    source for primary key expiration when present.
-///
-/// 2. **User ID self-certifications (signature type 0x13)** - These are
-///    self-signatures on each user ID that also contain key expiration.
-///
-/// Both signature types must be updated for GPG to correctly recognize the
-/// new expiration date. Key flags and other important subpackets are preserved
-/// from the existing signatures.
+/// Renews verified UID self-certifications and appends a direct-key
+/// signature while preserving historical direct signatures. If a V6
+/// update falls in the same second as its predecessor, this call waits
+/// for the next timestamp so peers can order both signatures.
 ///
 /// # Arguments
 ///
@@ -1130,7 +1111,7 @@ fn rebuild_expiry_subpackets(
 /// Returns an error if:
 /// - The secret key password is incorrect
 /// - The expiry time is before the key creation time
-/// - The key has no self-certification signatures
+/// - A V6 key has no verified direct-key self-signature to renew
 ///
 /// # Example
 ///
@@ -1149,23 +1130,49 @@ pub fn update_primary_expiry(
     expiry_time: jiff::Timestamp,
     password: &str,
 ) -> Result<Vec<u8>> {
-    let mut rng = rng();
     let secret_key = parse_secret_key(key_data)?;
     ensure_secret_primary_not_revoked(&secret_key)?;
+    Ok(apply_primary_expiry(secret_key, expiry_time, password, ExpiryUpdate::Renewal)?.to_vec())
+}
+
+enum ExpiryUpdate {
+    Initial,
+    Renewal,
+}
+
+fn apply_primary_expiry(
+    mut secret_key: SignedSecretKey,
+    expiry_time: jiff::Timestamp,
+    password: &str,
+    update: ExpiryUpdate,
+) -> Result<Zeroizing<Vec<u8>>> {
+    let mut rng = rng();
     let password = Password::from(password);
     let primary_public = secret_key.primary_key.public_key();
-
-    // Calculate the duration from key creation to expiry
     let expiry_duration = expiration_duration(secret_key.primary_key.created_at(), expiry_time)?;
-
-    // Preserve historical direct-key signatures (sigclass 0x1f) so pre-renewal
-    // documents still verify against the metadata active at signing time, and
-    // append a renewal derived from the newest authoritative self-signature.
-    let mut new_direct_signatures = secret_key.details.direct_signatures.clone();
-    let now = Timestamp::now();
-    if let Some(existing_sig) =
-        authoritative_direct_signature(primary_public, &secret_key.details, now)
+    let mut now = Timestamp::now();
+    let mut template = authoritative_direct_signature(primary_public, &secret_key.details, now);
+    if matches!(update, ExpiryUpdate::Renewal)
+        && primary_public.version() == KeyVersion::V6
+        && template.and_then(Signature::created) == Some(now)
     {
+        // OpenPGP records whole seconds. A future-dated renewal would be
+        // unusable immediately, and a tie would be ambiguous after a merge.
+        let next = SystemTime::from(now) + std::time::Duration::from_secs(1);
+        if let Ok(delay) = next.duration_since(SystemTime::now()) {
+            std::thread::sleep(delay.min(std::time::Duration::from_secs(1)));
+        }
+        let previous = now;
+        now = Timestamp::now();
+        if now <= previous {
+            return Err(Error::InvalidInput(
+                "Clock did not advance for V6 renewal".into(),
+            ));
+        }
+        template = authoritative_direct_signature(primary_public, &secret_key.details, now);
+    }
+
+    if let Some(existing_sig) = template {
         let existing_config = existing_sig.config().ok_or_else(|| {
             Error::Crypto("Cannot read existing direct signature config".to_string())
         })?;
@@ -1191,7 +1198,15 @@ pub fn update_primary_expiry(
             )
             .map_err(|e| Error::Crypto(e.to_string()))?;
 
-        new_direct_signatures.push(sig);
+        if matches!(update, ExpiryUpdate::Initial) {
+            secret_key.details.direct_signatures.clear();
+        }
+        secret_key.details.direct_signatures.push(sig);
+    } else if primary_public.version() == KeyVersion::V6 {
+        // UID certifications cannot set the effective expiry of a V6 primary.
+        return Err(Error::InvalidInput(
+            "V6 renewal requires a verified direct-key self-signature".into(),
+        ));
     }
 
     // Create new self-certification signatures for each user ID while preserving
@@ -1252,20 +1267,8 @@ pub fn update_primary_expiry(
         new_users.push(SignedUser::new(signed_user.id.clone(), combined_sigs));
     }
 
-    // Rebuild the secret key with new signatures
-    let updated_key = SignedSecretKey::new(
-        secret_key.primary_key.clone(),
-        pgp::composed::SignedKeyDetails::new(
-            secret_key.details.revocation_signatures.clone(),
-            new_direct_signatures,
-            new_users,
-            secret_key.details.user_attributes.clone(),
-        ),
-        secret_key.public_subkeys.clone(),
-        secret_key.secret_subkeys.clone(),
-    );
-
-    Ok(secret_key_to_bytes(&updated_key)?.to_vec())
+    secret_key.details.users = new_users;
+    secret_key_to_bytes(&secret_key)
 }
 
 /// Add a new User ID to a key.
