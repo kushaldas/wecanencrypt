@@ -1315,6 +1315,11 @@ fn v4_uid_metadata(key: &SignedSecretKey, at: Timestamp) -> impl Iterator<Item =
 /// features and algorithm preferences so a single-UID export retains them.
 /// V6 keys carry this metadata on the direct-key signature.
 ///
+/// For V4 keys, if a verified UID self-certification is still live and the
+/// key has no current expiry, the new UID also has no expiry. If all verified
+/// self-signatures have expired, the new UID preserves the last effective
+/// key lifetime.
+///
 /// # Arguments
 /// * `key_data` - The key data (with secret key)
 /// * `uid` - The new user ID string (e.g., "Name <email@example.com>")

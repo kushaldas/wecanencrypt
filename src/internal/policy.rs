@@ -486,6 +486,9 @@ pub(crate) fn primary_expiration_from_signature(
 /// Verified V4 expiry candidates in descending priority, with half-open
 /// validity windows in Unix seconds. Parsing and keystore summaries must
 /// agree even when a certification starts or expires after import.
+///
+/// A UID that has never specified a key lifetime contributes no window.
+/// Its self-certification can still be live when all expiry windows have ended.
 pub(crate) fn v4_expiry_windows<'a>(
     primary: &pgp::packet::PublicKey,
     details: &'a pgp::composed::SignedKeyDetails,
@@ -575,27 +578,33 @@ fn v4_expiry_certification_at<'a>(
         .find_map(|(sig, window)| window.contains(&at).then_some(sig))
 }
 
-/// Preserve the last effective key lifetime when adding a UID after all
-/// self-signatures have expired. Historical signatures cannot authorize signing.
+/// Select the V4 self-signature that supplies the key lifetime for a new UID.
+///
+/// A live expiry window takes priority. If no window covers `at` but a verified
+/// UID self-certification is live, return `None` so the new UID carries no expiry.
+/// Only when no verified self-signature is live may the new UID inherit the
+/// last effective lifetime. Historical signatures cannot authorize signing.
 pub(crate) fn v4_expiry_for_maintenance<'a>(
     primary: &pgp::packet::PublicKey,
     details: &'a pgp::composed::SignedKeyDetails,
     at: Timestamp,
 ) -> Option<&'a Signature> {
-    let at = i64::from(at.as_secs());
+    let at_secs = i64::from(at.as_secs());
     let windows = v4_expiry_windows(primary, details);
+    if let Some((sig, _)) = windows.iter().find(|(_, window)| window.contains(&at_secs)) {
+        return Some(sig);
+    }
+
     // The highest-priority window ending last was effective just before
     // expiry. Keep the first on ties, including an intentional removal.
-    windows
-        .iter()
-        .find(|(_, window)| window.contains(&at))
-        .or_else(|| {
-            windows
-                .iter()
-                .filter(|(_, window)| window.end <= at)
-                .min_by_key(|(_, window)| std::cmp::Reverse(window.end))
-        })
-        .map(|(sig, _)| *sig)
+    let (historical, _) = windows
+        .into_iter()
+        .filter(|(_, window)| window.end <= at_secs)
+        .min_by_key(|(_, window)| std::cmp::Reverse(window.end))?;
+
+    live_verified_v4_uid_certs_at(primary, details, at)
+        .is_empty()
+        .then_some(historical)
 }
 
 fn primary_expiration_from_details_at(

@@ -936,6 +936,33 @@ mod v4_expiry_selection {
         }
     }
 
+    /// Adding a third UID must leave the key usable for signing when only
+    /// the expired certification specified a finite key lifetime.
+    #[test]
+    fn add_uid_ignores_expired_certification_when_another_uid_is_live_without_expiry() {
+        let mut base = key();
+        base.details.users[0].signatures = vec![certification_with_sig_expiry(
+            &base,
+            0,
+            START,
+            Some(LIFETIME),
+            Some(7_200),
+        )];
+        base.details.users[1].signatures = vec![certification(&base, 1, START + 10, None)];
+        let secret = base.to_bytes().unwrap();
+        assert_eq!(expiration(&secret), None);
+        sign_bytes_detached(&secret, b"before adding UID", "").unwrap();
+
+        let updated = add_uid(&secret, "Extra <extra@example.org>", "").unwrap();
+        let parsed = SignedSecretKey::from_bytes(updated.as_slice()).unwrap();
+        assert_eq!(
+            parsed.details.users[2].signatures[0].key_expiration_time(),
+            None
+        );
+        assert_eq!(expiration(&updated), None);
+        sign_bytes_detached(&updated, b"after adding UID", "").unwrap();
+    }
+
     #[test]
     fn add_uid_preserves_last_effective_expiry_after_final_certification_expires() {
         let mut base = key();
