@@ -570,6 +570,122 @@ mod signing_subkey_renewal {
     }
 }
 
+mod v4_expiry_selection {
+    use pgp::composed::{Deserializable, SignedSecretKey};
+    use pgp::packet::{Signature, SignatureConfig, SignatureType, Subpacket, SubpacketData};
+    use pgp::ser::Serialize;
+    use pgp::types::{ExpirationDuration, KeyDetails, Password, Tag, Timestamp};
+    use wecanencrypt::{create_key, parse_key_bytes, CipherSuite, SubkeyFlags};
+
+    const START: u32 = 1_700_000_000;
+    const LIFETIME: u32 = 3_600;
+
+    fn key() -> SignedSecretKey {
+        let generated = create_key(
+            "",
+            &["Alice <alice@example.org>", "Alice <work@example.org>"],
+            CipherSuite::Cv25519,
+            Some(jiff::Timestamp::from_second(i64::from(START - 100)).unwrap()),
+            None,
+            None,
+            SubkeyFlags::encryption_only(),
+            true,
+            true,
+        )
+        .unwrap();
+        SignedSecretKey::from_bytes(generated.secret_key.as_slice()).unwrap()
+    }
+
+    fn certification(
+        key: &SignedSecretKey,
+        uid: usize,
+        created: u32,
+        expiry: Option<u32>,
+    ) -> Signature {
+        let mut config = SignatureConfig::from_key(
+            &mut rand::rng(),
+            &key.primary_key,
+            SignatureType::CertPositive,
+        )
+        .unwrap();
+        config.hashed_subpackets = vec![
+            Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::from_secs(
+                created,
+            )))
+            .unwrap(),
+            Subpacket::regular(SubpacketData::IssuerFingerprint(
+                key.primary_key.fingerprint(),
+            ))
+            .unwrap(),
+        ];
+        if let Some(seconds) = expiry {
+            config.hashed_subpackets.push(
+                Subpacket::regular(SubpacketData::KeyExpirationTime(
+                    ExpirationDuration::from_secs(std::num::NonZeroU32::new(seconds).unwrap()),
+                ))
+                .unwrap(),
+            );
+        }
+        config
+            .sign_certification(
+                &key.primary_key,
+                key.primary_key.public_key(),
+                &Password::empty(),
+                Tag::UserId,
+                &key.details.users[uid].id,
+            )
+            .unwrap()
+    }
+
+    fn expiration(bytes: &[u8]) -> Option<jiff::Timestamp> {
+        parse_key_bytes(bytes, false).unwrap().expiration_time
+    }
+
+    fn assert_merge_expiration(original: &[u8], updated: &[u8], expected: Option<jiff::Timestamp>) {
+        for merged in [
+            wecanencrypt::merge_keys(original, updated).unwrap(),
+            wecanencrypt::merge_keys(updated, original).unwrap(),
+        ] {
+            assert_eq!(expiration(&merged), expected);
+        }
+    }
+
+    #[test]
+    fn newer_self_certification_removes_expiry_but_same_second_ties_keep_it() {
+        let key = key();
+        let expires = jiff::Timestamp::from_second(i64::from(START + LIFETIME - 100)).unwrap();
+        for (removed_at, expected) in [(START + 10, None), (START, Some(expires))] {
+            let mut original = key.to_public_key();
+            original.details.users.truncate(1);
+            original.details.users[0].signatures =
+                vec![certification(&key, 0, START, Some(LIFETIME))];
+            let mut updated = key.to_public_key();
+            updated.details.users.truncate(1);
+            updated.details.users[0].signatures = vec![certification(&key, 0, removed_at, None)];
+            let original = original.to_bytes().unwrap();
+            let updated = updated.to_bytes().unwrap();
+            assert_eq!(expiration(&original), Some(expires));
+            assert_eq!(expiration(&updated), None);
+            assert_merge_expiration(&original, &updated, expected);
+        }
+    }
+
+    #[test]
+    fn new_uid_without_expiry_does_not_clear_existing_expiry() {
+        let key = key();
+        let mut updated = key.to_public_key();
+        updated.details.users[0].signatures = vec![certification(&key, 0, START, Some(LIFETIME))];
+        updated.details.users[1].signatures = vec![certification(&key, 1, START + 10, None)];
+        let mut original = updated.clone();
+        original.details.users.truncate(1);
+        let original = original.to_bytes().unwrap();
+        let updated = updated.to_bytes().unwrap();
+        let expires = jiff::Timestamp::from_second(i64::from(START + LIFETIME - 100)).unwrap();
+        assert_eq!(expiration(&updated), Some(expires));
+        assert_merge_expiration(&original, &updated, Some(expires));
+    }
+}
+
 mod v6_direct_signatures {
     use pgp::composed::{Deserializable, DetachedSignature, SignedSecretKey};
     use pgp::packet::{
