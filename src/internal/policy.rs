@@ -450,13 +450,37 @@ pub(crate) fn verification_scope(
 }
 
 /// Key validity is relative to primary creation, independently of the
-/// lifetime of the direct signature containing it.
-pub(crate) fn direct_key_expiration(
+/// lifetime of the self-signature containing it.
+pub(crate) fn primary_expiration_from_signature(
     primary: &pgp::packet::PublicKey,
     sig: &Signature,
 ) -> Option<SystemTime> {
     let duration = sig.key_expiration_time()?.as_secs()?;
     Some(SystemTime::from(primary.created_at()) + std::time::Duration::from_secs(duration.into()))
+}
+
+/// Select the newest verified V4 self-certification that explicitly sets
+/// key expiry, including an explicit removal. A newer certification that
+/// omits expiry leaves it unchanged. Keep the first packet on timestamp ties.
+pub(crate) fn v4_expiry_certification<'a>(
+    primary: &pgp::packet::PublicKey,
+    details: &'a pgp::composed::SignedKeyDetails,
+) -> Option<&'a Signature> {
+    let mut latest: Option<&Signature> = None;
+    for user in &details.users {
+        for sig in &user.signatures {
+            if is_uid_certification_signature(sig)
+                && sig.key_expiration_time().is_some()
+                && latest.is_none_or(|prev| sig.created() > prev.created())
+                && sig
+                    .verify_certification(primary, Tag::UserId, &user.id)
+                    .is_ok()
+            {
+                latest = Some(sig);
+            }
+        }
+    }
+    latest
 }
 
 /// Compute primary-key expiration from key details and creation time.
@@ -471,47 +495,12 @@ pub(crate) fn primary_expiration_from_details(
     primary: &pgp::packet::PublicKey,
     details: &pgp::composed::SignedKeyDetails,
 ) -> Option<SystemTime> {
-    let creation_time: SystemTime = primary.created_at().into();
-    if primary.version() == KeyVersion::V6 {
-        let sig = verified_direct_signature(primary, details, Timestamp::now())?;
-        return direct_key_expiration(primary, sig);
-    }
-    let mut newest_created: Option<SystemTime> = None;
-    let mut newest_validity = None;
-
-    for user in &details.users {
-        // Only consider self-signatures (certifications), not third-party sigs.
-        // Per RFC 4880 §5.2.3.3, the most recent self-signature is authoritative.
-        let self_sigs = user.signatures.iter().filter(|sig| {
-            matches!(
-                sig.typ(),
-                Some(SignatureType::CertGeneric)
-                    | Some(SignatureType::CertPersona)
-                    | Some(SignatureType::CertCasual)
-                    | Some(SignatureType::CertPositive)
-            )
-        });
-        for sig in self_sigs {
-            if let Some(validity) = sig.key_expiration_time() {
-                let sig_created: Option<SystemTime> = sig.created().map(|ts| ts.into());
-                // Pick the signature with the latest creation timestamp
-                let is_newer = match (&newest_created, &sig_created) {
-                    (Some(prev), Some(cur)) => cur > prev,
-                    (None, Some(_)) => true,
-                    (None, None) => newest_validity.is_none(),
-                    _ => false,
-                };
-                if is_newer {
-                    newest_created = sig_created;
-                    newest_validity = Some(validity);
-                }
-            }
-        }
-    }
-
-    newest_validity
-        .and_then(|v| v.as_secs())
-        .map(|s| creation_time + std::time::Duration::from_secs(s.into()))
+    let sig = if primary.version() == KeyVersion::V6 {
+        verified_direct_signature(primary, details, Timestamp::now())?
+    } else {
+        v4_expiry_certification(primary, details)?
+    };
+    primary_expiration_from_signature(primary, sig)
 }
 
 /// Validate whether the primary of a public key may be used for a

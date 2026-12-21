@@ -6,8 +6,8 @@ use pgp::types::{KeyDetails, KeyVersion, PublicParams};
 use rusqlite::{params, Connection};
 
 use crate::internal::{
-    direct_key_expiration, direct_signature_order, get_algorithm_name, get_key_bit_size,
-    get_key_expiration, parse_key, system_time_to_datetime, verified_primary_revocation,
+    direct_signature_order, get_algorithm_name, get_key_bit_size, get_key_expiration, parse_key,
+    primary_expiration_from_signature, system_time_to_datetime, verified_primary_revocation,
 };
 
 /// Current schema version.
@@ -498,7 +498,7 @@ pub(super) fn cache_v6_expirations(
             .signature_expiration_time()
             .and_then(|d| d.as_secs())
             .map(|secs| start + i64::from(secs));
-        let expiry = direct_key_expiration(&key.primary_key, sig)
+        let expiry = primary_expiration_from_signature(&key.primary_key, sig)
             .map(system_time_to_datetime)
             .map(|t| t.to_string());
         insert.execute(params![fingerprint, priority, start, end, expiry])?;
