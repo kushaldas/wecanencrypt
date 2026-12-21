@@ -830,6 +830,108 @@ mod v4_expiry_selection {
         ));
     }
 
+    /// Replaces the UIDs with a single direct-key or User Attribute self-signature.
+    fn without_uid(
+        base: &SignedSecretKey,
+        typ: SignatureType,
+        expiry: Option<SubpacketData>,
+    ) -> Vec<u8> {
+        let mut key = base.clone();
+        key.details.users.clear();
+        key.details.direct_signatures.clear();
+        let primary = &key.primary_key;
+        let mut config = SignatureConfig::from_key(&mut rand::rng(), primary, typ).unwrap();
+        config.hashed_subpackets = vec![
+            Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::from_secs(
+                START,
+            )))
+            .unwrap(),
+            Subpacket::regular(SubpacketData::IssuerFingerprint(primary.fingerprint())).unwrap(),
+        ];
+        if let Some(expiry) = expiry {
+            config
+                .hashed_subpackets
+                .push(Subpacket::regular(expiry).unwrap());
+        }
+        if typ == SignatureType::Key {
+            let sig = config
+                .sign_key(primary, &Password::empty(), primary.public_key())
+                .unwrap();
+            key.details.direct_signatures.push(sig);
+        } else {
+            let attr =
+                pgp::packet::UserAttribute::new_image(vec![0xff, 0xd8, 0xff, 0xd9].into()).unwrap();
+            let sig = config
+                .sign_certification(
+                    primary,
+                    primary.public_key(),
+                    &Password::empty(),
+                    Tag::UserAttribute,
+                    &attr,
+                )
+                .unwrap();
+            key.details.user_attributes.push(attr.into_signed(sig));
+        }
+        key.to_bytes().unwrap()
+    }
+
+    #[test]
+    fn signing_subkey_accepts_live_v4_self_signatures_without_a_uid() {
+        let generated = create_key(
+            "",
+            &["Alice <alice@example.org>"],
+            CipherSuite::Cv25519,
+            Some(jiff::Timestamp::from_second(i64::from(START - 100)).unwrap()),
+            None,
+            None,
+            SubkeyFlags::signing_only(),
+            false,
+            false,
+        )
+        .unwrap();
+        let base = SignedSecretKey::from_bytes(generated.secret_key.as_slice()).unwrap();
+
+        // Keep the signing subkey unchanged and supply just one self-signature.
+        for typ in [SignatureType::Key, SignatureType::CertPositive] {
+            let secret = without_uid(&base, typ, None);
+            let imported = SignedSecretKey::from_bytes(secret.as_slice()).unwrap();
+            assert!(imported.details.users.is_empty());
+            imported.verify_bindings().unwrap();
+            let data = b"subkey signature";
+            let sig = sign_bytes_detached(&secret, data, "").unwrap();
+            DetachedSignature::from_armor_single(sig.as_bytes())
+                .unwrap()
+                .0
+                .verify(imported.secret_subkeys[0].key.public_key(), data)
+                .unwrap();
+
+            let mut unrelated = key();
+            unrelated.details = imported.details;
+            assert!(matches!(
+                sign_bytes_detached(&unrelated.to_bytes().unwrap(), data, ""),
+                Err(Error::InvalidInput(_))
+            ));
+
+            let duration =
+                ExpirationDuration::from_secs(std::num::NonZeroU32::new(LIFETIME).unwrap());
+            let expired_sig = without_uid(
+                &base,
+                typ,
+                Some(SubpacketData::SignatureExpirationTime(duration)),
+            );
+            assert!(matches!(
+                sign_bytes_detached(&expired_sig, data, ""),
+                Err(Error::InvalidInput(_))
+            ));
+            let expired_key =
+                without_uid(&base, typ, Some(SubpacketData::KeyExpirationTime(duration)));
+            assert!(matches!(
+                sign_bytes_detached(&expired_key, data, ""),
+                Err(Error::KeyExpired)
+            ));
+        }
+    }
+
     #[test]
     fn expired_final_self_certification_rejects_signing_and_clears_can_primary_sign() {
         // Use a key with BOTH a signing primary and an unexpired signing subkey
