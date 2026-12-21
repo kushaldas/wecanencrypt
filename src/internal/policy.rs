@@ -315,20 +315,28 @@ pub(crate) fn authoritative_direct_signature<'a>(
     })
 }
 
-/// A V6 certificate requires a valid direct-key self-signature, even when
-/// the operation uses a subkey. V4 certificates can rely on UID bindings.
-pub(crate) fn validate_direct_signature(
+fn validate_direct_signature_at(
     primary: &pgp::packet::PublicKey,
     details: &pgp::composed::SignedKeyDetails,
+    at: Timestamp,
 ) -> Result<()> {
     if primary.version() == KeyVersion::V6
-        && verified_direct_signature(primary, details, Timestamp::now()).is_none()
+        && verified_direct_signature(primary, details, at).is_none()
     {
         return Err(Error::InvalidInput(
             "V6 certificate lacks a valid direct-key self-signature".into(),
         ));
     }
     Ok(())
+}
+
+/// A V6 certificate requires a valid direct-key self-signature, even when
+/// the operation uses a subkey. V4 certificates can rely on UID bindings.
+pub(crate) fn validate_direct_signature(
+    primary: &pgp::packet::PublicKey,
+    details: &pgp::composed::SignedKeyDetails,
+) -> Result<()> {
+    validate_direct_signature_at(primary, details, Timestamp::now())
 }
 
 /// Decryption of previously received ciphertexts must keep working after a
@@ -459,46 +467,94 @@ pub(crate) fn primary_expiration_from_signature(
     Some(SystemTime::from(primary.created_at()) + std::time::Duration::from_secs(duration.into()))
 }
 
-/// Select the newest verified V4 self-certification on a UID that has set
-/// key expiry. A later certification on that UID can remove the expiry,
-/// while adding a new UID without expiry leaves the existing value intact.
-/// On timestamp ties, prefer a finite expiry rather than clearing it.
-pub(crate) fn v4_expiry_certification<'a>(
+/// Verified V4 expiry candidates in descending priority, with half-open
+/// validity windows in Unix seconds. Parsing and keystore summaries must
+/// agree even when a certification starts or expires after import.
+pub(crate) fn v4_expiry_windows<'a>(
     primary: &pgp::packet::PublicKey,
     details: &'a pgp::composed::SignedKeyDetails,
-) -> Option<&'a Signature> {
-    let order = |sig: &Signature| {
-        (
-            sig.created(),
-            sig.key_expiration_time()
-                .and_then(|duration| duration.as_secs())
-                .is_some_and(|seconds| seconds > 0),
-        )
-    };
-    let mut latest: Option<&Signature> = None;
+) -> Vec<(&'a Signature, std::ops::Range<i64>)> {
+    let mut certifications = Vec::new();
     for user in &details.users {
-        let mut current: Option<&Signature> = None;
-        let mut has_expiry = false;
         for sig in &user.signatures {
+            let Some(created) = sig.created() else {
+                continue;
+            };
             if is_uid_certification_signature(sig)
                 && sig
                     .verify_certification(primary, Tag::UserId, &user.id)
                     .is_ok()
             {
-                has_expiry |= sig.key_expiration_time().is_some();
-                if current.is_none_or(|prev| order(sig) > order(prev)) {
-                    current = Some(sig);
-                }
+                certifications.push((created, user.id.id(), sig));
             }
         }
-        let Some(sig) = current.filter(|_| has_expiry) else {
-            continue;
-        };
-        if latest.is_none_or(|prev| order(sig) > order(prev)) {
-            latest = Some(sig);
+    }
+
+    // Process oldest first. On ties, a finite lifetime wins over removal,
+    // with shorter lifetimes preferred as for V6 direct signatures.
+    certifications.sort_by_key(|(created, _, sig)| {
+        let expiry = sig.key_expiration_time().and_then(|d| d.as_secs());
+        (*created, expiry.map(std::cmp::Reverse))
+    });
+
+    // Identical UID packets share history, even when merge left them split.
+    // An omission can clear an expiry only while an earlier explicit setting
+    // on that UID is still live. A new UID alone cannot clear another's expiry.
+    let mut explicit_until = std::collections::HashMap::new();
+    let mut windows = Vec::new();
+    for (created, uid, sig) in certifications {
+        let start = i64::from(created.as_secs());
+        let mut end = sig
+            .signature_expiration_time()
+            .and_then(|d| d.as_secs())
+            .map_or(i64::MAX, |seconds| start + i64::from(seconds));
+        if sig.key_expiration_time().is_some() {
+            let latest_end = explicit_until.entry(uid).or_insert(end);
+            *latest_end = (*latest_end).max(end);
+        } else {
+            let Some(&until) = explicit_until.get(uid) else {
+                continue;
+            };
+            end = end.min(until);
+        }
+        if start < end {
+            windows.push((sig, start..end));
         }
     }
-    latest
+    windows.reverse();
+    windows
+}
+
+/// Select the highest-priority verified V4 expiry certification live at `at`.
+pub(crate) fn v4_expiry_certification_at<'a>(
+    primary: &pgp::packet::PublicKey,
+    details: &'a pgp::composed::SignedKeyDetails,
+    at: Timestamp,
+) -> Option<&'a Signature> {
+    let at = i64::from(at.as_secs());
+    v4_expiry_windows(primary, details)
+        .into_iter()
+        .find_map(|(sig, window)| window.contains(&at).then_some(sig))
+}
+
+pub(crate) fn v4_expiry_certification<'a>(
+    primary: &pgp::packet::PublicKey,
+    details: &'a pgp::composed::SignedKeyDetails,
+) -> Option<&'a Signature> {
+    v4_expiry_certification_at(primary, details, Timestamp::now())
+}
+
+fn primary_expiration_from_details_at(
+    primary: &pgp::packet::PublicKey,
+    details: &pgp::composed::SignedKeyDetails,
+    at: Timestamp,
+) -> Option<SystemTime> {
+    let sig = if primary.version() == KeyVersion::V6 {
+        verified_direct_signature(primary, details, at)?
+    } else {
+        v4_expiry_certification_at(primary, details, at)?
+    };
+    primary_expiration_from_signature(primary, sig)
 }
 
 /// Compute primary-key expiration from key details and creation time.
@@ -508,17 +564,12 @@ pub(crate) fn v4_expiry_certification<'a>(
 /// so callers can pass `&key.details` regardless of key type.
 ///
 /// V6 uses the latest verified direct-key signature. V4 uses the latest
-/// certification on a UID that has set an expiry.
+/// live certification on a UID that has set an expiry.
 pub(crate) fn primary_expiration_from_details(
     primary: &pgp::packet::PublicKey,
     details: &pgp::composed::SignedKeyDetails,
 ) -> Option<SystemTime> {
-    let sig = if primary.version() == KeyVersion::V6 {
-        verified_direct_signature(primary, details, Timestamp::now())?
-    } else {
-        v4_expiry_certification(primary, details)?
-    };
-    primary_expiration_from_signature(primary, sig)
+    primary_expiration_from_details_at(primary, details, Timestamp::now())
 }
 
 /// Validate whether the primary of a public key may be used for a
@@ -533,9 +584,11 @@ pub(crate) fn validate_public_signing_usage(
     }
 
     if matches!(usage, SigningKeyUsage::DataSignature) {
-        validate_direct_signature(&key.primary_key, &key.details)?;
-        if let Some(exp) = primary_expiration_from_details(&key.primary_key, &key.details) {
-            if exp < SystemTime::now() {
+        let now = SystemTime::now();
+        let at = Timestamp::try_from(now).unwrap_or_else(|_| Timestamp::now());
+        validate_direct_signature_at(&key.primary_key, &key.details, at)?;
+        if let Some(exp) = primary_expiration_from_details_at(&key.primary_key, &key.details, at) {
+            if exp < now {
                 return Err(Error::KeyExpired);
             }
         }
@@ -555,11 +608,12 @@ pub(crate) fn validate_secret_signing_usage(
     }
 
     if matches!(usage, SigningKeyUsage::DataSignature) {
-        validate_direct_signature(key.primary_key.public_key(), &key.details)?;
-        if let Some(exp) =
-            primary_expiration_from_details(key.primary_key.public_key(), &key.details)
-        {
-            if exp < SystemTime::now() {
+        let now = SystemTime::now();
+        let at = Timestamp::try_from(now).unwrap_or_else(|_| Timestamp::now());
+        let primary = key.primary_key.public_key();
+        validate_direct_signature_at(primary, &key.details, at)?;
+        if let Some(exp) = primary_expiration_from_details_at(primary, &key.details, at) {
+            if exp < now {
                 return Err(Error::KeyExpired);
             }
         }
@@ -628,4 +682,112 @@ pub(crate) fn verified_user_id_revocation<'a>(
             sig.verify_certification(primary, Tag::UserId, &user.id)
                 .is_ok()
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{create_key, CipherSuite, SubkeyFlags};
+    use pgp::packet::{SignatureConfig, Subpacket, SubpacketData};
+    use pgp::types::{ExpirationDuration, Password};
+    use std::num::NonZeroU32;
+    use std::time::Duration;
+
+    #[test]
+    fn v4_expiry_respects_half_open_signature_windows_and_uid_isolation() {
+        const START: u32 = 1_700_000_000;
+        let created_time = jiff::Timestamp::from_second(i64::from(START - 100)).unwrap();
+        let generated = create_key(
+            "",
+            &["Alice <alice@example.org>", "Alice <work@example.org>"],
+            CipherSuite::Cv25519,
+            Some(created_time),
+            None,
+            None,
+            SubkeyFlags::encryption_only(),
+            true,
+            true,
+        )
+        .unwrap();
+        let mut key = crate::internal::parse_secret_key(&generated.secret_key).unwrap();
+        let cert = |uid: usize, offset: u32, sig_lifetime: Option<u32>, key_expiry: Option<u32>| {
+            let mut cfg = SignatureConfig::from_key(
+                &mut rand::rng(),
+                &key.primary_key,
+                SignatureType::CertPositive,
+            )
+            .unwrap();
+            let duration =
+                |seconds| ExpirationDuration::from_secs(NonZeroU32::new(seconds).unwrap());
+            cfg.hashed_subpackets = vec![
+                Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::from_secs(
+                    START + offset,
+                )))
+                .unwrap(),
+                Subpacket::regular(SubpacketData::IssuerFingerprint(
+                    key.primary_key.fingerprint(),
+                ))
+                .unwrap(),
+            ];
+            if let Some(seconds) = sig_lifetime {
+                cfg.hashed_subpackets.push(
+                    Subpacket::regular(SubpacketData::SignatureExpirationTime(duration(seconds)))
+                        .unwrap(),
+                );
+            }
+            if let Some(seconds) = key_expiry {
+                cfg.hashed_subpackets.push(
+                    Subpacket::regular(SubpacketData::KeyExpirationTime(duration(seconds)))
+                        .unwrap(),
+                );
+            }
+            cfg.sign_certification(
+                &key.primary_key,
+                key.primary_key.public_key(),
+                &Password::empty(),
+                Tag::UserId,
+                &key.details.users[uid].id,
+            )
+            .unwrap()
+        };
+
+        // UID 0 has an explicit expiry valid on [10, 60) and a later removal valid on [20, 100).
+        // UID 1 has an explicit expiry valid on [15, ∞).
+        // Once UID 0's explicit certification expires at 60, UID 0's still-live omission
+        // must stop clearing UID 1's active expiry.
+        let sigs0 = vec![
+            cert(0, 10, Some(50), Some(3_600)),
+            cert(0, 20, Some(80), None),
+        ];
+        let sigs1 = vec![cert(1, 15, None, Some(7_200))];
+        key.details.users[0].signatures = sigs0;
+        key.details.users[1].signatures = sigs1;
+
+        let primary = key.primary_key.public_key();
+        let expected_exp = |secs: u32| {
+            Some(SystemTime::from(primary.created_at()) + Duration::from_secs(secs.into()))
+        };
+
+        for (offset, expected) in [
+            (9, None),
+            (10, expected_exp(3_600)),
+            (14, expected_exp(3_600)),
+            (15, expected_exp(7_200)),
+            (19, expected_exp(7_200)),
+            (20, None),
+            (59, None),
+            (60, expected_exp(7_200)),
+            (100, expected_exp(7_200)),
+        ] {
+            assert_eq!(
+                primary_expiration_from_details_at(
+                    primary,
+                    &key.details,
+                    Timestamp::from_secs(START + offset)
+                ),
+                expected,
+                "unexpected expiry at offset {offset}"
+            );
+        }
+    }
 }

@@ -13,21 +13,26 @@ use pgp::types::{KeyDetails, KeyVersion, Timestamp};
 
 use crate::error::{Error, Result};
 use crate::internal::{
-    extract_uid_email, fingerprint_to_hex, get_algorithm_name, get_key_bit_size,
-    get_key_expiration, keyid_to_hex, most_recent_verified_binding_sig, parse_key,
-    public_key_to_armored, system_time_to_datetime, verified_primary_revocation,
+    extract_uid_email, fingerprint_to_hex, get_algorithm_name, get_key_bit_size, keyid_to_hex,
+    most_recent_verified_binding_sig, parse_key, public_key_to_armored, system_time_to_datetime,
+    verified_primary_revocation,
 };
 use crate::parse::parse_key_bytes;
 use crate::types::{KeyInfo, KeySummary, SubkeySummary, UserIdSummary};
 
-use super::schema::{cache_v6_expirations, init_schema};
+use super::schema::{cache_v4_expirations, cache_v6_expirations, init_schema};
 
-// Both summary APIs use the same reference time for all rows. V4 keys
-// have no interval rows. A V6 key retains its legacy expiration_time
-// only while its direct signatures are awaiting backfill.
+// Both summary APIs use one reference time. Only keys that could not be
+// backfilled retain a legacy expiration_time. A live row with NULL expiry
+// clears any older setting.
 const SUMMARY_QUERY: &str = "
     SELECT fingerprint, is_secret, primary_uid, cert_created_at,
            COALESCE(keys.expiration_time, (
+               SELECT e.expiration_time FROM v4_expirations e
+               WHERE e.fingerprint = keys.fingerprint
+                 AND e.valid_from <= ?1 AND e.valid_until > ?1
+               ORDER BY e.priority LIMIT 1
+           ), (
                SELECT e.expiration_time FROM v6_expirations e
                WHERE e.fingerprint = keys.fingerprint
                  AND e.valid_from <= ?1 AND (e.valid_until IS NULL OR e.valid_until > ?1)
@@ -61,6 +66,7 @@ fn summary_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<KeySummary> {
 /// - `keys`: Stores the raw key data and metadata
 /// - `user_ids`: Indexes user IDs and emails for search
 /// - `subkeys`: Indexes subkey fingerprints and key IDs
+/// - `v4_expirations`: Verified UID certifications and their validity periods
 /// - `v6_expirations`: Verified direct signatures and their validity periods
 /// - `pending_v6_expirations`: Keys awaiting a build with algorithm support
 ///
@@ -207,13 +213,6 @@ impl KeyStore {
         // to re-parse the blob.
         let cert_created_at =
             system_time_to_datetime(public_key.primary_key.created_at().into()).to_string();
-        let expiration_time = if incoming_version == KeyVersion::V6 {
-            None
-        } else {
-            get_key_expiration(&public_key)
-                .map(system_time_to_datetime)
-                .map(|dt| dt.to_string())
-        };
         // Only count a revocation if it cryptographically verifies against
         // the primary key. rpgp parses KeyRevocation packets unverified, so
         // treating their presence as revocation would accept forged packets.
@@ -237,7 +236,7 @@ impl KeyStore {
                 fingerprint, key_data, is_secret, primary_uid,
                 is_revoked, revocation_time, expiration_time, cert_created_at,
                 updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, CURRENT_TIMESTAMP)
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, CURRENT_TIMESTAMP)
              ON CONFLICT(fingerprint) DO UPDATE SET
                 key_data        = excluded.key_data,
                 is_secret       = excluded.is_secret,
@@ -254,12 +253,15 @@ impl KeyStore {
                 primary_uid,
                 is_revoked as i32,
                 revocation_time,
-                expiration_time,
                 cert_created_at,
             ],
         )?;
 
-        cache_v6_expirations(&tx, &fingerprint, &public_key)?;
+        if incoming_version == KeyVersion::V6 {
+            cache_v6_expirations(&tx, &fingerprint, &public_key)?;
+        } else {
+            cache_v4_expirations(&tx, &fingerprint, &public_key)?;
+        }
 
         // Update user IDs
         tx.execute(
@@ -272,7 +274,8 @@ impl KeyStore {
             let email = extract_uid_email(&uid);
 
             tx.execute(
-                "INSERT INTO user_ids (fingerprint, uid, email) VALUES (?1, ?2, ?3)",
+                "INSERT INTO user_ids (fingerprint, uid, email) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(fingerprint, uid) DO NOTHING",
                 params![&fingerprint, &uid, email],
             )?;
         }
@@ -1170,10 +1173,10 @@ impl KeyStore {
     /// Unlike [`KeyStore::list_keys`], this does **not** re-parse the
     /// OpenPGP blob on every row. All fields are read directly from
     /// normalized SQL columns populated at import time (or by the
-    /// schema backfills for older rows). V6 expiry follows the newest
-    /// verified direct signature live at the time of the query. A pending
-    /// PQC upgrade retains the previous cached value until a build with
-    /// `pqc` can verify the key. Use
+    /// schema backfills for older rows). V4 and V6 expiry follow the
+    /// highest-priority verified self-signature live at the time of the
+    /// query. A pending PQC upgrade retains the previous cached value
+    /// until a build with `pqc` can verify the key. Use
     /// this for list / gallery views where the caller does not need
     /// the full signature graph; call [`KeyStore::get_key_info`] only
     /// when the user drills into a specific key.
@@ -2025,6 +2028,151 @@ mod tests {
         key.details.direct_signatures.truncate(1);
         store.import_key(&key.to_bytes().unwrap()).unwrap();
         let at = Timestamp::from_secs(start + 20);
+        assert_eq!(
+            store.get_key_summary_at(&fp, at).unwrap().expiration_time,
+            Some(time(3600))
+        );
+    }
+
+    #[test]
+    fn v4_summary_tracks_certification_windows_across_upgrade_and_reimport() {
+        use crate::{create_key, CipherSuite, SubkeyFlags};
+        use pgp::packet::{SignatureConfig, SignatureType, Subpacket, SubpacketData};
+        use pgp::ser::Serialize;
+        use pgp::types::{ExpirationDuration, Password, Tag};
+        use std::num::NonZeroU32;
+
+        let start = 1_700_000_000;
+        let time = |offset: u32| jiff::Timestamp::from_second(i64::from(start + offset)).unwrap();
+        let generated = create_key(
+            "",
+            &["Alice <alice@example.org>", "Alice <work@example.org>"],
+            CipherSuite::Cv25519,
+            Some(time(0)),
+            None,
+            None,
+            SubkeyFlags::encryption_only(),
+            true,
+            true,
+        )
+        .unwrap();
+        let mut key = crate::internal::parse_secret_key(&generated.secret_key).unwrap();
+        let cert = |uid: usize, offset, lifetime: Option<u32>, expiry: Option<u32>| {
+            let mut cfg = SignatureConfig::from_key(
+                &mut rand::rng(),
+                &key.primary_key,
+                SignatureType::CertPositive,
+            )
+            .unwrap();
+            let duration =
+                |seconds| ExpirationDuration::from_secs(NonZeroU32::new(seconds).unwrap());
+            cfg.hashed_subpackets = vec![
+                Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::from_secs(
+                    start + offset,
+                )))
+                .unwrap(),
+                Subpacket::regular(SubpacketData::IssuerFingerprint(
+                    key.primary_key.fingerprint(),
+                ))
+                .unwrap(),
+            ];
+            if let Some(seconds) = lifetime {
+                cfg.hashed_subpackets.push(
+                    Subpacket::regular(SubpacketData::SignatureExpirationTime(duration(seconds)))
+                        .unwrap(),
+                );
+            }
+            if let Some(seconds) = expiry {
+                cfg.hashed_subpackets.push(
+                    Subpacket::regular(SubpacketData::KeyExpirationTime(duration(seconds)))
+                        .unwrap(),
+                );
+            }
+            cfg.sign_certification(
+                &key.primary_key,
+                key.primary_key.public_key(),
+                &Password::empty(),
+                Tag::UserId,
+                &key.details.users[uid].id,
+            )
+            .unwrap()
+        };
+
+        let sigs0 = vec![
+            cert(0, 10, Some(100), Some(3600)),
+            cert(0, 20, Some(20), Some(7200)),
+            cert(0, 25, Some(5), None),
+            cert(0, 20, Some(20), Some(9000)), // Same timestamp, later expiry loses.
+        ];
+        // A separate UID without expiry must not clear UID 0's active expiry.
+        let sigs1 = vec![cert(1, 35, None, None)];
+        key.details.users[0].signatures = sigs0;
+        key.details.users[1].signatures = sigs1;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.db");
+        let store = KeyStore::open(&path).unwrap();
+        let fp = store
+            .import_key(&key.to_public_key().to_bytes().unwrap())
+            .unwrap();
+        let check = |store: &KeyStore| {
+            for (offset, expected) in [
+                (9, None),
+                (10, Some(time(3600))),
+                (20, Some(time(7200))),
+                (25, None),
+                (30, Some(time(7200))),
+                (35, Some(time(7200))),
+                (40, Some(time(3600))),
+                (110, None),
+            ] {
+                let at = Timestamp::from_secs(start + offset);
+                assert_eq!(
+                    store.get_key_summary_at(&fp, at).unwrap().expiration_time,
+                    expected
+                );
+                assert_eq!(
+                    store.list_keys_summary_at(at).unwrap()[0].expiration_time,
+                    expected
+                );
+            }
+        };
+        check(&store);
+
+        // Simulate a v5 store with stale static expiry on keys.expiration_time.
+        store
+            .conn
+            .execute_batch(
+                "DROP TABLE v4_expirations;
+                 UPDATE keys SET expiration_time = '2030-01-01T00:00:00Z';
+                 UPDATE schema_version SET version = 20261221;",
+            )
+            .unwrap();
+        drop(store);
+        let store = KeyStore::open(&path).unwrap();
+        check(&store);
+        let legacy: Option<String> = store
+            .conn
+            .query_row(
+                "SELECT expiration_time FROM keys WHERE fingerprint = ?1",
+                [&fp],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(legacy, None);
+        assert_eq!(
+            store.get_key_summary(&fp).unwrap().expiration_time,
+            store.get_key_info(&fp).unwrap().expiration_time
+        );
+        assert_eq!(
+            store.list_keys_summary().unwrap()[0].expiration_time,
+            store.get_key_info(&fp).unwrap().expiration_time
+        );
+
+        // Re-importing with only the first certification refreshes the cached windows.
+        key.details.users[0].signatures.truncate(1);
+        store.import_key(&key.to_bytes().unwrap()).unwrap();
+        let at = Timestamp::from_secs(start + 25);
         assert_eq!(
             store.get_key_summary_at(&fp, at).unwrap().expiration_time,
             Some(time(3600))

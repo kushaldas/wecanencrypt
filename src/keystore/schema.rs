@@ -7,7 +7,8 @@ use rusqlite::{params, Connection};
 
 use crate::internal::{
     direct_signature_order, get_algorithm_name, get_key_bit_size, get_key_expiration, parse_key,
-    primary_expiration_from_signature, system_time_to_datetime, verified_primary_revocation,
+    primary_expiration_from_signature, system_time_to_datetime, v4_expiry_windows,
+    verified_primary_revocation,
 };
 
 /// Current schema version.
@@ -19,7 +20,9 @@ use crate::internal::{
 ///   OpenPGP blob on every row.
 /// - `20261221` (v5): cache each verified V6 direct signature's validity
 ///   window so expiry stays current without parsing keys at read time.
-pub const SCHEMA_VERSION: u32 = 20261221;
+/// - `20261222` (v6): replace static V4 expiry with verified UID
+///   certification windows, including removals and fallback on expiration.
+pub const SCHEMA_VERSION: u32 = 20261222;
 
 /// Initialize the database schema.
 pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
@@ -40,9 +43,7 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
         )
         .unwrap_or(0);
 
-    if current_version < SCHEMA_VERSION {
-        migrate(conn, current_version)?;
-    } else if current_version == SCHEMA_VERSION {
+    if (20261221..=SCHEMA_VERSION).contains(&current_version) {
         // Early v5 stores advanced the version even when the opening
         // build couldn't verify PQC primaries. Recover those rows once.
         if !table_exists(conn, "pending_v6_expirations")? {
@@ -54,6 +55,9 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
         }
     }
 
+    if current_version < SCHEMA_VERSION {
+        migrate(conn, current_version)?;
+    }
     Ok(())
 }
 
@@ -76,14 +80,16 @@ fn migrate(conn: &Connection, from_version: u32) -> rusqlite::Result<()> {
         migrate_v5(conn)?;
     }
 
-    // Update version
-    conn.execute("DELETE FROM schema_version", [])?;
-    conn.execute(
+    let tx = conn.unchecked_transaction()?;
+    if from_version < 20261222 {
+        migrate_v6(&tx)?;
+    }
+    tx.execute("DELETE FROM schema_version", [])?;
+    tx.execute(
         "INSERT INTO schema_version (version) VALUES (?1)",
         [SCHEMA_VERSION],
     )?;
-
-    Ok(())
+    tx.commit()
 }
 
 /// Migration to version 1 - initial schema.
@@ -401,7 +407,7 @@ fn backfill_v4(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// V4 expiry remains in keys.expiration_time. A V6 key can switch to a
+/// In schema v5, V4 expiry remained static. A V6 key can switch to a
 /// different direct signature without any change to the stored packets.
 fn migrate_v5(conn: &Connection) -> rusqlite::Result<()> {
     let tx = conn.unchecked_transaction()?;
@@ -425,6 +431,79 @@ fn migrate_v5(conn: &Connection) -> rusqlite::Result<()> {
     )?;
     backfill_pending_v6_expirations(&tx)?;
     tx.commit()
+}
+
+/// Re-evaluate existing V4 keys once, without rewriting the key blobs or
+/// touching V6 keys awaiting algorithm support. Keep the old value if a
+/// stored certificate cannot be read.
+fn migrate_v6(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS v4_expirations (
+            fingerprint TEXT NOT NULL REFERENCES keys(fingerprint) ON DELETE CASCADE,
+            priority INTEGER NOT NULL,
+            valid_from INTEGER NOT NULL,
+            valid_until INTEGER NOT NULL,
+            expiration_time TEXT,
+            PRIMARY KEY (fingerprint, priority)
+        ) WITHOUT ROWID;",
+    )?;
+    let mut stmt = conn.prepare("SELECT fingerprint FROM keys WHERE length(fingerprint) = 40")?;
+    let fingerprints = stmt
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+    let mut select = conn.prepare("SELECT key_data FROM keys WHERE fingerprint = ?1")?;
+    for fp in fingerprints {
+        let mut rows = select.query([&fp])?;
+        let Some(row) = rows.next()? else { continue };
+        let Ok(bytes) = row.get_ref(0)?.as_blob() else {
+            log::warn!("Skipping invalid key data for {fp} during expiry migration");
+            continue;
+        };
+        let bytes = bytes.to_vec();
+        drop(rows);
+        match parse_key(&bytes) {
+            Ok((key, _)) if key.primary_key.version() == KeyVersion::V4 => {
+                cache_v4_expirations(conn, &fp, &key)?;
+                conn.execute(
+                    "UPDATE keys SET expiration_time = NULL WHERE fingerprint = ?1",
+                    [&fp],
+                )?;
+            }
+            _ => log::warn!("Skipping unreadable V4 key {fp} during expiry migration"),
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn cache_v4_expirations(
+    conn: &Connection,
+    fingerprint: &str,
+    key: &SignedPublicKey,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "DELETE FROM v4_expirations WHERE fingerprint = ?1",
+        [fingerprint],
+    )?;
+    let mut insert = conn.prepare(
+        "INSERT INTO v4_expirations (fingerprint, priority, valid_from, valid_until, expiration_time)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+    )?;
+    for (priority, (sig, window)) in
+        (0_i64..).zip(v4_expiry_windows(&key.primary_key, &key.details))
+    {
+        let expiry = primary_expiration_from_signature(&key.primary_key, sig)
+            .map(system_time_to_datetime)
+            .map(|t| t.to_string());
+        insert.execute(params![
+            fingerprint,
+            priority,
+            window.start,
+            window.end,
+            expiry
+        ])?;
+    }
+    Ok(())
 }
 
 /// Snapshot only fingerprints before changing the queue. Read one key at
