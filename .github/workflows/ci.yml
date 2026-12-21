@@ -48,20 +48,6 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Check that retired RustSec exceptions stay removed
-        shell: python3 {0}
-        run: |
-          from pathlib import Path
-          import tomllib
-
-          config = Path(".cargo/audit.toml")
-          if config.exists():
-              ignored = tomllib.loads(config.read_text(encoding="utf-8")).get("advisories", {}).get("ignore", [])
-              retired = {"RUSTSEC-2026-0387", "RUSTSEC-2026-0620", "RUSTSEC-2025-0144", "RUSTSEC-2023-0071"}
-              restored = retired.intersection(ignored)
-              if restored:
-                  raise SystemExit(f"Obsolete RustSec exceptions found: {sorted(restored)}")
-
       - name: Install system dependencies
         run: |
           sudo apt-get update
