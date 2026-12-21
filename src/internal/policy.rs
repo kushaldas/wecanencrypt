@@ -459,25 +459,43 @@ pub(crate) fn primary_expiration_from_signature(
     Some(SystemTime::from(primary.created_at()) + std::time::Duration::from_secs(duration.into()))
 }
 
-/// Select the newest verified V4 self-certification that explicitly sets
-/// key expiry, including an explicit removal. A newer certification that
-/// omits expiry leaves it unchanged. Keep the first packet on timestamp ties.
+/// Select the newest verified V4 self-certification on a UID that has set
+/// key expiry. A later certification on that UID can remove the expiry,
+/// while adding a new UID without expiry leaves the existing value intact.
+/// On timestamp ties, prefer a finite expiry rather than clearing it.
 pub(crate) fn v4_expiry_certification<'a>(
     primary: &pgp::packet::PublicKey,
     details: &'a pgp::composed::SignedKeyDetails,
 ) -> Option<&'a Signature> {
+    let order = |sig: &Signature| {
+        (
+            sig.created(),
+            sig.key_expiration_time()
+                .and_then(|duration| duration.as_secs())
+                .is_some_and(|seconds| seconds > 0),
+        )
+    };
     let mut latest: Option<&Signature> = None;
     for user in &details.users {
+        let mut current: Option<&Signature> = None;
+        let mut has_expiry = false;
         for sig in &user.signatures {
             if is_uid_certification_signature(sig)
-                && sig.key_expiration_time().is_some()
-                && latest.is_none_or(|prev| sig.created() > prev.created())
                 && sig
                     .verify_certification(primary, Tag::UserId, &user.id)
                     .is_ok()
             {
-                latest = Some(sig);
+                has_expiry |= sig.key_expiration_time().is_some();
+                if current.is_none_or(|prev| order(sig) > order(prev)) {
+                    current = Some(sig);
+                }
             }
+        }
+        let Some(sig) = current.filter(|_| has_expiry) else {
+            continue;
+        };
+        if latest.is_none_or(|prev| order(sig) > order(prev)) {
+            latest = Some(sig);
         }
     }
     latest
@@ -489,8 +507,8 @@ pub(crate) fn v4_expiry_certification<'a>(
 /// Both `SignedPublicKey` and `SignedSecretKey` share `details: SignedKeyDetails`,
 /// so callers can pass `&key.details` regardless of key type.
 ///
-/// V6 uses the latest verified direct-key signature, including removal of
-/// an earlier expiry. V4 retains the latest UID certification with an expiry.
+/// V6 uses the latest verified direct-key signature. V4 uses the latest
+/// certification on a UID that has set an expiry.
 pub(crate) fn primary_expiration_from_details(
     primary: &pgp::packet::PublicKey,
     details: &pgp::composed::SignedKeyDetails,
