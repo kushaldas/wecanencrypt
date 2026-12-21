@@ -941,6 +941,52 @@ fn test_keystore_schema_upgrade() {
     assert_eq!(certs.len(), count);
 }
 
+/// A build without PQC cannot verify the RFC 9980 Appendix A.3 primary.
+/// The upgrade must leave enough information for a later build to retry.
+#[cfg(not(feature = "pqc"))]
+#[test]
+fn v6_upgrade_defers_unsupported_pqc_expiry() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("store.db");
+    let fp = "A3E2E14B6A493FF930FB27321F125E9A6880338BE9FB7DA3AE065EA65793242F";
+    let cached = "2030-01-01T00:00:00Z";
+    {
+        drop(KeyStore::open(&path).unwrap());
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(
+            "DROP TABLE IF EXISTS pending_v6_expirations;
+             DROP TABLE v6_expirations;
+             UPDATE schema_version SET version = 20260421;",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO keys (fingerprint, key_data, is_secret, expiration_time)
+             VALUES (?1, ?2, 1, ?3)",
+            rusqlite::params![
+                fp,
+                include_bytes!("files/rfc9980/a3-secret.asc").as_slice(),
+                cached
+            ],
+        )
+        .unwrap();
+    }
+
+    for _ in 0..2 {
+        let store = KeyStore::open(&path).unwrap();
+        let summary = store.get_key_summary(fp).unwrap();
+        assert_eq!(summary.expiration_time, Some(cached.parse().unwrap()));
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let pending: String = db
+            .query_row(
+                "SELECT fingerprint FROM pending_v6_expirations",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(pending, fp);
+    }
+}
+
 /// Port of JCE test_keystore.py::test_keystore_keyids
 #[test]
 fn test_keystore_keyids() {

@@ -36,6 +36,7 @@ use crate::types::{RsaPublicKey, SigningPublicKey};
 /// ```
 pub fn get_ssh_pubkey(key_data: &[u8], comment: Option<&str>) -> Result<String> {
     let public_key = parse_public_key(key_data)?;
+    crate::internal::validate_direct_signature(&public_key.primary_key, &public_key.details)?;
 
     // Find an authentication-capable subkey
     let auth_subkey = public_key.public_subkeys.iter().find(|sk| {
@@ -73,8 +74,8 @@ fn convert_params_to_ssh(params: &PublicParams) -> Result<(String, Vec<u8>)> {
         PublicParams::RSA(rsa_params) => {
             use rsa::traits::PublicKeyParts;
 
-            let e = rsa_params.key.e().to_bytes_be();
-            let n = rsa_params.key.n().to_bytes_be();
+            let e = rsa_params.key.e_bytes();
+            let n = rsa_params.key.n_bytes();
 
             let mut blob = Vec::new();
             // SSH format: string "ssh-rsa" + mpint e + mpint n
@@ -123,7 +124,7 @@ fn convert_params_to_ssh(params: &PublicParams) -> Result<(String, Vec<u8>)> {
 
             match ecdsa_params {
                 EcdsaPublicParams::P256 { key } => {
-                    use p256::elliptic_curve::sec1::ToEncodedPoint;
+                    use p256::elliptic_curve::sec1::ToSec1Point;
                     let mut blob = Vec::new();
                     let curve_name = b"nistp256";
                     let key_type = "ecdsa-sha2-nistp256";
@@ -131,33 +132,33 @@ fn convert_params_to_ssh(params: &PublicParams) -> Result<(String, Vec<u8>)> {
                     write_ssh_string(&mut blob, key_type.as_bytes());
                     write_ssh_string(&mut blob, curve_name);
                     // The key is the uncompressed point (0x04 || x || y)
-                    let point = key.to_encoded_point(false);
+                    let point = key.to_sec1_point(false);
                     write_ssh_string(&mut blob, point.as_bytes());
 
                     Ok((key_type.to_string(), blob))
                 }
                 EcdsaPublicParams::P384 { key } => {
-                    use p384::elliptic_curve::sec1::ToEncodedPoint;
+                    use p384::elliptic_curve::sec1::ToSec1Point;
                     let mut blob = Vec::new();
                     let curve_name = b"nistp384";
                     let key_type = "ecdsa-sha2-nistp384";
 
                     write_ssh_string(&mut blob, key_type.as_bytes());
                     write_ssh_string(&mut blob, curve_name);
-                    let point = key.to_encoded_point(false);
+                    let point = key.to_sec1_point(false);
                     write_ssh_string(&mut blob, point.as_bytes());
 
                     Ok((key_type.to_string(), blob))
                 }
                 EcdsaPublicParams::P521 { key } => {
-                    use p521::elliptic_curve::sec1::ToEncodedPoint;
+                    use p521::elliptic_curve::sec1::ToSec1Point;
                     let mut blob = Vec::new();
                     let curve_name = b"nistp521";
                     let key_type = "ecdsa-sha2-nistp521";
 
                     write_ssh_string(&mut blob, key_type.as_bytes());
                     write_ssh_string(&mut blob, curve_name);
-                    let point = key.to_encoded_point(false);
+                    let point = key.to_sec1_point(false);
                     write_ssh_string(&mut blob, point.as_bytes());
 
                     Ok((key_type.to_string(), blob))
@@ -168,11 +169,11 @@ fn convert_params_to_ssh(params: &PublicParams) -> Result<(String, Vec<u8>)> {
             }
         }
         PublicParams::ECDH(ecdh_params) => {
-            use pgp::types::EcdhPublicParams;
+            use pgp::types::EcdhPublicParamsCurve;
 
             // ECDH keys with Curve25519 can be converted for SSH authentication
-            match ecdh_params {
-                EcdhPublicParams::Curve25519Legacy { .. } => {
+            match &ecdh_params.curve_params {
+                EcdhPublicParamsCurve::Curve25519Legacy { .. } => {
                     // Note: X25519 is typically used for key exchange, not authentication
                     Err(Error::UnsupportedAlgorithm(
                         "X25519 is for key exchange, not authentication".to_string(),
@@ -229,7 +230,10 @@ fn write_ssh_mpint(buf: &mut Vec<u8>, data: &[u8]) {
 /// * `key_data` - The key data
 ///
 /// # Returns
-/// Public key components in algorithm-specific format.
+/// Public key components in algorithm-specific format. With `pqc`, RFC 9980
+/// keys return the complete public parameters. For OpenPGP messages use
+/// [`crate::verify_bytes`] or [`crate::verify_bytes_detached`] to check the
+/// full signature and certificate policy.
 ///
 /// # Example
 /// ```no_run
@@ -238,12 +242,15 @@ fn write_ssh_mpint(buf: &mut Vec<u8>, data: &[u8]) {
 /// let key = std::fs::read("signer.asc").unwrap();
 /// match get_signing_pubkey(&key).unwrap() {
 ///     SigningPublicKey::Ed25519 { public } => println!("Ed25519 {}", public),
+///     #[cfg(feature = "pqc")]
+///     SigningPublicKey::Pqc { algorithm, public } => println!("{} {}", algorithm, public),
 ///     SigningPublicKey::Rsa(rsa) => println!("RSA n={} e={}", rsa.n, rsa.e),
 ///     SigningPublicKey::Ecdsa { curve, point } => println!("{} {}", curve, point),
 /// }
 /// ```
 pub fn get_signing_pubkey(key_data: &[u8]) -> Result<SigningPublicKey> {
     let public_key = parse_public_key(key_data)?;
+    crate::internal::validate_direct_signature(&public_key.primary_key, &public_key.details)?;
 
     // Find a signing-capable subkey
     let sign_subkey = public_key.public_subkeys.iter().find(|sk| {
@@ -252,25 +259,32 @@ pub fn get_signing_pubkey(key_data: &[u8]) -> Result<SigningPublicKey> {
             .unwrap_or(false)
     });
 
-    // Check if primary can sign
-    let primary_can_sign = can_primary_sign(&public_key);
-
-    // Get the public params from the appropriate key
-    let params = if let Some(sk) = sign_subkey {
-        sk.key.public_params()
-    } else if primary_can_sign {
-        public_key.primary_key.public_params()
+    if let Some(sk) = sign_subkey {
+        signing_public_key(&sk.key)
+    } else if can_primary_sign(&public_key) {
+        signing_public_key(&public_key.primary_key)
     } else {
-        return Err(Error::NoSigningSubkey);
-    };
+        Err(Error::NoSigningSubkey)
+    }
+}
 
-    // Extract actual key material
-    match params {
+/// Keep composite parameters together. An individual EdDSA component
+/// cannot stand in for an RFC 9980 composite verification key.
+fn signing_public_key(key: &impl KeyDetails) -> Result<SigningPublicKey> {
+    #[cfg(feature = "pqc")]
+    if key.algorithm().is_pqc() && key.algorithm().can_sign() {
+        use pgp::ser::Serialize;
+        return Ok(SigningPublicKey::Pqc {
+            algorithm: crate::internal::classify_key_algorithm(key),
+            public: hex::encode_upper(key.public_params().to_bytes()?),
+        });
+    }
+    match key.public_params() {
         PublicParams::RSA(rsa_params) => {
             use rsa::traits::PublicKeyParts;
 
-            let n = hex::encode_upper(rsa_params.key.n().to_bytes_be());
-            let e = hex::encode_upper(rsa_params.key.e().to_bytes_be());
+            let n = hex::encode_upper(rsa_params.key.n_bytes());
+            let e = hex::encode_upper(rsa_params.key.e_bytes());
 
             Ok(SigningPublicKey::Rsa(RsaPublicKey { n, e }))
         }
@@ -298,18 +312,18 @@ pub fn get_signing_pubkey(key_data: &[u8]) -> Result<SigningPublicKey> {
 
             let (curve, point) = match ecdsa_params {
                 EcdsaPublicParams::P256 { key } => {
-                    use p256::elliptic_curve::sec1::ToEncodedPoint;
-                    let encoded = key.to_encoded_point(false);
+                    use p256::elliptic_curve::sec1::ToSec1Point;
+                    let encoded = key.to_sec1_point(false);
                     ("P-256".to_string(), hex::encode_upper(encoded.as_bytes()))
                 }
                 EcdsaPublicParams::P384 { key } => {
-                    use p384::elliptic_curve::sec1::ToEncodedPoint;
-                    let encoded = key.to_encoded_point(false);
+                    use p384::elliptic_curve::sec1::ToSec1Point;
+                    let encoded = key.to_sec1_point(false);
                     ("P-384".to_string(), hex::encode_upper(encoded.as_bytes()))
                 }
                 EcdsaPublicParams::P521 { key } => {
-                    use p521::elliptic_curve::sec1::ToEncodedPoint;
-                    let encoded = key.to_encoded_point(false);
+                    use p521::elliptic_curve::sec1::ToSec1Point;
+                    let encoded = key.to_sec1_point(false);
                     ("P-521".to_string(), hex::encode_upper(encoded.as_bytes()))
                 }
                 _ => {
@@ -436,6 +450,10 @@ pub fn ssh_sign_raw(
     hash_alg: SshHashAlgorithm,
 ) -> Result<SshSignResult> {
     let secret_key = parse_secret_key(secret_key)?;
+    crate::internal::validate_direct_signature(
+        secret_key.primary_key.public_key(),
+        &secret_key.details,
+    )?;
     let pw: Password = password.into();
 
     // Find the authentication subkey
@@ -522,9 +540,8 @@ fn ssh_raw_sign_with_params(
             match pub_params {
                 PublicParams::ECDSA(EcdsaPublicParams::P256 { .. }) => {
                     use p256::ecdsa::{signature::hazmat::PrehashSigner, Signature, SigningKey};
-                    let signing_key =
-                        SigningKey::from_bytes(p256::FieldBytes::from_slice(&scalar_bytes))
-                            .map_err(|e| Error::Crypto(e.to_string()))?;
+                    let signing_key = SigningKey::from_slice(&scalar_bytes)
+                        .map_err(|e| Error::Crypto(e.to_string()))?;
                     let sig: Signature = signing_key
                         .sign_prehash(data)
                         .map_err(|e| Error::Crypto(e.to_string()))?;
@@ -537,9 +554,8 @@ fn ssh_raw_sign_with_params(
                 }
                 PublicParams::ECDSA(EcdsaPublicParams::P384 { .. }) => {
                     use p384::ecdsa::{signature::hazmat::PrehashSigner, Signature, SigningKey};
-                    let signing_key =
-                        SigningKey::from_bytes(p384::FieldBytes::from_slice(&scalar_bytes))
-                            .map_err(|e| Error::Crypto(e.to_string()))?;
+                    let signing_key = SigningKey::from_slice(&scalar_bytes)
+                        .map_err(|e| Error::Crypto(e.to_string()))?;
                     let sig: Signature = signing_key
                         .sign_prehash(data)
                         .map_err(|e| Error::Crypto(e.to_string()))?;
@@ -552,9 +568,8 @@ fn ssh_raw_sign_with_params(
                 }
                 PublicParams::ECDSA(EcdsaPublicParams::P521 { .. }) => {
                     use p521::ecdsa::{signature::hazmat::PrehashSigner, Signature, SigningKey};
-                    let signing_key =
-                        SigningKey::from_bytes(p521::FieldBytes::from_slice(&scalar_bytes))
-                            .map_err(|e| Error::Crypto(e.to_string()))?;
+                    let signing_key = SigningKey::from_slice(&scalar_bytes)
+                        .map_err(|e| Error::Crypto(e.to_string()))?;
                     let sig: Signature = signing_key
                         .sign_prehash(data)
                         .map_err(|e| Error::Crypto(e.to_string()))?;
@@ -577,36 +592,12 @@ fn ssh_raw_sign_with_params(
             use rsa::pkcs1v15::SigningKey as RsaSigningKey;
             use rsa::signature::{hazmat::PrehashSigner, SignatureEncoding};
 
-            // Get d, p, q, u from the secret key (all zeroized on drop)
-            let (d_bytes, p_bytes, q_bytes, u_bytes) = rsa_sk.to_bytes()?;
-            let d_bytes = Zeroizing::new(d_bytes);
-            let p_bytes = Zeroizing::new(p_bytes);
-            let q_bytes = Zeroizing::new(q_bytes);
-            let _u_bytes = Zeroizing::new(u_bytes);
-
-            // Get n, e from the public params
-            let (n, e) = match pub_params {
-                PublicParams::RSA(rsa_pub) => {
-                    use rsa::traits::PublicKeyParts;
-                    (rsa_pub.key.n().clone(), rsa_pub.key.e().clone())
-                }
-                _ => {
-                    return Err(Error::Crypto(
-                        "RSA secret key with non-RSA public params".to_string(),
-                    ));
-                }
+            let PublicParams::RSA(public) = pub_params else {
+                return Err(Error::Crypto(
+                    "RSA secret key with non-RSA public params".to_string(),
+                ));
             };
-
-            let private_key = rsa::RsaPrivateKey::from_components(
-                n,
-                e,
-                rsa::BigUint::from_bytes_be(&d_bytes),
-                vec![
-                    rsa::BigUint::from_bytes_be(&p_bytes),
-                    rsa::BigUint::from_bytes_be(&q_bytes),
-                ],
-            )
-            .map_err(|e| Error::Crypto(format!("Failed to reconstruct RSA key: {}", e)))?;
+            let private_key = crate::internal::rsa_private_key(public, rsa_sk)?;
 
             // Use the explicitly provided hash algorithm
             let sig_bytes = match hash_alg {
@@ -638,6 +629,60 @@ fn ssh_raw_sign_with_params(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ssh_sign_imported_rsa_with_unequal_prime_sizes() {
+        use pgp::crypto::public_key::PublicKeyAlgorithm;
+        use pgp::ser::Serialize;
+        use pgp::types::{KeyVersion, Mpi};
+        use sha2::Digest;
+
+        // A 2049-bit key has 1024- and 1025-bit primes. Encode the MPIs
+        // without limb padding, as they appear in an imported OpenPGP key.
+        let secret = pgp::crypto::rsa::SecretKey::generate(&mut rand::rng(), 2049).unwrap();
+        let public = PublicParams::RSA((&secret).into());
+        // Metadata must report the modulus length even when storage is limb-aligned.
+        let packet = pgp::packet::PublicKey::new(
+            KeyVersion::V4,
+            PublicKeyAlgorithm::RSA,
+            pgp::types::Timestamp::now(),
+            None,
+            public.clone(),
+        )
+        .unwrap();
+        assert_eq!(crate::internal::get_key_bit_size(&packet), 2049);
+        let (d, p, q, u) = secret.to_bytes().unwrap();
+        let mut encoded = Vec::new();
+        for component in [d, p, q, u] {
+            Mpi::from_slice(&component).to_writer(&mut encoded).unwrap();
+        }
+        let imported = PlainSecretParams::try_from_reader_no_checksum(
+            encoded.as_slice(),
+            KeyVersion::V4,
+            PublicKeyAlgorithm::RSA,
+            &public,
+        )
+        .unwrap();
+
+        let digest = sha2::Sha256::digest(b"SSH authentication");
+        let result =
+            ssh_raw_sign_with_params(&public, &imported, &digest, SshHashAlgorithm::Sha256)
+                .unwrap();
+        let SshSignResult::Rsa(signature) = result else {
+            panic!("expected RSA signature");
+        };
+        let PublicParams::RSA(params) = public else {
+            unreachable!();
+        };
+        params
+            .key
+            .verify(
+                rsa::Pkcs1v15Sign::new::<rsa::sha2::Sha256>(),
+                &digest,
+                &signature,
+            )
+            .unwrap();
+    }
 
     #[test]
     fn test_base64_encode() {

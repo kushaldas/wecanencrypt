@@ -16,7 +16,9 @@ use pgp::composed::{Deserializable, Message, SignedPublicKey, SignedSecretKey};
 use pgp::types::{KeyDetails, Password};
 
 use crate::error::{Error, Result};
-use crate::internal::parse_secret_key;
+use crate::internal::{
+    can_subkey_sign, is_subkey_revoked, parse_secret_key, verification_scope, VerificationScope,
+};
 
 /// Decrypt bytes using a secret key.
 ///
@@ -108,6 +110,10 @@ pub fn decrypt_with_key(
     password: &str,
     allow_legacy: bool,
 ) -> Result<Vec<u8>> {
+    crate::internal::validate_direct_signature_for_decryption(
+        secret_key.primary_key.public_key(),
+        &secret_key.details,
+    )?;
     let password: Password = password.into();
 
     // Parse the encrypted message (try armored first, then binary)
@@ -200,9 +206,9 @@ pub struct DecryptVerifyResult {
 /// encrypt (Thunderbird, ProtonMail, etc.) all hit the `Good`/`Bad` arms;
 /// encrypt-only messages return `Unsigned`.
 ///
-/// The caller is responsible for checking that the resolved signer key is
-/// not revoked or expired *before* trusting the `Good` outcome - this
-/// function only checks the cryptographic signature, not key validity.
+/// Verification checks revocation and signing permissions. For V6 signers
+/// it selects the direct-key self-signature valid at the inner signature's
+/// creation time. Callers remain responsible for trust and key expiry policy.
 ///
 /// Only integrity-protected messages (SEIPDv1 with MDC, SEIPDv2 with
 /// AEAD) are decrypted; legacy SED packets are rejected, matching
@@ -241,6 +247,10 @@ where
     F: FnMut(&[String]) -> Option<Vec<u8>>,
 {
     let secret_key = parse_secret_key(secret_key)?;
+    crate::internal::validate_direct_signature_for_decryption(
+        secret_key.primary_key.public_key(),
+        &secret_key.details,
+    )?;
     let password: Password = password.into();
 
     // Parse the encrypted message (try armored first, then binary).
@@ -340,12 +350,18 @@ where
 
         let cert = parse_verifying_cert(&cert_bytes)?;
 
+        // Apply the same certificate and binding checks as detached verification.
+        let Some(scope) = verification_scope(&cert, sig) else {
+            continue;
+        };
+
         // Try primary first, then each subkey. We need to find which
         // specific key was used so we can report its fingerprint.
         let primary_fp = hex::encode(cert.primary_key.fingerprint().as_bytes()).to_uppercase();
         let primary_kid = hex::encode(cert.primary_key.legacy_key_id()).to_uppercase();
 
         if issuer_matches(&issuer_ids, &primary_fp, &primary_kid)
+            && scope == VerificationScope::PrimaryAndSubkeys
             && message
                 .verify_nested_explicit(index, &cert.primary_key)
                 .is_ok()
@@ -358,6 +374,8 @@ where
             let sub_fp = hex::encode(sub.fingerprint().as_bytes()).to_uppercase();
             let sub_kid = hex::encode(sub.legacy_key_id()).to_uppercase();
             if issuer_matches(&issuer_ids, &sub_fp, &sub_kid)
+                && can_subkey_sign(&cert.primary_key, sub)
+                && !is_subkey_revoked(&cert.primary_key, sub)
                 && message.verify_nested_explicit(index, &sub.key).is_ok()
             {
                 return Ok(DecryptVerifySignature::Good {

@@ -569,3 +569,647 @@ mod signing_subkey_renewal {
         }
     }
 }
+
+mod v6_direct_signatures {
+    use pgp::composed::{Deserializable, DetachedSignature, SignedSecretKey};
+    use pgp::packet::{
+        KeyFlags, Signature, SignatureConfig, SignatureType, Subpacket, SubpacketData,
+    };
+    use pgp::ser::Serialize;
+    use pgp::types::{ExpirationDuration, KeyDetails, Password, Timestamp};
+    use wecanencrypt::{
+        add_uid, certify_key, create_key_simple, create_key_v6, decrypt_and_verify, decrypt_bytes,
+        encrypt_bytes, get_pub_key, parse_key_bytes, revoke_key, revoke_uid,
+        sign_and_encrypt_to_multiple, sign_bytes_detached, update_primary_expiry,
+        update_subkeys_expiry, verify_bytes_detached, CertificationType, CipherSuite,
+        DecryptVerifySignature, Error, SubkeyFlags,
+    };
+
+    const START: u32 = 1_700_000_000;
+    const DATA: &[u8] = b"historical document";
+
+    fn key() -> SignedSecretKey {
+        let generated = create_key_v6(
+            "",
+            &["Alice <alice@example.org>"],
+            CipherSuite::Cv25519Modern,
+            Some(jiff::Timestamp::from_second(i64::from(START - 100)).unwrap()),
+            None,
+            None,
+            SubkeyFlags::all(),
+            true,
+            false,
+        )
+        .unwrap();
+        SignedSecretKey::from_bytes(generated.secret_key.as_slice()).unwrap()
+    }
+
+    fn config(key: &SignedSecretKey, typ: SignatureType, time: u32) -> SignatureConfig {
+        let mut config =
+            SignatureConfig::from_key(&mut rand::rng(), &key.primary_key, typ).unwrap();
+        config.hashed_subpackets = vec![
+            Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::from_secs(
+                time,
+            )))
+            .unwrap(),
+            Subpacket::regular(SubpacketData::IssuerFingerprint(
+                key.primary_key.fingerprint(),
+            ))
+            .unwrap(),
+        ];
+        config
+    }
+
+    fn direct(key: &SignedSecretKey, time: u32, lifetime: u32, sign: bool) -> Signature {
+        let mut config = config(key, SignatureType::Key, time);
+        let mut flags = KeyFlags::default();
+        flags.set_certify(true);
+        flags.set_sign(sign);
+        let duration = std::num::NonZeroU32::new(lifetime).map_or(
+            ExpirationDuration::NoExpiration,
+            ExpirationDuration::from_secs,
+        );
+        config.hashed_subpackets.extend([
+            Subpacket::regular(SubpacketData::KeyFlags(flags)).unwrap(),
+            Subpacket::critical(SubpacketData::SignatureExpirationTime(duration)).unwrap(),
+        ]);
+        config
+            .sign_key(
+                &key.primary_key,
+                &Password::empty(),
+                key.primary_key.public_key(),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn initial_v6_expiry_and_immediate_renewal_survive_merging() {
+        for suite in [
+            CipherSuite::Cv25519Modern,
+            #[cfg(feature = "pqc")]
+            CipherSuite::MlDsa65Ed25519,
+        ] {
+            let now = jiff::Timestamp::now().as_second();
+            let expiry = jiff::Timestamp::from_second(now + 86_400).unwrap();
+            let extended = jiff::Timestamp::from_second(now + 172_800).unwrap();
+            let generated = create_key_v6(
+                "",
+                &["Alice <alice@example.org>"],
+                suite,
+                None,
+                Some(expiry),
+                None,
+                SubkeyFlags::encryption_only(),
+                true,
+                true,
+            )
+            .unwrap();
+            let secret = SignedSecretKey::from_bytes(generated.secret_key.as_slice()).unwrap();
+            assert_eq!(secret.details.direct_signatures.len(), 1);
+            let original = generated.public_key.as_bytes();
+            assert_eq!(
+                parse_key_bytes(original, false).unwrap().expiration_time,
+                Some(expiry)
+            );
+
+            let renewed = update_primary_expiry(&generated.secret_key, extended, "").unwrap();
+            let updated = get_pub_key(&renewed).unwrap();
+            let updated = updated.as_bytes();
+            for merged in [
+                wecanencrypt::merge_keys(original, updated).unwrap(),
+                wecanencrypt::merge_keys(updated, original).unwrap(),
+            ] {
+                assert_eq!(
+                    parse_key_bytes(&merged, false).unwrap().expiration_time,
+                    Some(extended)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn same_second_direct_signatures_prefer_finite_expiry_in_either_order() {
+        let mut key = key();
+        let mut cfg = config(&key, SignatureType::Key, START);
+        cfg.hashed_subpackets.push(
+            Subpacket::regular(SubpacketData::KeyExpirationTime(
+                ExpirationDuration::from_secs(std::num::NonZeroU32::new(3600).unwrap()),
+            ))
+            .unwrap(),
+        );
+        let finite = cfg
+            .sign_key(
+                &key.primary_key,
+                &Password::empty(),
+                key.primary_key.public_key(),
+            )
+            .unwrap();
+        key.details.direct_signatures = vec![finite, direct(&key, START, 0, true)];
+        for _ in 0..2 {
+            let info = parse_key_bytes(&key.to_public_key().to_bytes().unwrap(), false).unwrap();
+            assert_eq!(
+                info.expiration_time,
+                Some(jiff::Timestamp::from_second(i64::from(START + 3500)).unwrap())
+            );
+            key.details.direct_signatures.reverse();
+        }
+    }
+
+    #[test]
+    fn renewal_requires_a_verified_v6_direct_signature_even_with_a_signed_uid() {
+        let mut cert = key();
+        let unrelated = key();
+        let expiry =
+            jiff::Timestamp::from_second(jiff::Timestamp::now().as_second() + 86_400).unwrap();
+        for signatures in [vec![], unrelated.details.direct_signatures] {
+            cert.details.direct_signatures = signatures;
+            assert!(matches!(
+                update_primary_expiry(&cert.to_bytes().unwrap(), expiry, ""),
+                Err(Error::InvalidInput(message)) if message.contains("direct-key")
+            ));
+        }
+    }
+
+    #[test]
+    fn expired_direct_signature_disables_new_operations_even_with_subkeys() {
+        let mut key = key();
+        key.details.direct_signatures = vec![direct(&key, START, 60, true)];
+        let public = key.to_public_key().to_bytes().unwrap();
+        let secret = key.to_bytes().unwrap();
+        assert!(matches!(
+            sign_bytes_detached(&secret, DATA, ""),
+            Err(Error::InvalidInput(_))
+        ));
+        assert!(matches!(
+            encrypt_bytes(&public, DATA, false),
+            Err(Error::InvalidInput(_))
+        ));
+        assert!(!parse_key_bytes(&public, false).unwrap().can_primary_sign);
+    }
+
+    #[test]
+    fn direct_signature_must_be_live_when_the_document_was_signed() {
+        let mut key = key();
+        key.details.direct_signatures = vec![direct(&key, START, 60, true)];
+        let public = key.to_public_key().to_bytes().unwrap();
+        for (time, valid) in [
+            (START - 1, false),
+            (START, true),
+            (START + 59, true),
+            (START + 60, false),
+        ] {
+            let signature = config(&key, SignatureType::Binary, time)
+                .sign(&key.primary_key, &Password::empty(), DATA)
+                .unwrap();
+            let detached = DetachedSignature::new(signature).to_bytes().unwrap();
+            assert_eq!(
+                verify_bytes_detached(&public, DATA, &detached).unwrap(),
+                valid,
+                "time {time}"
+            );
+        }
+    }
+
+    #[test]
+    fn historical_message_verification_uses_the_signers_direct_signature_at_signing() {
+        use pgp::composed::{CleartextSignedMessage, MessageBuilder, SubpacketConfig};
+        use pgp::crypto::aead::{AeadAlgorithm, ChunkSize};
+        use wecanencrypt::{
+            decrypt_and_verify, verify_and_extract_bytes, verify_bytes, DecryptVerifySignature,
+            SymmetricKeyAlgorithm,
+        };
+
+        let recipient = key();
+        let recipient_public = recipient.to_public_key();
+        let mut signer = key();
+        signer.details.direct_signatures = vec![direct(&signer, START, 60, true)];
+        let public = signer.to_public_key().to_bytes().unwrap();
+        let mut rng = rand::rng();
+        for (time, valid) in [(START + 59, true), (START + 60, false)] {
+            let clear = CleartextSignedMessage::new(
+                std::str::from_utf8(DATA).unwrap(),
+                config(&signer, SignatureType::Text, time),
+                &signer.primary_key,
+                &Password::empty(),
+            )
+            .unwrap()
+            .to_armored_bytes(None.into())
+            .unwrap();
+            let signed = || {
+                let sig = config(&signer, SignatureType::Binary, time);
+                let mut builder = MessageBuilder::from_bytes("", DATA);
+                builder.sign_with_subpackets(
+                    &signer.primary_key,
+                    Password::empty(),
+                    sig.hash_alg,
+                    SubpacketConfig::UserDefined {
+                        hashed: sig.hashed_subpackets,
+                        unhashed: vec![],
+                    },
+                );
+                builder
+            };
+            let inline = signed().to_vec(&mut rng).unwrap();
+            for message in [clear, inline] {
+                assert_eq!(verify_bytes(&public, &message).unwrap(), valid);
+                let result = verify_and_extract_bytes(&public, &message);
+                if valid {
+                    assert_eq!(result.unwrap(), DATA);
+                } else {
+                    assert!(matches!(result, Err(Error::VerificationFailed)));
+                }
+            }
+
+            let mut encrypted = signed().seipd_v2(
+                &mut rng,
+                SymmetricKeyAlgorithm::AES256,
+                AeadAlgorithm::Ocb,
+                ChunkSize::default(),
+            );
+            encrypted
+                .encrypt_to_key(&mut rng, &recipient_public.public_subkeys[0])
+                .unwrap();
+            let ciphertext = encrypted.to_vec(&mut rng).unwrap();
+            let result =
+                decrypt_and_verify(&recipient.to_bytes().unwrap(), &ciphertext, "", |_| {
+                    Some(public.clone())
+                })
+                .unwrap();
+            if valid {
+                assert!(matches!(
+                    result.signature,
+                    DecryptVerifySignature::Good { .. }
+                ));
+            } else {
+                assert_eq!(result.signature, DecryptVerifySignature::Bad);
+            }
+        }
+    }
+
+    #[test]
+    fn expired_direct_signature_does_not_override_a_live_signature() {
+        let mut key = key();
+        key.details.direct_signatures = vec![
+            direct(&key, START, 0, true),
+            direct(&key, START + 10, 60, false),
+        ];
+        let public = key.to_public_key().to_bytes().unwrap();
+        assert!(parse_key_bytes(&public, false).unwrap().can_primary_sign);
+        assert!(encrypt_bytes(&public, DATA, false).is_ok());
+    }
+
+    #[test]
+    fn renewing_primary_expiry_preserves_historical_direct_signatures() {
+        let mut key = key();
+        let signing_subkey = key
+            .secret_subkeys
+            .iter()
+            .find(|sk| sk.signatures.iter().any(|s| s.key_flags().sign()))
+            .expect("signing subkey present")
+            .clone();
+
+        // Historical direct signature at START allowed primary signing; a later
+        // authoritative direct signature at START + 20 revoked primary signing
+        // while keeping subkeys active.
+        key.details.direct_signatures = vec![
+            direct(&key, START, 0, true),
+            direct(&key, START + 20, 0, false),
+        ];
+
+        let primary_pre_sig = DetachedSignature::new(
+            config(&key, SignatureType::Binary, START + 10)
+                .sign(&key.primary_key, &Password::empty(), DATA)
+                .unwrap(),
+        )
+        .to_bytes()
+        .unwrap();
+        let subkey_pre_sig = {
+            let mut cfg = SignatureConfig::from_key(
+                &mut rand::rng(),
+                &signing_subkey.key,
+                SignatureType::Binary,
+            )
+            .unwrap();
+            cfg.hashed_subpackets = vec![
+                Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::from_secs(
+                    START + 30,
+                )))
+                .unwrap(),
+                Subpacket::regular(SubpacketData::IssuerFingerprint(
+                    signing_subkey.key.fingerprint(),
+                ))
+                .unwrap(),
+            ];
+            DetachedSignature::new(
+                cfg.sign(&signing_subkey.key, &Password::empty(), DATA)
+                    .unwrap(),
+            )
+            .to_bytes()
+            .unwrap()
+        };
+
+        let new_expiry =
+            jiff::Timestamp::from_second(jiff::Timestamp::now().as_second() + 86_400).unwrap();
+        let renewed_secret =
+            update_primary_expiry(&key.to_bytes().unwrap(), new_expiry, "").unwrap();
+        let renewed_parsed = SignedSecretKey::from_bytes(renewed_secret.as_slice()).unwrap();
+        let renewed_public = renewed_parsed.to_public_key().to_bytes().unwrap();
+
+        // Both historical direct-key signatures remain, plus one renewal derived
+        // from the newest authoritative signature.
+        assert_eq!(renewed_parsed.details.direct_signatures.len(), 3);
+
+        // Pre-renewal primary-signed and subkey-signed documents still verify.
+        assert!(verify_bytes_detached(&renewed_public, DATA, &primary_pre_sig).unwrap());
+        assert!(verify_bytes_detached(&renewed_public, DATA, &subkey_pre_sig).unwrap());
+
+        // The renewed certificate reflects the new expiry and preserves the
+        // newest authoritative flags (can_primary_sign == false).
+        let info = parse_key_bytes(&renewed_public, false).unwrap();
+        assert_eq!(info.expiration_time, Some(new_expiry));
+        assert!(!info.can_primary_sign);
+
+        // Fresh subkey signing and encryption work with the renewed certificate.
+        let fresh_sig = sign_bytes_detached(&renewed_secret, DATA, "").unwrap();
+        assert!(verify_bytes_detached(&renewed_public, DATA, fresh_sig.as_bytes()).unwrap());
+        assert!(encrypt_bytes(&renewed_public, DATA, false).is_ok());
+    }
+
+    #[test]
+    fn expired_direct_signature_allows_self_maintenance_and_renewal() {
+        let mut key = key();
+        key.details.direct_signatures = vec![direct(&key, START, 60, true)];
+        let secret = key.to_bytes().unwrap();
+        let public = key.to_public_key().to_bytes().unwrap();
+
+        // Historical signature while live vs. during the expired gap.
+        let live_era_sig = DetachedSignature::new(
+            config(&key, SignatureType::Binary, START + 30)
+                .sign(&key.primary_key, &Password::empty(), DATA)
+                .unwrap(),
+        )
+        .to_bytes()
+        .unwrap();
+        let expired_gap_sig = DetachedSignature::new(
+            config(&key, SignatureType::Binary, START + 60)
+                .sign(&key.primary_key, &Password::empty(), DATA)
+                .unwrap(),
+        )
+        .to_bytes()
+        .unwrap();
+
+        // External / message operations remain blocked while expired.
+        let target = create_key_simple("", &["Target <target@example.org>"]).unwrap();
+        let target_pub = get_pub_key(&target.secret_key).unwrap();
+        assert!(matches!(
+            sign_bytes_detached(&secret, DATA, ""),
+            Err(Error::InvalidInput(_))
+        ));
+        assert!(matches!(
+            encrypt_bytes(&public, DATA, false),
+            Err(Error::InvalidInput(_))
+        ));
+        assert!(matches!(
+            certify_key(
+                &secret,
+                target_pub.as_bytes(),
+                CertificationType::Casual,
+                None,
+                ""
+            ),
+            Err(Error::InvalidInput(_))
+        ));
+
+        // Owner-authorized self-maintenance succeeds even when the direct signature expired.
+        let with_uid = add_uid(&secret, "Maint <maint@example.org>", "").unwrap();
+        let with_uid_info = parse_key_bytes(&with_uid, true).unwrap();
+        assert!(with_uid_info
+            .user_ids
+            .iter()
+            .any(|u| u.value == "Maint <maint@example.org>" && !u.revoked));
+        // Adding a UID does not re-enable message signing until the direct sig is renewed.
+        assert!(matches!(
+            sign_bytes_detached(&with_uid, DATA, ""),
+            Err(Error::InvalidInput(_))
+        ));
+
+        let with_revoked_uid = revoke_uid(&with_uid, "Maint <maint@example.org>", "").unwrap();
+        let revoked_uid_info = parse_key_bytes(&with_revoked_uid, true).unwrap();
+        assert!(revoked_uid_info
+            .user_ids
+            .iter()
+            .any(|u| u.value == "Maint <maint@example.org>" && u.revoked));
+
+        let new_expiry =
+            jiff::Timestamp::from_second(jiff::Timestamp::now().as_second() + 86_400).unwrap();
+        let subkey_fp = revoked_uid_info.subkeys[0].fingerprint.clone();
+        let with_subkey_renewed =
+            update_subkeys_expiry(&with_revoked_uid, &[&subkey_fp], new_expiry, "").unwrap();
+        let subkey_info = parse_key_bytes(&with_subkey_renewed, true).unwrap();
+        assert_eq!(subkey_info.subkeys[0].expiration_time, Some(new_expiry));
+
+        // Renewing the primary appends a live direct-key signature while keeping
+        // the historical one intact.
+        let renewed = update_primary_expiry(&with_subkey_renewed, new_expiry, "").unwrap();
+        let renewed_parsed = SignedSecretKey::from_bytes(renewed.as_slice()).unwrap();
+        assert_eq!(renewed_parsed.details.direct_signatures.len(), 2);
+        assert!(renewed_parsed
+            .details
+            .direct_signatures
+            .last()
+            .unwrap()
+            .signature_expiration_time()
+            .is_none());
+
+        let renewed_pub = renewed_parsed.to_public_key().to_bytes().unwrap();
+        let renewed_info = parse_key_bytes(&renewed_pub, false).unwrap();
+        assert_eq!(renewed_info.expiration_time, Some(new_expiry));
+        assert!(renewed_info.can_primary_sign);
+
+        // New operations work again after renewal.
+        let fresh_sig = sign_bytes_detached(&renewed, DATA, "").unwrap();
+        assert!(verify_bytes_detached(&renewed_pub, DATA, fresh_sig.as_bytes()).unwrap());
+        assert!(encrypt_bytes(&renewed_pub, DATA, false).is_ok());
+        assert!(certify_key(
+            &renewed,
+            target_pub.as_bytes(),
+            CertificationType::Casual,
+            None,
+            ""
+        )
+        .is_ok());
+
+        // Historical signature from before expiry still verifies; one from the
+        // expired gap remains rejected.
+        assert!(verify_bytes_detached(&renewed_pub, DATA, &live_era_sig).unwrap());
+        assert!(!verify_bytes_detached(&renewed_pub, DATA, &expired_gap_sig).unwrap());
+
+        // Revoking the expired certificate still blocks all self-maintenance.
+        let revoked = revoke_key(&secret, "").unwrap();
+        assert!(matches!(
+            update_primary_expiry(&revoked, new_expiry, ""),
+            Err(Error::KeyRevoked)
+        ));
+        assert!(matches!(
+            update_subkeys_expiry(&revoked, &[&subkey_fp], new_expiry, ""),
+            Err(Error::KeyRevoked)
+        ));
+        assert!(matches!(
+            add_uid(&revoked, "Blocked <blocked@example.org>", ""),
+            Err(Error::KeyRevoked)
+        ));
+        assert!(matches!(
+            revoke_uid(&revoked, "Alice <alice@example.org>", ""),
+            Err(Error::KeyRevoked)
+        ));
+    }
+
+    #[test]
+    fn expired_direct_signature_still_decrypts_historical_messages() {
+        let mut recipient = key();
+        let signer = key();
+        let recipient_live_pub = recipient.to_public_key().to_bytes().unwrap();
+        let signer_pub = signer.to_public_key().to_bytes().unwrap();
+
+        // Encrypt both an unsigned message and a signed-then-encrypted message
+        // while the recipient's direct-key signature is live.
+        let unsigned_ct = encrypt_bytes(&recipient_live_pub, DATA, false).unwrap();
+        let signed_ct = sign_and_encrypt_to_multiple(
+            &signer.to_bytes().unwrap(),
+            "",
+            &[recipient_live_pub.as_slice()],
+            DATA,
+            false,
+        )
+        .unwrap();
+
+        // Replace recipient's direct-key signature with an expired one.
+        recipient.details.direct_signatures = vec![direct(&recipient, START, 60, true)];
+        let expired_secret = recipient.to_bytes().unwrap();
+        let expired_pub = recipient.to_public_key().to_bytes().unwrap();
+
+        // New encryptions to the expired certificate are rejected, but the
+        // owner can still decrypt already-received historical ciphertexts.
+        assert!(matches!(
+            encrypt_bytes(&expired_pub, DATA, false),
+            Err(Error::InvalidInput(_))
+        ));
+        assert_eq!(
+            decrypt_bytes(&expired_secret, &unsigned_ct, "").unwrap(),
+            DATA
+        );
+        let verified = decrypt_and_verify(&expired_secret, &signed_ct, "", |_| {
+            Some(signer_pub.clone())
+        })
+        .unwrap();
+        assert_eq!(verified.plaintext, DATA);
+        assert!(matches!(
+            verified.signature,
+            DecryptVerifySignature::Good { .. }
+        ));
+
+        // Missing or forged direct-key signatures remain rejected on decryption.
+        let mut missing = recipient.clone();
+        missing.details.direct_signatures.clear();
+        let missing_secret = missing.to_bytes().unwrap();
+        assert!(matches!(
+            decrypt_bytes(&missing_secret, &unsigned_ct, ""),
+            Err(Error::InvalidInput(_))
+        ));
+        assert!(matches!(
+            decrypt_and_verify(&missing_secret, &signed_ct, "", |_| Some(
+                signer_pub.clone()
+            )),
+            Err(Error::InvalidInput(_))
+        ));
+
+        let mut forged = recipient;
+        forged.details.direct_signatures = signer.details.direct_signatures.clone();
+        let forged_secret = forged.to_bytes().unwrap();
+        assert!(matches!(
+            decrypt_bytes(&forged_secret, &unsigned_ct, ""),
+            Err(Error::InvalidInput(_))
+        ));
+        assert!(matches!(
+            decrypt_and_verify(&forged_secret, &signed_ct, "", |_| Some(signer_pub.clone())),
+            Err(Error::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn update_primary_expiry_preserves_uid_preferences_and_third_party_certs() {
+        let generated = create_key_simple("", &["Alice <alice@example.org>"]).unwrap();
+        let certifier = create_key_simple("", &["Bob <bob@example.org>"]).unwrap();
+
+        // Add a third-party CertPositive certification on Alice's UID.
+        let certified_pub = certify_key(
+            &certifier.secret_key,
+            generated.public_key.as_bytes(),
+            CertificationType::Positive,
+            None,
+            "",
+        )
+        .unwrap();
+        let merged = wecanencrypt::merge_keys(&generated.secret_key, &certified_pub).unwrap();
+
+        let before = SignedSecretKey::from_bytes(merged.as_slice()).unwrap();
+        let before_self_sig = before.details.users[0]
+            .signatures
+            .iter()
+            .find(|s| {
+                s.verify_certification(
+                    before.primary_key.public_key(),
+                    pgp::types::Tag::UserId,
+                    &before.details.users[0].id,
+                )
+                .is_ok()
+            })
+            .expect("initial self-certification")
+            .clone();
+
+        let new_expiry =
+            jiff::Timestamp::from_second(jiff::Timestamp::now().as_second() + 86_400).unwrap();
+        let renewed_bytes = update_primary_expiry(&merged, new_expiry, "").unwrap();
+        let renewed = SignedSecretKey::from_bytes(renewed_bytes.as_slice()).unwrap();
+        let after_self_sig = renewed.details.users[0]
+            .signatures
+            .iter()
+            .find(|s| {
+                s.verify_certification(
+                    renewed.primary_key.public_key(),
+                    pgp::types::Tag::UserId,
+                    &renewed.details.users[0].id,
+                )
+                .is_ok()
+            })
+            .expect("renewed self-certification");
+
+        assert_eq!(after_self_sig.features(), before_self_sig.features());
+        assert_eq!(
+            after_self_sig.preferred_symmetric_algs(),
+            before_self_sig.preferred_symmetric_algs()
+        );
+        assert_eq!(
+            after_self_sig.preferred_aead_algs(),
+            before_self_sig.preferred_aead_algs()
+        );
+        assert_eq!(
+            after_self_sig.preferred_hash_algs(),
+            before_self_sig.preferred_hash_algs()
+        );
+        assert_eq!(
+            after_self_sig.preferred_compression_algs(),
+            before_self_sig.preferred_compression_algs()
+        );
+        assert_eq!(after_self_sig.is_primary(), before_self_sig.is_primary());
+        assert_eq!(after_self_sig.key_flags(), before_self_sig.key_flags());
+
+        let info = parse_key_bytes(&renewed_bytes, false).unwrap();
+        assert_eq!(info.expiration_time, Some(new_expiry));
+        assert_eq!(info.user_ids[0].certifications.len(), 1);
+        assert_eq!(
+            info.user_ids[0].certifications[0].certification_type,
+            "positive"
+        );
+    }
+}

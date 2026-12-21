@@ -24,6 +24,23 @@ jobs:
       - name: Test PowerShell cleartext and Git commit and tag payloads
         run: cargo test --locked --no-default-features --features card --test signing_encoding
 
+  pqc:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            features: pqc,keystore
+          # Exercise the original feature name without optional dependencies.
+          - os: windows-latest
+            features: draft-pqc
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      # SLH-DSA signing is expensive in unoptimized builds.
+      - name: Test RFC 9980 algorithms and interoperability
+        run: cargo test --locked --release --no-default-features --features ${{ matrix.features }} --test pqc
+
   test:
     runs-on: ubuntu-latest
 
@@ -91,8 +108,8 @@ jobs:
       - name: Run card reset test
         run: cargo test --features card --test card_reset_test -- --ignored --test-threads=1
 
-      - name: Build with draft-pqc feature
-        run: cargo build --features draft-pqc
+      - name: Check that composite keys cannot be uploaded to card slots
+        run: cargo test --locked --features card,pqc --lib composite_keys_have_no_card_representation
 
       - name: Upload logs on failure
         if: failure()

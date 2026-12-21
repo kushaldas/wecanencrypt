@@ -18,7 +18,7 @@ use pgp::composed::{
 };
 use pgp::crypto::hash::HashAlgorithm;
 use pgp::types::{KeyDetails, Password, PublicParams};
-use rand::thread_rng;
+use rand::rng;
 
 use crate::error::{Error, Result};
 use crate::internal::{
@@ -43,7 +43,8 @@ pub(crate) fn select_hash_for_params(params: &PublicParams) -> HashAlgorithm {
         PublicParams::EdDSALegacy(_) | PublicParams::Ed25519(_) => HashAlgorithm::Sha256,
         PublicParams::Ed448(_) => HashAlgorithm::Sha512,
         PublicParams::RSA(_) => HashAlgorithm::Sha256,
-        _ => HashAlgorithm::Sha256,
+        // rPGP selects SHA3-256 or SHA3-512 for RFC 9980 signatures.
+        _ => params.hash_alg(),
     }
 }
 
@@ -384,10 +385,13 @@ pub struct DetachedSignOutput {
 ///
 /// Behaves like [`sign_bytes_detached`] when `hash_algo` is `None` (the
 /// hash is derived from the signing key's public parameters). When
-/// `hash_algo` is `Some(algo)`, that algorithm is used regardless. The
+/// `hash_algo` is `Some(algo)`, that algorithm is requested. The
 /// chosen algorithm is returned in the output so the caller can echo it
 /// onto a status line or into a `multipart/signed` `micalg` parameter.
 ///
+/// # Errors
+/// Returns [`Error::InvalidInput`] for an RFC 9980 signature if the requested
+/// digest is shorter than 256 bits or its size is unknown.
 /// rpgp may reject combinations the underlying public-key algorithm
 /// disallows (e.g. an unsupported hash for an Ed448 key); those surface
 /// as [`Error::Crypto`].
@@ -460,53 +464,42 @@ fn sign_bytes_detached_impl(
     validate_secret_signing_usage(&secret_key, SigningKeyUsage::DataSignature)?;
     let password: Password = password.into();
 
-    let mut rng = thread_rng();
-
-    // Prefer a signing subkey if available; fall back to primary key
-    let (signature, hash_used) = if !use_primary {
-        if let Some(subkey) = find_signing_subkey(&secret_key) {
-            let hash_alg =
-                hash_override.unwrap_or_else(|| select_hash_for_params(subkey.key.public_params()));
-            let sig = DetachedSignature::sign_binary_data(
-                &mut rng,
-                &subkey.key,
-                &password,
-                hash_alg,
-                Cursor::new(data),
-            )
-            .map_err(|e| Error::Crypto(e.to_string()))?;
-            (sig, hash_alg)
-        } else if can_secret_primary_sign(&secret_key) {
-            let hash_alg = hash_override
-                .unwrap_or_else(|| select_hash_for_params(secret_key.primary_key.public_params()));
-            let sig = DetachedSignature::sign_binary_data(
-                &mut rng,
-                &secret_key.primary_key,
-                &password,
-                hash_alg,
-                Cursor::new(data),
-            )
-            .map_err(|e| Error::Crypto(e.to_string()))?;
-            (sig, hash_alg)
-        } else {
-            return Err(Error::NoSigningSubkey);
-        }
-    } else if !can_secret_primary_sign(&secret_key) {
-        return Err(Error::NoSigningSubkey);
+    let subkey = if use_primary {
+        None
     } else {
-        let hash_alg = hash_override
-            .unwrap_or_else(|| select_hash_for_params(secret_key.primary_key.public_params()));
-        let sig = DetachedSignature::sign_binary_data(
-            &mut rng,
-            &secret_key.primary_key,
-            &password,
-            hash_alg,
-            Cursor::new(data),
-        )
-        .map_err(|e| Error::Crypto(e.to_string()))?;
-        (sig, hash_alg)
+        find_signing_subkey(&secret_key)
     };
+    if let Some(subkey) = subkey {
+        detached_signature(&subkey.key, &password, data, hash_override)
+    } else if can_secret_primary_sign(&secret_key) {
+        detached_signature(&secret_key.primary_key, &password, data, hash_override)
+    } else {
+        Err(Error::NoSigningSubkey)
+    }
+}
 
+/// Check the hash against the selected signer, which may use a different
+/// algorithm from the primary key on an imported certificate.
+fn detached_signature(
+    key: &impl pgp::types::SigningKey,
+    password: &Password,
+    data: &[u8],
+    hash_override: Option<HashAlgorithm>,
+) -> Result<DetachedSignOutput> {
+    let hash_used = hash_override.unwrap_or_else(|| select_hash_for_params(key.public_params()));
+    if key.algorithm().is_pqc() && !matches!(hash_used.digest_size(), Some(32..)) {
+        return Err(Error::InvalidInput(
+            "RFC 9980 signatures require a digest of at least 256 bits".into(),
+        ));
+    }
+    let signature = DetachedSignature::sign_binary_data(
+        &mut rng(),
+        key,
+        password,
+        hash_used,
+        Cursor::new(data),
+    )
+    .map_err(|e| Error::Crypto(e.to_string()))?;
     let armored = signature
         .to_armored_string(None.into())
         .map_err(|e| Error::Crypto(e.to_string()))?;
@@ -617,7 +610,7 @@ fn sign_bytes_internal(
     validate_secret_signing_usage(&secret_key, SigningKeyUsage::DataSignature)?;
     let password_obj: Password = password.into();
 
-    let mut rng = thread_rng();
+    let mut rng = rng();
 
     // Determine which key to use: signing subkey (preferred) or primary key.
     // When not explicitly using the primary, check that the primary has the

@@ -16,6 +16,11 @@ use zeroize::Zeroizing;
 /// V6-compatible suite such as `Cv25519Modern`, `Cv448Modern`, a NIST curve, or
 /// RSA. [`CipherSuite::is_allowed_for_v6`] exposes that policy for callers that
 /// present suite choices in a UI.
+///
+/// Enable `pqc` for RFC 9980. The suite selects the primary key and any
+/// signing and authentication subkeys. Encryption uses a separate composite
+/// ML-KEM subkey. Only the Ed25519 migration suite permits V4 among these
+/// suites. Its signatures remain classical.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CipherSuite {
     /// RSA with 2048-bit keys
@@ -38,6 +43,24 @@ pub enum CipherSuite {
     /// Modern Curve448 (Ed448 for signing, X448 for encryption)
     /// RFC 9580 SHOULD implement - stronger security than Curve25519.
     Cv448Modern,
+    /// ML-DSA-65+Ed25519 signatures and ML-KEM-768+X25519 encryption (V6).
+    #[cfg(feature = "pqc")]
+    MlDsa65Ed25519,
+    /// ML-DSA-87+Ed448 signatures and ML-KEM-1024+X448 encryption (V6).
+    #[cfg(feature = "pqc")]
+    MlDsa87Ed448,
+    /// SLH-DSA-SHAKE-128s signatures and ML-KEM-768+X25519 encryption (V6).
+    #[cfg(feature = "pqc")]
+    SlhDsaShake128s,
+    /// SLH-DSA-SHAKE-128f signatures and ML-KEM-768+X25519 encryption (V6).
+    #[cfg(feature = "pqc")]
+    SlhDsaShake128f,
+    /// SLH-DSA-SHAKE-256s signatures and ML-KEM-1024+X448 encryption (V6).
+    #[cfg(feature = "pqc")]
+    SlhDsaShake256s,
+    /// Classical Ed25519 signatures with mandatory ML-KEM-768+X25519 encryption (V4 or V6).
+    #[cfg(feature = "pqc")]
+    Ed25519MlKem768,
 }
 
 impl std::str::FromStr for CipherSuite {
@@ -64,6 +87,18 @@ impl std::str::FromStr for CipherSuite {
             "nistp384" | "p384" | "secp384r1" => Ok(CipherSuite::NistP384),
             "nistp521" | "p521" | "secp521r1" => Ok(CipherSuite::NistP521),
             "cv448modern" | "curve448modern" | "x448" | "ed448" => Ok(CipherSuite::Cv448Modern),
+            #[cfg(feature = "pqc")]
+            "ml-dsa-65+ed25519" | "mldsa65ed25519" => Ok(CipherSuite::MlDsa65Ed25519),
+            #[cfg(feature = "pqc")]
+            "ml-dsa-87+ed448" | "mldsa87ed448" => Ok(CipherSuite::MlDsa87Ed448),
+            #[cfg(feature = "pqc")]
+            "slh-dsa-shake-128s" | "slhdsashake128s" => Ok(CipherSuite::SlhDsaShake128s),
+            #[cfg(feature = "pqc")]
+            "slh-dsa-shake-128f" | "slhdsashake128f" => Ok(CipherSuite::SlhDsaShake128f),
+            #[cfg(feature = "pqc")]
+            "slh-dsa-shake-256s" | "slhdsashake256s" => Ok(CipherSuite::SlhDsaShake256s),
+            #[cfg(feature = "pqc")]
+            "ed25519/ml-kem-768+x25519" | "ed25519mlkem768" => Ok(CipherSuite::Ed25519MlKem768),
             _ => Err(format!("unknown cipher suite: {}", s)),
         }
     }
@@ -74,8 +109,7 @@ impl CipherSuite {
     ///
     /// RFC 9580 §9.2 forbids `Ed25519Legacy` and `ECDH(Curve25519)` under V6, so
     /// the legacy [`CipherSuite::Cv25519`] variant (which maps to those types) is
-    /// rejected. All other suites - RSA, NIST curves, `Cv25519Modern`, and
-    /// `Cv448Modern` - are allowed under V6.
+    /// rejected. All other suites, including the RFC 9980 suites, allow V6.
     ///
     /// # Example
     ///
@@ -87,6 +121,14 @@ impl CipherSuite {
     /// ```
     pub fn is_allowed_for_v6(&self) -> bool {
         !matches!(self, CipherSuite::Cv25519)
+    }
+
+    /// Whether this suite may be used by [`crate::create_key`] for V4 keys.
+    ///
+    /// RFC 9980 allows ML-KEM-768+X25519 in V4, but all its signature
+    /// algorithms require V6.
+    pub fn is_allowed_for_v4(&self) -> bool {
+        !self.primary_key_type().to_alg().is_pqc()
     }
 
     /// Get a human-readable name for the cipher suite.
@@ -108,6 +150,18 @@ impl CipherSuite {
             CipherSuite::NistP384 => "NIST P-384",
             CipherSuite::NistP521 => "NIST P-521",
             CipherSuite::Cv448Modern => "Curve448 (Modern)",
+            #[cfg(feature = "pqc")]
+            CipherSuite::MlDsa65Ed25519 => "ML-DSA-65+Ed25519",
+            #[cfg(feature = "pqc")]
+            CipherSuite::MlDsa87Ed448 => "ML-DSA-87+Ed448",
+            #[cfg(feature = "pqc")]
+            CipherSuite::SlhDsaShake128s => "SLH-DSA-SHAKE-128s",
+            #[cfg(feature = "pqc")]
+            CipherSuite::SlhDsaShake128f => "SLH-DSA-SHAKE-128f",
+            #[cfg(feature = "pqc")]
+            CipherSuite::SlhDsaShake256s => "SLH-DSA-SHAKE-256s",
+            #[cfg(feature = "pqc")]
+            CipherSuite::Ed25519MlKem768 => "Ed25519/ML-KEM-768+X25519",
         }
     }
 }
@@ -133,6 +187,7 @@ impl CipherSuite {
 /// | `EcdhNist`          | ECDH over NIST P-256 / P-384 / P-521              |
 /// | `EcdhBrainpool`     | ECDH over Brainpool 256 / 384 / 512               |
 /// | `Ecdsa`             | ECDSA over any NIST / secp256k1 / brainpool curve |
+/// | RFC 9980 variants | Exact ML-DSA, SLH-DSA or ML-KEM algorithm with `pqc` |
 /// | `Unknown`           | Anything wecanencrypt does not classify           |
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -149,6 +204,27 @@ pub enum KeyAlgorithm {
     Ed25519,
     /// RFC 9580 Ed448 key.
     Ed448,
+    /// RFC 9980 ML-DSA-65+Ed25519 signature key.
+    #[cfg(feature = "pqc")]
+    MlDsa65Ed25519,
+    /// RFC 9980 ML-DSA-87+Ed448 signature key.
+    #[cfg(feature = "pqc")]
+    MlDsa87Ed448,
+    /// RFC 9980 SLH-DSA-SHAKE-128s signature key.
+    #[cfg(feature = "pqc")]
+    SlhDsaShake128s,
+    /// RFC 9980 SLH-DSA-SHAKE-128f signature key.
+    #[cfg(feature = "pqc")]
+    SlhDsaShake128f,
+    /// RFC 9980 SLH-DSA-SHAKE-256s signature key.
+    #[cfg(feature = "pqc")]
+    SlhDsaShake256s,
+    /// RFC 9980 ML-KEM-768+X25519 encryption key.
+    #[cfg(feature = "pqc")]
+    MlKem768X25519,
+    /// RFC 9980 ML-KEM-1024+X448 encryption key.
+    #[cfg(feature = "pqc")]
+    MlKem1024X448,
     /// Legacy ECDH over Curve25519.
     EcdhCurve25519,
     /// RFC 9580 X25519 encryption key.
@@ -184,6 +260,20 @@ impl KeyAlgorithm {
             KeyAlgorithm::EdDsaLegacy => "EdDSALegacy",
             KeyAlgorithm::Ed25519 => "Ed25519",
             KeyAlgorithm::Ed448 => "Ed448",
+            #[cfg(feature = "pqc")]
+            KeyAlgorithm::MlDsa65Ed25519 => "ML-DSA-65+Ed25519",
+            #[cfg(feature = "pqc")]
+            KeyAlgorithm::MlDsa87Ed448 => "ML-DSA-87+Ed448",
+            #[cfg(feature = "pqc")]
+            KeyAlgorithm::SlhDsaShake128s => "SLH-DSA-SHAKE-128s",
+            #[cfg(feature = "pqc")]
+            KeyAlgorithm::SlhDsaShake128f => "SLH-DSA-SHAKE-128f",
+            #[cfg(feature = "pqc")]
+            KeyAlgorithm::SlhDsaShake256s => "SLH-DSA-SHAKE-256s",
+            #[cfg(feature = "pqc")]
+            KeyAlgorithm::MlKem768X25519 => "ML-KEM-768+X25519",
+            #[cfg(feature = "pqc")]
+            KeyAlgorithm::MlKem1024X448 => "ML-KEM-1024+X448",
             KeyAlgorithm::EcdhCurve25519 => "ECDH/Curve25519",
             KeyAlgorithm::X25519 => "X25519",
             KeyAlgorithm::X448 => "X448",
@@ -370,6 +460,8 @@ pub struct SubkeyInfo {
     /// `ECDH/NIST`, and so on.
     pub algorithm_detail: KeyAlgorithm,
     /// Key size in bits (e.g., 4096 for RSA, 256 for Curve25519)
+    /// For RFC 9980 keys this measures encoded public parameters in bits,
+    /// including both components of composite keys. It does not measure security strength.
     pub bit_length: usize,
     /// OpenPGP key packet version (V4 per RFC 4880, V6 per RFC 9580).
     pub key_version: KeyVersion,
@@ -413,6 +505,8 @@ pub struct KeyCipherDetails {
     /// Algorithm name
     pub algorithm: String,
     /// Key size in bits
+    /// For RFC 9980 keys this measures encoded public parameters in bits,
+    /// including both components of composite keys. It does not measure security strength.
     pub bit_length: usize,
 }
 
@@ -534,6 +628,15 @@ pub struct RsaPublicKey {
 /// Public key for signing verification (algorithm-specific).
 #[derive(Debug, Clone)]
 pub enum SigningPublicKey {
+    /// Complete RFC 9980 signing parameters in OpenPGP wire order.
+    /// Composite ML-DSA keys include both components.
+    #[cfg(feature = "pqc")]
+    Pqc {
+        /// The signature algorithm that defines the parameter encoding.
+        algorithm: KeyAlgorithm,
+        /// Uppercase hex of the public parameters without a packet header.
+        public: String,
+    },
     /// RSA signing key
     Rsa(RsaPublicKey),
     /// Ed25519 signing key
@@ -593,6 +696,8 @@ pub struct AvailableSubkey {
     /// Algorithm name
     pub algorithm: String,
     /// Key size in bits
+    /// For RFC 9980 keys this measures encoded public parameters in bits,
+    /// including both components of composite keys. It does not measure security strength.
     pub bit_length: usize,
 }
 
@@ -624,6 +729,18 @@ impl CipherSuite {
                 pgp::composed::KeyType::ECDSA(pgp::crypto::ecc_curve::ECCCurve::P521)
             }
             CipherSuite::Cv448Modern => pgp::composed::KeyType::Ed448,
+            #[cfg(feature = "pqc")]
+            CipherSuite::MlDsa65Ed25519 => pgp::composed::KeyType::MlDsa65Ed25519,
+            #[cfg(feature = "pqc")]
+            CipherSuite::MlDsa87Ed448 => pgp::composed::KeyType::MlDsa87Ed448,
+            #[cfg(feature = "pqc")]
+            CipherSuite::SlhDsaShake128s => pgp::composed::KeyType::SlhDsaShake128s,
+            #[cfg(feature = "pqc")]
+            CipherSuite::SlhDsaShake128f => pgp::composed::KeyType::SlhDsaShake128f,
+            #[cfg(feature = "pqc")]
+            CipherSuite::SlhDsaShake256s => pgp::composed::KeyType::SlhDsaShake256s,
+            #[cfg(feature = "pqc")]
+            CipherSuite::Ed25519MlKem768 => pgp::composed::KeyType::Ed25519,
         }
     }
 
@@ -654,6 +771,15 @@ impl CipherSuite {
                 pgp::composed::KeyType::ECDH(pgp::crypto::ecc_curve::ECCCurve::P521)
             }
             CipherSuite::Cv448Modern => pgp::composed::KeyType::X448,
+            #[cfg(feature = "pqc")]
+            CipherSuite::MlDsa65Ed25519
+            | CipherSuite::SlhDsaShake128s
+            | CipherSuite::SlhDsaShake128f
+            | CipherSuite::Ed25519MlKem768 => pgp::composed::KeyType::MlKem768X25519,
+            #[cfg(feature = "pqc")]
+            CipherSuite::MlDsa87Ed448 | CipherSuite::SlhDsaShake256s => {
+                pgp::composed::KeyType::MlKem1024X448
+            }
         }
     }
 }

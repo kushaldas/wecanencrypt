@@ -573,8 +573,8 @@ mod ssh_sign {
         let pt_len = u32::from_be_bytes(blob[pt_off..pt_off + 4].try_into().unwrap()) as usize;
         let point_bytes = &blob[pt_off + 4..pt_off + 4 + pt_len];
 
-        let encoded = p256::EncodedPoint::from_bytes(point_bytes).unwrap();
-        let vk = p256::ecdsa::VerifyingKey::from_encoded_point(&encoded).unwrap();
+        let encoded = p256::Sec1Point::from_bytes(point_bytes).unwrap();
+        let vk = p256::ecdsa::VerifyingKey::from_sec1_point(&encoded).unwrap();
 
         // Reconstruct fixed-size signature from r || s
         let mut sig_buf = [0u8; 64];

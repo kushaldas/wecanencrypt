@@ -23,7 +23,7 @@ use pgp::composed::{
 use pgp::packet::{self, SignatureConfig, SignatureType, Subpacket, SubpacketData};
 use pgp::ser::Serialize;
 use pgp::types::{KeyDetails, KeyVersion, Password, SignedUser, Tag, Timestamp};
-use rand::thread_rng;
+use rand::rng;
 
 use pgp::composed::DetachedSignature;
 use wecanencrypt::{
@@ -88,7 +88,7 @@ fn forge_subkey_revocation(
     signer_pw: &str,
     subkey: &SignedSecretSubKey,
 ) -> packet::Signature {
-    let mut rng = thread_rng();
+    let mut rng = rng();
     let mut config = SignatureConfig::from_key(
         &mut rng,
         &signer.primary_key,
@@ -129,7 +129,7 @@ fn subkey_binding_with_zero_expiration(
     signer_pw: &str,
     subkey: &SignedSecretSubKey,
 ) -> packet::Signature {
-    let mut rng = thread_rng();
+    let mut rng = rng();
     let mut config =
         SignatureConfig::from_key(&mut rng, &signer.primary_key, SignatureType::SubkeyBinding)
             .expect("config");
@@ -177,7 +177,7 @@ fn forge_cert_revocation(
     signer_pw: &str,
     user: &SignedUser,
 ) -> packet::Signature {
-    let mut rng = thread_rng();
+    let mut rng = rng();
     let mut config =
         SignatureConfig::from_key(&mut rng, &signer.primary_key, SignatureType::CertRevocation)
             .expect("config");

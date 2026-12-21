@@ -12,11 +12,11 @@ use std::path::Path;
 use pgp::composed::{
     CleartextSignedMessage, Deserializable, DetachedSignature, Message, SignedPublicKey,
 };
+use pgp::packet::Signature;
 
 use crate::error::{Error, Result};
 use crate::internal::{
-    can_primary_sign, can_subkey_sign, is_primary_key_valid_for_verification, is_subkey_revoked,
-    parse_public_key,
+    can_subkey_sign, is_subkey_revoked, parse_public_key, verification_scope, VerificationScope,
 };
 
 /// Verify a signed message (inline or cleartext signature).
@@ -50,7 +50,7 @@ pub fn verify_bytes(signer_key: &[u8], signed_message: &[u8]) -> Result<bool> {
     }
 
     // Try inline signed message
-    verify_inline_signed(&public_key, signed_message)
+    Ok(verify_inline_signed(&public_key, signed_message)?.is_some())
 }
 
 /// Verify and extract the original message from signed bytes.
@@ -82,7 +82,7 @@ pub fn verify_and_extract_bytes(signer_key: &[u8], signed_message: &[u8]) -> Res
     }
 
     // Try inline signed message
-    extract_inline_signed(&public_key, signed_message)
+    verify_inline_signed(&public_key, signed_message)?.ok_or(Error::VerificationFailed)
 }
 
 /// Verify a detached signature on bytes.
@@ -123,28 +123,23 @@ pub fn verify_bytes_detached(signer_key: &[u8], data: &[u8], signature: &[u8]) -
         }
     };
 
-    if !is_primary_key_valid_for_verification(&public_key) {
-        return Ok(false);
-    }
+    Ok(verify_data_signature(&public_key, &sig.signature, data))
+}
 
-    // Try verifying against the primary key only if the primary is authorized
-    // for data signatures.
-    if can_primary_sign(&public_key) && sig.verify(&public_key.primary_key, data).is_ok() {
-        return Ok(true);
+/// Bind the policy decision to the exact signature being checked, including
+/// when a cleartext message contains multiple signatures.
+fn verify_data_signature(key: &SignedPublicKey, sig: &Signature, data: &[u8]) -> bool {
+    let Some(scope) = verification_scope(key, sig) else {
+        return false;
+    };
+    if scope == VerificationScope::PrimaryAndSubkeys && sig.verify(&key.primary_key, data).is_ok() {
+        return true;
     }
-
-    // Try verifying against non-revoked subkeys only. The primary certificate
-    // revocation check above applies to these subkey signatures too.
-    for subkey in &public_key.public_subkeys {
-        if can_subkey_sign(&public_key.primary_key, subkey)
-            && !is_subkey_revoked(&public_key.primary_key, subkey)
+    key.public_subkeys.iter().any(|subkey| {
+        can_subkey_sign(&key.primary_key, subkey)
+            && !is_subkey_revoked(&key.primary_key, subkey)
             && sig.verify(&subkey.key, data).is_ok()
-        {
-            return Ok(true);
-        }
-    }
-
-    Ok(false)
+    })
 }
 
 /// Verify a signed file.
@@ -228,28 +223,15 @@ fn verify_cleartext(public_key: &SignedPublicKey, signed_message: &[u8]) -> Resu
     let (msg, _) =
         CleartextSignedMessage::from_string(&text).map_err(|e| Error::Parse(e.to_string()))?;
 
-    if !is_primary_key_valid_for_verification(public_key) {
-        return Ok(false);
-    }
+    Ok(verified_cleartext(public_key, &msg).is_some())
+}
 
-    // Try verifying against the primary key only if the primary is authorized
-    // for data signatures.
-    if can_primary_sign(public_key) && msg.verify(&public_key.primary_key).is_ok() {
-        return Ok(true);
-    }
-
-    // Try verifying against non-revoked subkeys only. The primary certificate
-    // revocation check above applies to these subkey signatures too.
-    for subkey in &public_key.public_subkeys {
-        if can_subkey_sign(&public_key.primary_key, subkey)
-            && !is_subkey_revoked(&public_key.primary_key, subkey)
-            && msg.verify(&subkey.key).is_ok()
-        {
-            return Ok(true);
-        }
-    }
-
-    Ok(false)
+fn verified_cleartext(key: &SignedPublicKey, msg: &CleartextSignedMessage) -> Option<String> {
+    let text = msg.signed_text();
+    msg.signatures()
+        .iter()
+        .any(|sig| verify_data_signature(key, sig, text.as_bytes()))
+        .then_some(text)
 }
 
 /// Extract content from a cleartext signed message after verification.
@@ -268,30 +250,8 @@ fn extract_cleartext(
         Err(_) => return Ok(None),
     };
 
-    if !is_primary_key_valid_for_verification(public_key) {
-        return Err(Error::VerificationFailed);
-    }
-
-    // Try verifying against the primary key only if the primary is authorized
-    // for data signatures.
-    if can_primary_sign(public_key) && msg.verify(&public_key.primary_key).is_ok() {
-        let content = normalize_line_endings(&msg.signed_text());
-        return Ok(Some(content));
-    }
-
-    // Try verifying against non-revoked subkeys only. The primary certificate
-    // revocation check above applies to these subkey signatures too.
-    for subkey in &public_key.public_subkeys {
-        if can_subkey_sign(&public_key.primary_key, subkey)
-            && !is_subkey_revoked(&public_key.primary_key, subkey)
-            && msg.verify(&subkey.key).is_ok()
-        {
-            let content = normalize_line_endings(&msg.signed_text());
-            return Ok(Some(content));
-        }
-    }
-
-    Err(Error::VerificationFailed)
+    let text = verified_cleartext(public_key, &msg).ok_or(Error::VerificationFailed)?;
+    Ok(Some(normalize_line_endings(&text)))
 }
 
 /// Normalize CRLF line endings to LF.
@@ -299,8 +259,11 @@ fn normalize_line_endings(text: &str) -> Vec<u8> {
     text.replace("\r\n", "\n").into_bytes()
 }
 
-/// Verify an inline signed message.
-fn verify_inline_signed(public_key: &SignedPublicKey, signed_message: &[u8]) -> Result<bool> {
+/// Return the signed content only after verifying the inline signature.
+fn verify_inline_signed(
+    public_key: &SignedPublicKey,
+    signed_message: &[u8],
+) -> Result<Option<Vec<u8>>> {
     // Try armored first, then binary
     let mut message = match Message::from_armor(Cursor::new(signed_message)) {
         Ok((msg, _headers)) => msg,
@@ -315,79 +278,30 @@ fn verify_inline_signed(public_key: &SignedPublicKey, signed_message: &[u8]) -> 
     }
 
     // Read the message content (required before verification)
-    let _ = message
-        .as_data_vec()
-        .map_err(|e| Error::Parse(e.to_string()))?;
-
-    if !is_primary_key_valid_for_verification(public_key) {
-        return Ok(false);
-    }
-
-    // Try verifying against the primary key only if the primary is authorized
-    // for data signatures.
-    if can_primary_sign(public_key) && message.verify(&public_key.primary_key).is_ok() {
-        return Ok(true);
-    }
-
-    // Try verifying against non-revoked subkeys only. The primary certificate
-    // revocation check above applies to these subkey signatures too.
-    for subkey in &public_key.public_subkeys {
-        if can_subkey_sign(&public_key.primary_key, subkey)
-            && !is_subkey_revoked(&public_key.primary_key, subkey)
-            && message.verify(&subkey.key).is_ok()
-        {
-            return Ok(true);
-        }
-    }
-
-    Ok(false)
-}
-
-/// Extract content from an inline signed message after verification.
-fn extract_inline_signed(public_key: &SignedPublicKey, signed_message: &[u8]) -> Result<Vec<u8>> {
-    // Try armored first, then binary
-    let mut message = match Message::from_armor(Cursor::new(signed_message)) {
-        Ok((msg, _headers)) => msg,
-        Err(_) => Message::from_bytes(signed_message).map_err(|e| Error::Parse(e.to_string()))?,
-    };
-
-    // Handle compression if needed
-    if message.is_compressed() {
-        message = message
-            .decompress()
-            .map_err(|e| Error::Parse(e.to_string()))?;
-    }
-
-    // Read the message content
     let content = message
         .as_data_vec()
         .map_err(|e| Error::Parse(e.to_string()))?;
 
-    if !is_primary_key_valid_for_verification(public_key) {
-        return Err(Error::VerificationFailed);
-    }
-
-    // Try verifying against the primary key only if the primary is authorized
-    // for data signatures.
-    if can_primary_sign(public_key) && message.verify(&public_key.primary_key).is_ok() {
-        return Ok(content);
-    }
-
-    // Try verifying against non-revoked subkeys only. The primary certificate
-    // revocation check above applies to these subkey signatures too.
-    for subkey in &public_key.public_subkeys {
-        if can_subkey_sign(&public_key.primary_key, subkey)
-            && !is_subkey_revoked(&public_key.primary_key, subkey)
-            && message.verify(&subkey.key).is_ok()
-        {
-            return Ok(content);
-        }
-    }
-
-    Err(Error::VerificationFailed)
+    Ok(verify_inline_message(public_key, &message)?.then_some(content))
 }
 
-#[cfg(test)]
-mod tests {
-    // Tests would require key fixtures
+/// rPGP's Message::verify checks the first signature after the reader drains.
+fn verify_inline_message(key: &SignedPublicKey, message: &Message<'_>) -> Result<bool> {
+    let Message::Signed { reader, .. } = message else {
+        return Ok(false);
+    };
+    let Some(sig) = reader.signature(0)? else {
+        return Ok(false);
+    };
+    let Some(scope) = verification_scope(key, sig) else {
+        return Ok(false);
+    };
+    if scope == VerificationScope::PrimaryAndSubkeys && message.verify(&key.primary_key).is_ok() {
+        return Ok(true);
+    }
+    Ok(key.public_subkeys.iter().any(|subkey| {
+        can_subkey_sign(&key.primary_key, subkey)
+            && !is_subkey_revoked(&key.primary_key, subkey)
+            && message.verify(&subkey.key).is_ok()
+    }))
 }

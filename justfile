@@ -4,7 +4,11 @@ build:
 
 # Build with post-quantum cryptography
 build-pqc:
-    cargo build --features draft-pqc
+    cargo build --features pqc
+
+# Exercise all RFC 9980 algorithms and the published test vectors
+test-pqc:
+    cargo test --locked --release --features pqc --test pqc
 
 # Run all tests
 test:

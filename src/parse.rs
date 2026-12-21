@@ -194,7 +194,7 @@ fn extract_key_info(
     let key_id = keyid_to_hex(&public_key.primary_key);
     let creation_time = system_time_to_datetime(public_key.primary_key.created_at().into());
 
-    // Get expiration time from user signatures
+    // Read the V6 direct-key signature or V4 user certifications.
     let expiration_time =
         crate::internal::get_key_expiration(public_key).map(system_time_to_datetime);
 
@@ -405,6 +405,7 @@ where
     F: Fn(&pgp::packet::KeyFlags) -> bool,
 {
     let (public_key, _) = parse_key(data)?;
+    crate::internal::validate_direct_signature(&public_key.primary_key, &public_key.details)?;
     let mut available = Vec::new();
 
     for subkey in &public_key.public_subkeys {
