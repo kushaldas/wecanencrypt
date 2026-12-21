@@ -571,15 +571,16 @@ mod signing_subkey_renewal {
 }
 
 mod v4_expiry_selection {
-    use pgp::composed::{Deserializable, SignedSecretKey};
+    use pgp::composed::{Deserializable, DetachedSignature, SignedSecretKey};
     use pgp::packet::{
         KeyFlags, Signature, SignatureConfig, SignatureType, Subpacket, SubpacketData,
     };
     use pgp::ser::Serialize;
     use pgp::types::{ExpirationDuration, KeyDetails, Password, SignedUser, Tag, Timestamp};
     use wecanencrypt::{
-        add_uid, create_key, parse_key_bytes, sign_bytes_detached, verify_bytes_detached,
-        CipherSuite, Error, SubkeyFlags,
+        add_uid, certify_key, create_key, create_key_simple, get_pub_key, parse_key_bytes,
+        sign_bytes, sign_bytes_detached, update_primary_expiry, verify_bytes_detached,
+        CertificationType, CipherSuite, Error, SubkeyFlags,
     };
 
     const START: u32 = 1_700_000_000;
@@ -827,6 +828,159 @@ mod v4_expiry_selection {
             sign_bytes_detached(&split_expired_sec_bytes, b"split expired", ""),
             Err(Error::KeyExpired)
         ));
+    }
+
+    #[test]
+    fn expired_final_self_certification_rejects_signing_and_clears_can_primary_sign() {
+        // Use a key with BOTH a signing primary and an unexpired signing subkey
+        // to ensure data signing is rejected across all signing paths once the
+        // final V4 self-certification expires.
+        let generated = create_key(
+            "",
+            &["Alice <alice@example.org>"],
+            CipherSuite::Cv25519,
+            Some(jiff::Timestamp::from_second(i64::from(START - 100)).unwrap()),
+            None,
+            None,
+            SubkeyFlags::all(),
+            true,
+            true,
+        )
+        .unwrap();
+        let base = SignedSecretKey::from_bytes(generated.secret_key.as_slice()).unwrap();
+        let target = create_key_simple("", &["Target <target@example.org>"]).unwrap();
+        let target_pub = get_pub_key(&target.secret_key).unwrap();
+
+        // Case 1: The final self-certification expired after its key lifetime
+        // already elapsed. Previously this returned None for expiry and kept
+        // can_primary_sign == true, allowing fresh signatures again.
+        let mut expired_after_key_expiry = base.clone();
+        expired_after_key_expiry.details.users[0].signatures = vec![certification_with_sig_expiry(
+            &base,
+            0,
+            START,
+            Some(LIFETIME),
+            Some(LIFETIME * 2),
+        )];
+        let secret = expired_after_key_expiry.to_bytes().unwrap();
+        let public = expired_after_key_expiry.to_public_key().to_bytes().unwrap();
+
+        let info = parse_key_bytes(&public, false).unwrap();
+        assert!(!info.can_primary_sign);
+        assert!(matches!(
+            sign_bytes_detached(&secret, b"after final cert expired", ""),
+            Err(Error::InvalidInput(_))
+        ));
+        assert!(matches!(
+            sign_bytes(&secret, b"after final cert expired", ""),
+            Err(Error::InvalidInput(_))
+        ));
+        assert!(matches!(
+            certify_key(
+                &secret,
+                target_pub.as_bytes(),
+                CertificationType::Casual,
+                None,
+                ""
+            ),
+            Err(Error::InvalidInput(_))
+        ));
+
+        // A historical signature produced while the self-certification was live
+        // still verifies against the certificate.
+        let historical_sig = {
+            let mut cfg = SignatureConfig::from_key(
+                &mut rand::rng(),
+                &expired_after_key_expiry.primary_key,
+                SignatureType::Binary,
+            )
+            .unwrap();
+            cfg.hashed_subpackets = vec![
+                Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::from_secs(
+                    START + 30,
+                )))
+                .unwrap(),
+                Subpacket::regular(SubpacketData::IssuerFingerprint(
+                    expired_after_key_expiry.primary_key.fingerprint(),
+                ))
+                .unwrap(),
+            ];
+            DetachedSignature::new(
+                cfg.sign(
+                    &expired_after_key_expiry.primary_key,
+                    &Password::empty(),
+                    b"historical doc".as_slice(),
+                )
+                .unwrap(),
+            )
+            .to_bytes()
+            .unwrap()
+        };
+        assert!(verify_bytes_detached(&public, b"historical doc", &historical_sig).unwrap());
+
+        // Owner-authorized renewal still works and restores signing capability.
+        let new_expiry =
+            jiff::Timestamp::from_second(jiff::Timestamp::now().as_second() + 86_400).unwrap();
+        let renewed = update_primary_expiry(&secret, new_expiry, "").unwrap();
+        let renewed_pub = SignedSecretKey::from_bytes(renewed.as_slice())
+            .unwrap()
+            .to_public_key()
+            .to_bytes()
+            .unwrap();
+        let renewed_info = parse_key_bytes(&renewed_pub, false).unwrap();
+        assert!(renewed_info.can_primary_sign);
+        assert_eq!(renewed_info.expiration_time, Some(new_expiry));
+        let fresh_sig = sign_bytes_detached(&renewed, b"renewed doc", "").unwrap();
+        assert!(verify_bytes_detached(&renewed_pub, b"renewed doc", fresh_sig.as_bytes()).unwrap());
+
+        // Case 2: Final self-certification without a key expiry, whose signature
+        // lifetime has expired, also lacks live certification authority.
+        let mut expired_no_key_exp = base.clone();
+        expired_no_key_exp.details.users[0].signatures = vec![certification_with_sig_expiry(
+            &base,
+            0,
+            START,
+            None,
+            Some(30),
+        )];
+        let expired_no_key_exp_sec = expired_no_key_exp.to_bytes().unwrap();
+        assert!(
+            !parse_key_bytes(&expired_no_key_exp_sec, true)
+                .unwrap()
+                .can_primary_sign
+        );
+        assert!(matches!(
+            sign_bytes_detached(&expired_no_key_exp_sec, b"expired cert", ""),
+            Err(Error::InvalidInput(_))
+        ));
+
+        // Case 3: Future-only self-certification is not yet live.
+        let now = Timestamp::now().as_secs();
+        let mut future_only = base.clone();
+        future_only.details.users[0].signatures = vec![certification(&base, 0, now + 3_600, None)];
+        let future_only_sec = future_only.to_bytes().unwrap();
+        assert!(
+            !parse_key_bytes(&future_only_sec, true)
+                .unwrap()
+                .can_primary_sign
+        );
+        assert!(matches!(
+            sign_bytes_detached(&future_only_sec, b"future cert", ""),
+            Err(Error::InvalidInput(_))
+        ));
+
+        // Case 4: A live self-certification with no key expiry still allows signing.
+        let mut live_unlimited = base.clone();
+        live_unlimited.details.users[0].signatures = vec![certification(&base, 0, START, None)];
+        let live_unlimited_sec = live_unlimited.to_bytes().unwrap();
+        let live_unlimited_pub = live_unlimited.to_public_key().to_bytes().unwrap();
+        let live_info = parse_key_bytes(&live_unlimited_pub, false).unwrap();
+        assert!(live_info.can_primary_sign);
+        assert_eq!(live_info.expiration_time, None);
+        let sig = sign_bytes_detached(&live_unlimited_sec, b"live unlimited", "").unwrap();
+        assert!(
+            verify_bytes_detached(&live_unlimited_pub, b"live unlimited", sig.as_bytes()).unwrap()
+        );
     }
 }
 
