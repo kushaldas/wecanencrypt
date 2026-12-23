@@ -249,8 +249,8 @@ enum SecretMergeSource {
     Public(Box<SignedPublicKey>),
 }
 
-/// Merge a public update into an existing public key, in place.
-fn merge_public_key(orig: &mut SignedPublicKey, update: SignedPublicKey) {
+/// Merge a public update in place. Callers must first match the primary fingerprints.
+pub(crate) fn merge_public_key(orig: &mut SignedPublicKey, update: SignedPublicKey) {
     merge_details(&mut orig.details, update.details);
     merge_public_subkeys(&mut orig.public_subkeys, update.public_subkeys);
 }
@@ -391,27 +391,26 @@ fn merge_public_subkeys(dst: &mut Vec<SignedPublicSubKey>, src: Vec<SignedPublic
     }
 }
 
-/// Checks if two signatures contain the same cryptographic signature bytes.
-///
-/// Two signature packets are considered equal if they produce the same
-/// signature bytes, even if they differ in packet framing or unhashed
-/// subpackets.
-fn signature_bytes_eq(a: &Signature, b: &Signature) -> bool {
-    if let (Some(sb1), Some(sb2)) = (a.signature(), b.signature()) {
-        sb1 == sb2
-    } else {
-        a == b
-    }
+/// Compare everything used for verification, ignoring packet framing and
+/// unhashed subpackets. The signature value alone can also appear on a
+/// damaged copy whose signed metadata no longer verifies.
+fn same_signed_content(a: &Signature, b: &Signature) -> bool {
+    let (Some(left), Some(right)) = (a.config(), b.config()) else {
+        return a == b;
+    };
+    a.signed_hash_value() == b.signed_hash_value()
+        && a.signature() == b.signature()
+        && left.typ == right.typ
+        && left.pub_alg == right.pub_alg
+        && left.hash_alg == right.hash_alg
+        && left.version_specific == right.version_specific
+        && left.hashed_subpackets == right.hashed_subpackets
 }
 
-/// Merge signatures from `updates` into `target`, deduplicating by signature bytes.
-///
-/// For signatures already present in `target` (matched by cryptographic signature
-/// bytes), any additional unhashed subpackets from the update are merged in.
-/// Entirely new signatures are appended.
+/// Keep distinct signatures and combine unhashed subpackets on duplicates.
 fn merge_signatures(target: &mut Vec<Signature>, updates: Vec<Signature>) {
     for upd in updates {
-        if let Some(existing) = target.iter_mut().find(|s| signature_bytes_eq(s, &upd)) {
+        if let Some(existing) = target.iter_mut().find(|s| same_signed_content(s, &upd)) {
             // Signature already present - merge any new unhashed subpackets
             merge_unhashed(existing, &upd);
         } else {
@@ -439,5 +438,34 @@ fn merge_unhashed(target: &mut Signature, source: &Signature) {
 
 #[cfg(test)]
 mod tests {
-    // Tests would require key fixtures
+    use super::*;
+    use pgp::packet::{Subpacket, SubpacketData};
+
+    #[test]
+    fn merge_combines_unhashed_metadata_but_preserves_distinct_digest_prefixes() {
+        let alice = crate::create_key_simple("", &["alice@example.org"]).unwrap();
+        let key = crate::internal::parse_public_key(alice.public_key.as_bytes()).unwrap();
+        let sig = &key.details.users[0].signatures[0];
+        let mut annotated = sig.clone();
+        let policy = Subpacket::regular(SubpacketData::PolicyURI(
+            "https://example.org/policy".into(),
+        ))
+        .unwrap();
+        annotated.unhashed_subpacket_push(policy).unwrap();
+
+        let mut merged = vec![sig.clone()];
+        merge_signatures(&mut merged, vec![annotated.clone()]);
+        assert_eq!(merged, [annotated]);
+
+        let mut prefix = sig.signed_hash_value().unwrap();
+        prefix[0] ^= 1;
+        let different = Signature::from_config(
+            sig.config().unwrap().clone(),
+            prefix,
+            sig.signature().unwrap().clone(),
+        )
+        .unwrap();
+        merge_signatures(&mut merged, vec![different]);
+        assert_eq!(merged.len(), 2);
+    }
 }

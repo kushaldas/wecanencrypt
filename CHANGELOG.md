@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.2] - 2026-12-23
+
+### Fixed
+
+- VKS, WKD and DANE email lookups require a matching, live, self-certified
+  User ID and preserve the complete certificate, including signed expiry
+  information on other User IDs. They reject revoked identities and revoked
+  or expired primary keys.
+- VKS rejects multiple certificates in a response and uses the selected
+  server's verified email endpoint without following redirects. WKD and
+  DANE merge copies of the same primary key before checking revocations.
+- Preserve valid key and User ID revocations when merging a copy with
+  damaged signed metadata but the same signature value.
+- Check every OPENPGPKEY record in UDP and TCP answers so later records
+  can revoke an earlier key or supply a live replacement.
+- Encode email addresses in VKS paths and WKD queries so characters such
+  as `+`, `/` and `#` reach the server intact.
+- VKS lookups accept V4 and V6 subkey fingerprints and long key IDs only
+  when the primary key signed the subkey binding. Signing subkeys must
+  also provide a valid embedded signature binding them to that primary.
+  Fingerprint and key ID lookups continue to work without User IDs.
+- Distinguish missing keys from rate limits and other HTTP errors. Enforce
+  the HTTP response limit while reading, even without a content length.
+
+### Changed
+
+- Raise the HTTP key response limit from 10 MiB to 64 MiB to accommodate
+  large ASCII-armored V6 post-quantum certificates.
+
 ## [0.19.1] - 2026-12-21
 
 ### Fixed

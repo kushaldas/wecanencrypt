@@ -3187,7 +3187,7 @@ dependencies = [
 
 [[package]]
 name = "wecanencrypt"
-version = "0.19.1"
+version = "0.19.2"
 dependencies = [
  "aes",
  "aes-kw",
@@ -3206,6 +3206,7 @@ dependencies = [
  "p256",
  "p384",
  "p521",
+ "percent-encoding",
  "pgp",
  "pretty_assertions",
  "rand",

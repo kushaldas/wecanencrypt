@@ -161,9 +161,12 @@ let merged = merge_keys(&original_key, &updated_key)?;
 ```
 
 The merge handles direct key signatures, revocation signatures, subkeys,
-user IDs, user attributes, and their associated signatures. Deduplication
-is based on cryptographic signature bytes, with unhashed subpacket merging
-for signatures that differ only in advisory data.
+user IDs, user attributes, and their associated signatures. It combines
+unhashed subpackets only when the signature value, digest prefix and signed
+metadata match. This preserves a valid revocation even when another copy
+has damaged signed metadata. See
+[ADR 0008](docs/adr/0008-preserve-revocations-during-key-merges.md)
+for the merge and lookup rules.
 
 ## Smart Card Usage
 
@@ -234,6 +237,49 @@ Nitrokey 3 firmware bundling opcard v1.7.0, the supported operations are:
 
 The firmware version reported via GET DATA (e.g. `3.4`) is the OpenPGP
 applet version from opcard, not the host firmware version.
+
+## Fetching public keys
+
+With the default `network` feature, choose the directory explicitly.
+
+```rust
+use wecanencrypt::{
+    fetch_key_by_email, fetch_key_by_email_from_keyserver, fetch_key_by_fingerprint,
+};
+
+let wkd = fetch_key_by_email("alice@example.org")?;
+let vks = fetch_key_by_email_from_keyserver("alice@example.org", None)?;
+let updated = fetch_key_by_fingerprint("A4F388BBB194925AE301F844C52B42177857DD79", None)?;
+```
+
+Passing `None` selects [keys.openpgp.org](https://keys.openpgp.org/about/api/).
+Its VKS email endpoint publishes an address only after the owner verifies it.
+A custom VKS must be trusted to enforce that policy. The response carries no
+separate proof of mailbox control. WKD relies on the email domain's publication
+policy. Neither lookup falls back to the other.
+
+Email lookups through VKS, WKD and DANE require a matching User ID with a
+current self-certification and no verified self-revocation. They exclude
+revoked or expired primary keys. The returned certificate keeps all User IDs
+and signatures because a different User ID can carry the primary key's
+expiration. Only the requested address is checked by the lookup.
+
+VKS lookups reject responses containing multiple certificates. WKD and
+DANE combine copies of the same primary fingerprint before checking
+revocations and selecting a match. DANE checks every OPENPGPKEY record
+in the DNS answer, including after a TCP retry. Compare the fingerprint
+with a trusted source before relying on a newly discovered key.
+
+For refreshes, prefer a known full fingerprint. VKS accepts V4 and V6
+fingerprints and 16-digit hexadecimal key IDs for primary keys and bound
+subkeys. If the latest verified binding grants signing use, the lookup also
+checks the subkey's embedded signature over the primary key and subkey.
+These lookups can retrieve revocations and certificates without User IDs.
+A VKS HTTP 404 returns `Error::KeyNotFound`. Other HTTP failures return
+`Error::Network` with the status. Back off after HTTP 429.
+
+WKD and VKS accept responses up to 64 MiB, including ASCII armor. Enable
+the `pqc` feature to process V6 post-quantum certificates.
 
 ## DNS DANE Key Discovery
 
@@ -331,6 +377,7 @@ cargo fmt --check
 cargo clippy --all-targets --features card-pcsc -- -D warnings
 cargo test --features card-pcsc --test '*'
 cargo test --features dane --lib
+cargo test --locked --no-default-features --features dane --test network_dane
 cargo publish --dry-run
 ```
 
