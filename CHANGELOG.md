@@ -18,6 +18,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - VKS rejects multiple certificates in a response and uses the selected
   server's verified email endpoint without following redirects. WKD and
   DANE merge copies of the same primary key before checking revocations.
+- Preserve valid key and User ID revocations when merging a copy with
+  damaged signed metadata but the same signature value.
+- Check every OPENPGPKEY record in UDP and TCP answers so later records
+  can revoke an earlier key or supply a live replacement.
 - Encode email addresses in VKS paths and WKD queries so characters such
   as `+`, `/` and `#` reach the server intact.
 - VKS lookups accept V4 and V6 subkey fingerprints and long key IDs only

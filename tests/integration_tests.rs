@@ -2117,7 +2117,7 @@ mod merge_secret_dispatch {
             .expect("K2 promoted");
 
         // Only one copy of each distinct signature - duplicates must be
-        // collapsed by merge_signatures' signature_bytes_eq dedup.
+        // collapsed by merge_signatures.
         let original_sig_count = full_sec
             .secret_subkeys
             .iter()

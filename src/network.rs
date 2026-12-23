@@ -44,26 +44,29 @@ fn public_certificates(
 
 /// A directory can supply multiple certificates. Combine all updates for
 /// each primary before checking revocations or deciding which key to return.
-fn directory_email_key(bytes: &[u8], email: &str) -> Result<Vec<u8>> {
-    let (keys, armored) = public_certificates(bytes)?;
+fn directory_email_key(bodies: impl IntoIterator<Item = Vec<u8>>, email: &str) -> Result<Vec<u8>> {
     let mut positions = std::collections::HashMap::new();
     let mut certificates = Vec::new();
-    for key in keys {
-        let key = key?;
-        let index = *positions
-            .entry(key.primary_key.fingerprint())
-            .or_insert(certificates.len());
-        if let Some(existing) = certificates.get_mut(index) {
-            crate::keyring::merge_public_key(existing, key);
-        } else {
-            certificates.push(key);
+    // Each DNS record is a separate packet stream. WKD supplies one keyring.
+    for body in bodies {
+        let (keys, armored) = public_certificates(&body)?;
+        for key in keys {
+            let key = key?;
+            let index = *positions
+                .entry(key.primary_key.fingerprint())
+                .or_insert(certificates.len());
+            if let Some((existing, _)) = certificates.get_mut(index) {
+                crate::keyring::merge_public_key(existing, key);
+            } else {
+                certificates.push((key, armored));
+            }
         }
     }
-    let key = certificates
-        .iter()
-        .find(|key| matches_email(key, email))
+    let (key, armored) = certificates
+        .into_iter()
+        .find(|(key, _)| matches_email(key, email))
         .ok_or_else(|| Error::KeyNotFound(format!("No verified User ID for {email}")))?;
-    encode_public_key(key, armored)
+    encode_public_key(&key, armored)
 }
 
 /// Check the requested binding without pruning other User IDs. On V4 keys
@@ -150,7 +153,7 @@ pub fn fetch_key_by_email(email: &str) -> Result<Vec<u8>> {
     for url in urls {
         match client.get(&url).send() {
             Ok(response) if response.status() == reqwest::StatusCode::OK => {
-                return directory_email_key(&read_response_limited(response)?, email);
+                return directory_email_key([read_response_limited(response)?], email);
             }
             Ok(response) if response.status() == reqwest::StatusCode::NOT_FOUND => {}
             Ok(response) => {
@@ -569,7 +572,7 @@ fn get_system_resolver() -> String {
 
 /// Send a DNS query over UDP, falling back to TCP if the response is truncated.
 #[cfg(feature = "dane")]
-fn dns_query(name: &str, resolver: &str) -> Result<Vec<u8>> {
+fn dns_query(name: &str, resolver: &str) -> Result<Vec<Vec<u8>>> {
     use hickory_proto::op::{Message, MessageType, OpCode, Query};
     use hickory_proto::rr::{Name, RecordType};
     use hickory_proto::serialize::binary::BinDecodable;
@@ -618,12 +621,15 @@ fn dns_query(name: &str, resolver: &str) -> Result<Vec<u8>> {
     let len = socket
         .recv(&mut buf)
         .map_err(|e| Error::Network(format!("Failed to receive DNS response: {}", e)))?;
-    let response = Message::from_bytes(&buf[..len])
+    let mut response = Message::from_bytes(&buf[..len])
         .map_err(|e| Error::Network(format!("Failed to parse DNS response: {}", e)))?;
 
     // Check if truncated - retry over TCP
     if response.truncation {
-        return dns_query_tcp(name, resolver, &wire);
+        response = dns_query_tcp(resolver_addr, &wire)?;
+        if response.truncation {
+            return Err(Error::Network("Truncated DNS response over TCP".into()));
+        }
     }
 
     // Check response code
@@ -644,31 +650,31 @@ fn dns_query(name: &str, resolver: &str) -> Result<Vec<u8>> {
         }
     }
 
-    // Extract OPENPGPKEY record data
-    for record in &response.answers {
-        if let hickory_proto::rr::RData::OPENPGPKEY(ref key) = record.data {
-            return Ok(key.public_key.to_vec());
+    let mut records = Vec::new();
+    for record in response.answers {
+        if let hickory_proto::rr::RData::OPENPGPKEY(key) = record.data {
+            records.push(key.public_key);
         }
     }
-
-    Err(Error::KeyNotFound(format!(
-        "No OPENPGPKEY record in DNS response for {}",
-        name
-    )))
+    if records.is_empty() {
+        return Err(Error::KeyNotFound(format!(
+            "No OPENPGPKEY record in DNS response for {name}"
+        )));
+    }
+    Ok(records)
 }
 
 /// TCP fallback for truncated DNS responses.
 #[cfg(feature = "dane")]
-fn dns_query_tcp(name: &str, resolver: &str, wire: &[u8]) -> Result<Vec<u8>> {
+fn dns_query_tcp(
+    resolver_addr: std::net::SocketAddr,
+    wire: &[u8],
+) -> Result<hickory_proto::op::Message> {
     use hickory_proto::op::Message;
     use hickory_proto::serialize::binary::BinDecodable;
     use std::io::{Read, Write};
     use std::net::TcpStream;
     use std::time::Duration;
-
-    let resolver_addr: std::net::SocketAddr = resolver
-        .parse()
-        .map_err(|e| Error::Network(format!("Invalid resolver address '{}': {}", resolver, e)))?;
 
     let mut stream = TcpStream::connect_timeout(&resolver_addr, Duration::from_secs(10))
         .map_err(|e| Error::Network(format!("TCP connection to DNS resolver failed: {}", e)))?;
@@ -698,25 +704,14 @@ fn dns_query_tcp(name: &str, resolver: &str, wire: &[u8]) -> Result<Vec<u8>> {
         .read_exact(&mut resp_buf)
         .map_err(|e| Error::Network(format!("Failed to read DNS response: {}", e)))?;
 
-    let response = Message::from_bytes(&resp_buf)
-        .map_err(|e| Error::Network(format!("Failed to parse DNS response: {}", e)))?;
-
-    // Extract OPENPGPKEY record data
-    for record in &response.answers {
-        if let hickory_proto::rr::RData::OPENPGPKEY(ref key) = record.data {
-            return Ok(key.public_key.to_vec());
-        }
-    }
-
-    Err(Error::KeyNotFound(format!(
-        "No OPENPGPKEY record in DNS response for {}",
-        name
-    )))
+    Message::from_bytes(&resp_buf)
+        .map_err(|e| Error::Network(format!("Failed to parse DNS response: {}", e)))
 }
 
 /// Fetch an OpenPGP key via DNS DANE OPENPGPKEY record (RFC 7929).
 ///
-/// Looks up the OPENPGPKEY DNS record (TYPE 61) for the given email address.
+/// Checks all OPENPGPKEY records (TYPE 61) in the DNS answer, merging copies
+/// of each primary key before checking revocations and selecting a match.
 /// The local part of the email is SHA-256 hashed and truncated per RFC 7929
 /// to construct the DNS query name.
 ///
@@ -761,9 +756,8 @@ pub fn fetch_key_by_email_from_dane(email: &str, dns_resolver: Option<&str>) -> 
         None => get_system_resolver(),
     };
 
-    let key_bytes = dns_query(&name, &resolver)?;
-
-    directory_email_key(&key_bytes, email)
+    let records = dns_query(&name, &resolver)?;
+    directory_email_key(records, email)
 }
 
 #[cfg(test)]
@@ -799,7 +793,7 @@ mod tests {
                 .public_key,
         );
         let multiple = [&other[..], &original[..], &original[..]].concat();
-        assert_eq!(directory_email_key(&multiple, email).unwrap(), original);
+        assert_eq!(directory_email_key([multiple], email).unwrap(), original);
         for revoked in [
             revoke_uid(&alice.secret_key, email, "").unwrap(),
             revoke_key(&alice.secret_key, "").unwrap(),
@@ -810,7 +804,62 @@ mod tests {
                 [&update[..], &other[..], &original[..]].concat(),
             ] {
                 assert!(matches!(
-                    directory_email_key(&data, email),
+                    directory_email_key([data], email),
+                    Err(Error::KeyNotFound(_))
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn directory_keeps_valid_revocations_with_the_same_signature_value() {
+        use crate::{create_key_simple, get_pub_key, revoke_key, revoke_uid};
+        use pgp::packet::{Signature, SignatureType, Subpacket, SubpacketData};
+
+        let email = "alice@example.org";
+        let alice = create_key_simple("", &[email]).unwrap();
+        for revoked in [
+            revoke_uid(&alice.secret_key, email, "").unwrap(),
+            revoke_key(&alice.secret_key, "").unwrap(),
+        ] {
+            let public = get_pub_key(&revoked).unwrap();
+            let mut key = SignedPublicKey::from_reader_single(public.as_bytes())
+                .unwrap()
+                .0;
+            let valid = key.to_bytes().unwrap();
+            let details = &mut key.details;
+            let sig = details
+                .revocation_signatures
+                .iter_mut()
+                .chain(&mut details.users[0].signatures)
+                .find(|s| {
+                    matches!(
+                        s.typ(),
+                        Some(SignatureType::KeyRevocation | SignatureType::CertRevocation)
+                    )
+                })
+                .unwrap();
+
+            // Change the signed creation time but keep the original signature value.
+            let mut config = sig.config().unwrap().clone();
+            config.hashed_subpackets[0] = Subpacket::regular(SubpacketData::SignatureCreationTime(
+                Timestamp::from_secs(1),
+            ))
+            .unwrap();
+            *sig = Signature::from_config(
+                config,
+                sig.signed_hash_value().unwrap(),
+                sig.signature().unwrap().clone(),
+            )
+            .unwrap();
+            let invalid = key.to_bytes().unwrap();
+            assert!(directory_email_key([invalid.clone()], email).is_ok());
+            for data in [
+                [invalid.as_slice(), valid.as_slice()].concat(),
+                [valid.as_slice(), invalid.as_slice()].concat(),
+            ] {
+                assert!(matches!(
+                    directory_email_key([data], email),
                     Err(Error::KeyNotFound(_))
                 ));
             }

@@ -161,9 +161,12 @@ let merged = merge_keys(&original_key, &updated_key)?;
 ```
 
 The merge handles direct key signatures, revocation signatures, subkeys,
-user IDs, user attributes, and their associated signatures. Deduplication
-is based on cryptographic signature bytes, with unhashed subpacket merging
-for signatures that differ only in advisory data.
+user IDs, user attributes, and their associated signatures. It combines
+unhashed subpackets only when the signature value, digest prefix and signed
+metadata match. This preserves a valid revocation even when another copy
+has damaged signed metadata. See
+[ADR 0008](docs/adr/0008-preserve-revocations-during-key-merges.md)
+for the merge and lookup rules.
 
 ## Smart Card Usage
 
@@ -262,9 +265,10 @@ and signatures because a different User ID can carry the primary key's
 expiration. Only the requested address is checked by the lookup.
 
 VKS lookups reject responses containing multiple certificates. WKD and
-DANE combine copies of the same primary fingerprint in a keyring before
-checking revocations and selecting a match. Compare the fingerprint with
-a trusted source before relying on a newly discovered key.
+DANE combine copies of the same primary fingerprint before checking
+revocations and selecting a match. DANE checks every OPENPGPKEY record
+in the DNS answer, including after a TCP retry. Compare the fingerprint
+with a trusted source before relying on a newly discovered key.
 
 For refreshes, prefer a known full fingerprint. VKS accepts V4 and V6
 fingerprints and 16-digit hexadecimal key IDs for primary keys and bound
