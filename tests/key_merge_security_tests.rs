@@ -1,0 +1,987 @@
+//! Security regression tests for hardened OpenPGP key merging (ADR 0009).
+//!
+//! Covers KM-1 through KM-7:
+//! - KM-1: public + secret binding verification and stub-only upgrade refusal
+//! - KM-2: cryptographic verification of incoming public subkeys, UIDs,
+//!   direct-key signatures, and revocations across all merge branches
+//! - KM-3: unhashed subpacket allowlisting, append-only merging, and
+//!   back-signature shadowing defense in both merge orders
+//! - KM-4: per-signature subkey filtering (single forged signature does not
+//!   drop a valid secret subkey; revocation-only subkey is not admitted;
+//!   RFC 9980 §7.2 PQC binding hash enforcement)
+//! - KM-5: resource caps with uncapped verified revocation preservation
+//! - KM-6: component canonicalization and GNU dummy secret stub upgrades
+
+use std::io::Cursor;
+
+use pgp::bytes::Bytes;
+use pgp::composed::{
+    Deserializable, SignedPublicKey, SignedPublicSubKey, SignedSecretKey, SignedSecretSubKey,
+};
+use pgp::crypto::sym::SymmetricKeyAlgorithm;
+use pgp::packet::{
+    KeyFlags, SecretKey, SecretSubkey, Signature, SignatureConfig, SignatureType, Subpacket,
+    SubpacketData, UserId,
+};
+use pgp::ser::Serialize;
+use pgp::types::{
+    EncryptedSecretParams, KeyDetails, KeyVersion, PacketHeaderVersion, Password, S2kParams,
+    SecretParams, SignedUser, StringToKey, Tag, Timestamp,
+};
+use wecanencrypt::{
+    certify_key, create_key_simple, get_pub_key, merge_keys, parse_key_bytes, revoke_key,
+    revoke_uid, update_subkeys_expiry, CertificationType,
+};
+
+const PW: &str = "merge-security-test-pw";
+
+fn parse_pub(data: &[u8]) -> SignedPublicKey {
+    SignedPublicKey::from_armor_single(Cursor::new(data))
+        .map(|(k, _)| k)
+        .or_else(|_| SignedPublicKey::from_bytes(Cursor::new(data)))
+        .expect("parse public key")
+}
+
+fn parse_sec(data: &[u8]) -> SignedSecretKey {
+    SignedSecretKey::from_armor_single(Cursor::new(data))
+        .map(|(k, _)| k)
+        .or_else(|_| SignedSecretKey::from_bytes(Cursor::new(data)))
+        .expect("parse secret key")
+}
+
+fn fp_hex(fp: &pgp::types::Fingerprint) -> String {
+    hex::encode_upper(fp.as_bytes())
+}
+
+fn gnu_dummy_s2k_params() -> SecretParams {
+    // Wire-accurate GnuPG GNU-dummy S2K (usage 254, cipher 0/Plaintext,
+    // S2K type 101, hash byte 0x00, "GNU", mode 0x01 = gnu-dummy).
+    SecretParams::Encrypted(EncryptedSecretParams::new(
+        Bytes::new(),
+        S2kParams::Cfb {
+            sym_alg: SymmetricKeyAlgorithm::Plaintext,
+            s2k: StringToKey::Private {
+                typ: 101,
+                unknown: Bytes::from_static(b"\x00GNU\x01"),
+            },
+            iv: Bytes::new(),
+        },
+    ))
+}
+
+fn empty_encrypted_secret_params() -> SecretParams {
+    SecretParams::Encrypted(EncryptedSecretParams::new(
+        Bytes::new(),
+        S2kParams::Cfb {
+            sym_alg: SymmetricKeyAlgorithm::AES256,
+            s2k: StringToKey::new_default(&mut rand::rng()),
+            iv: Bytes::from_static(&[0u8; 16]),
+        },
+    ))
+}
+
+fn make_stub_primary(primary: &SecretKey) -> SecretKey {
+    SecretKey::new(primary.public_key().clone(), gnu_dummy_s2k_params()).unwrap()
+}
+
+fn make_stub_subkey(subkey: &SecretSubkey) -> SecretSubkey {
+    SecretSubkey::new(subkey.public_key().clone(), gnu_dummy_s2k_params()).unwrap()
+}
+
+fn sign_subkey_revocation(
+    primary: &SecretKey,
+    subkey_pub: &pgp::packet::PublicSubkey,
+    pw: &str,
+) -> Signature {
+    let mut cfg =
+        SignatureConfig::from_key(&mut rand::rng(), primary, SignatureType::SubkeyRevocation)
+            .unwrap();
+    cfg.hashed_subpackets = vec![
+        Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap(),
+        Subpacket::regular(SubpacketData::IssuerFingerprint(primary.fingerprint())).unwrap(),
+    ];
+    cfg.sign_subkey_binding(
+        primary,
+        primary.public_key(),
+        &Password::from(pw),
+        subkey_pub,
+    )
+    .unwrap()
+}
+
+fn sign_uid_cert(
+    signer: &SecretKey,
+    target_primary: &pgp::packet::PublicKey,
+    uid: &UserId,
+    pw: &str,
+) -> Signature {
+    let mut cfg =
+        SignatureConfig::from_key(&mut rand::rng(), signer, SignatureType::CertPositive).unwrap();
+    cfg.hashed_subpackets = vec![
+        Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap(),
+        Subpacket::regular(SubpacketData::IssuerFingerprint(signer.fingerprint())).unwrap(),
+    ];
+    if signer.version() <= KeyVersion::V4 {
+        cfg.unhashed_subpackets =
+            vec![Subpacket::regular(SubpacketData::IssuerKeyId(signer.legacy_key_id())).unwrap()];
+    }
+    cfg.sign_certification_third_party(
+        signer,
+        &Password::from(pw),
+        target_primary,
+        Tag::UserId,
+        uid,
+    )
+    .unwrap()
+}
+
+// ---------------------------------------------------------------------------
+// KM-1: Public + Secret upgrade verification and stub-only refusal
+// ---------------------------------------------------------------------------
+
+#[test]
+fn km1_public_plus_secret_drops_unverified_secret_and_public_subkeys() {
+    let alice = create_key_simple(PW, &["Alice <alice@example.org>"]).unwrap();
+    let mallory = create_key_simple(PW, &["Mallory <mallory@example.org>"]).unwrap();
+
+    let alice_sec = parse_sec(&alice.secret_key);
+    let mallory_sec = parse_sec(&mallory.secret_key);
+    let evil_sec_subkey = mallory_sec.secret_subkeys[0].clone();
+    let evil_pub_subkey = mallory_sec.secret_subkeys[1].signed_public_key();
+    let evil_sec_fp = evil_sec_subkey.key.fingerprint();
+    let evil_pub_fp = evil_pub_subkey.key.fingerprint();
+
+    // Crafted TSK claiming Alice's primary plus Mallory's secret and public subkeys.
+    let mut crafted_sec_subkeys = alice_sec.secret_subkeys.clone();
+    crafted_sec_subkeys.push(evil_sec_subkey);
+    let crafted = SignedSecretKey::new(
+        alice_sec.primary_key.clone(),
+        alice_sec.details.clone(),
+        vec![evil_pub_subkey],
+        crafted_sec_subkeys,
+    );
+    let crafted_bytes = crafted.to_bytes().unwrap();
+
+    // (false, true) branch: Alice's public key merged with crafted TSK.
+    let merged = merge_keys(alice.public_key.as_bytes(), &crafted_bytes).unwrap();
+    let merged_sec = parse_sec(&merged);
+
+    assert!(
+        !merged_sec
+            .secret_subkeys
+            .iter()
+            .any(|sk| sk.key.fingerprint() == evil_sec_fp),
+        "KM-1: unverified secret subkey must be dropped in (false, true) merge"
+    );
+    assert!(
+        !merged_sec
+            .public_subkeys
+            .iter()
+            .any(|sk| sk.key.fingerprint() == evil_pub_fp),
+        "KM-1/KM-2: unverified Tag-14 public subkey in TSK must be dropped"
+    );
+    assert_eq!(
+        merged_sec.secret_subkeys.len(),
+        alice_sec.secret_subkeys.len(),
+        "legitimate secret subkeys must survive (false, true) upgrade"
+    );
+}
+
+#[test]
+fn km1_public_plus_stub_only_tsk_refuses_secret_upgrade() {
+    let alice = create_key_simple(PW, &["Alice <alice@example.org>"]).unwrap();
+    let alice_sec = parse_sec(&alice.secret_key);
+
+    // Case 1: GNU dummy stub primary + GNU dummy stub subkeys (zero real secret material).
+    let stub_only = SignedSecretKey::new(
+        make_stub_primary(&alice_sec.primary_key),
+        alice_sec.details.clone(),
+        Vec::new(),
+        alice_sec
+            .secret_subkeys
+            .iter()
+            .map(|sk| SignedSecretSubKey::new(make_stub_subkey(&sk.key), sk.signatures.clone()))
+            .collect(),
+    );
+    let stub_bytes = stub_only.to_bytes().unwrap();
+
+    let merged_stub = merge_keys(alice.public_key.as_bytes(), &stub_bytes).unwrap();
+    let info_stub = parse_key_bytes(&merged_stub, true).unwrap();
+    assert!(
+        !info_stub.is_secret,
+        "KM-1: stub-only TSK with zero usable secret material must not flip public key to secret"
+    );
+
+    // Case 2: Empty encrypted payload on primary and no secret subkeys.
+    let empty_enc_primary = SecretKey::new(
+        alice_sec.primary_key.public_key().clone(),
+        empty_encrypted_secret_params(),
+    )
+    .unwrap();
+    let empty_shell = SignedSecretKey::new(
+        empty_enc_primary,
+        alice_sec.details.clone(),
+        alice_sec.to_public_key().public_subkeys,
+        Vec::new(),
+    );
+    let empty_bytes = empty_shell.to_bytes().unwrap();
+
+    let merged_empty = merge_keys(alice.public_key.as_bytes(), &empty_bytes).unwrap();
+    let info_empty = parse_key_bytes(&merged_empty, true).unwrap();
+    assert!(
+        !info_empty.is_secret,
+        "KM-1: empty-encrypted TSK shell must not flip public key to secret"
+    );
+
+    // Case 3: Legitimate offline-primary backup (GNU dummy primary + REAL verified secret subkeys)
+    // MUST still upgrade to secret.
+    let offline_primary = SignedSecretKey::new(
+        make_stub_primary(&alice_sec.primary_key),
+        alice_sec.details.clone(),
+        Vec::new(),
+        alice_sec.secret_subkeys.clone(),
+    );
+    let offline_bytes = offline_primary.to_bytes().unwrap();
+    let merged_offline = merge_keys(alice.public_key.as_bytes(), &offline_bytes).unwrap();
+    let info_offline = parse_key_bytes(&merged_offline, true).unwrap();
+    assert!(
+        info_offline.is_secret,
+        "legitimate offline-primary TSK with real secret subkeys must upgrade to secret"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// KM-2: Cryptographic verification across public & secret merges
+// ---------------------------------------------------------------------------
+
+#[test]
+fn km2_public_merge_drops_forged_subkey_uid_direct_and_revocations_but_keeps_third_party_cert() {
+    let alice = create_key_simple(PW, &["Alice <alice@example.org>"]).unwrap();
+    let mallory = create_key_simple(PW, &["Mallory <mallory@example.org>"]).unwrap();
+    let carol = create_key_simple(PW, &["Carol <carol@example.org>"]).unwrap();
+
+    let alice_pub = parse_pub(alice.public_key.as_bytes());
+    let mallory_sec = parse_sec(&mallory.secret_key);
+    let mallory_pub = parse_pub(mallory.public_key.as_bytes());
+
+    // Start with a legitimate third-party certification from Carol on Alice's UID.
+    let carol_certified = certify_key(
+        &carol.secret_key,
+        alice.public_key.as_bytes(),
+        CertificationType::Positive,
+        None,
+        PW,
+    )
+    .unwrap();
+    let mut poisoned = parse_pub(&carol_certified);
+
+    // 1. Inject forged UID signed by Mallory.
+    let fake_uid = UserId::from_str(PacketHeaderVersion::New, "CEO <ceo@corp.example>").unwrap();
+    let fake_uid_sig = sign_uid_cert(
+        &mallory_sec.primary_key,
+        &alice_pub.primary_key,
+        &fake_uid,
+        PW,
+    );
+    poisoned
+        .details
+        .users
+        .push(SignedUser::new(fake_uid, vec![fake_uid_sig]));
+
+    // 2. Inject forged KeyRevocation signed by Mallory.
+    let mallory_revoked = revoke_key(&mallory.secret_key, PW).unwrap();
+    let mallory_rev_sig = parse_sec(&mallory_revoked).details.revocation_signatures[0].clone();
+    poisoned.details.revocation_signatures.push(mallory_rev_sig);
+
+    // 3. Inject forged direct-key signature (0x1F) signed by Mallory.
+    let mut direct_cfg = SignatureConfig::from_key(
+        &mut rand::rng(),
+        &mallory_sec.primary_key,
+        SignatureType::Key,
+    )
+    .unwrap();
+    direct_cfg.hashed_subpackets = vec![
+        Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap(),
+        Subpacket::regular(SubpacketData::IssuerFingerprint(
+            mallory_sec.primary_key.fingerprint(),
+        ))
+        .unwrap(),
+    ];
+    let forged_direct = direct_cfg
+        .sign_key(
+            &mallory_sec.primary_key,
+            &Password::from(PW),
+            &alice_pub.primary_key,
+        )
+        .unwrap();
+    poisoned.details.direct_signatures.push(forged_direct);
+
+    // 4. Inject forged CertRevocation onto Alice's real UID.
+    let mallory_uid_rev =
+        revoke_uid(&mallory.secret_key, "Mallory <mallory@example.org>", PW).unwrap();
+    let forged_cert_rev = parse_sec(&mallory_uid_rev).details.users[0]
+        .signatures
+        .iter()
+        .find(|s| s.typ() == Some(SignatureType::CertRevocation))
+        .unwrap()
+        .clone();
+    poisoned.details.users[0].signatures.push(forged_cert_rev);
+
+    // 5. Inject forged public subkey (Mallory's subkey) and forged SubkeyRevocation on Alice's subkey.
+    let evil_subkey = mallory_pub.public_subkeys[0].clone();
+    let evil_subkey_fp = evil_subkey.key.fingerprint();
+    poisoned.public_subkeys.push(evil_subkey);
+    let forged_sk_rev = sign_subkey_revocation(
+        &mallory_sec.primary_key,
+        &alice_pub.public_subkeys[0].key,
+        PW,
+    );
+    poisoned.public_subkeys[0].signatures.push(forged_sk_rev);
+
+    let poisoned_bytes = poisoned.to_bytes().unwrap();
+
+    // Test both pub+pub and sec+pub.
+    for (label, merged_bytes) in [
+        (
+            "pub+pub",
+            merge_keys(alice.public_key.as_bytes(), &poisoned_bytes).unwrap(),
+        ),
+        (
+            "sec+pub",
+            merge_keys(&alice.secret_key, &poisoned_bytes).unwrap(),
+        ),
+    ] {
+        let merged_pub = if label == "pub+pub" {
+            parse_pub(&merged_bytes)
+        } else {
+            parse_sec(&merged_bytes).to_public_key()
+        };
+
+        assert_eq!(
+            merged_pub.details.users.len(),
+            1,
+            "{label}: forged UID must be dropped"
+        );
+        assert!(
+            merged_pub.details.revocation_signatures.is_empty(),
+            "{label}: forged KeyRevocation must be dropped"
+        );
+        assert_eq!(
+            merged_pub.details.direct_signatures.len(),
+            alice_pub.details.direct_signatures.len(),
+            "{label}: forged direct-key signature must be dropped"
+        );
+        assert!(
+            !merged_pub.details.users[0]
+                .signatures
+                .iter()
+                .any(|s| s.typ() == Some(SignatureType::CertRevocation)),
+            "{label}: forged CertRevocation must be dropped"
+        );
+        assert!(
+            !merged_pub
+                .public_subkeys
+                .iter()
+                .any(|sk| sk.key.fingerprint() == evil_subkey_fp),
+            "{label}: forged public subkey must be dropped"
+        );
+        assert!(
+            !merged_pub.public_subkeys.iter().any(|sk| {
+                sk.signatures
+                    .iter()
+                    .any(|s| s.typ() == Some(SignatureType::SubkeyRevocation))
+            }),
+            "{label}: forged SubkeyRevocation must be dropped"
+        );
+
+        // Carol's legitimate third-party certification MUST still be preserved!
+        let info = parse_key_bytes(&merged_bytes, true).unwrap();
+        assert_eq!(
+            info.user_ids[0].certifications.len(),
+            1,
+            "{label}: legitimate third-party certification from Carol must be preserved"
+        );
+    }
+}
+
+#[test]
+fn km2_signing_subkey_without_valid_backsig_is_rejected_on_merge() {
+    let alice = create_key_simple(PW, &["Alice <alice@example.org>"]).unwrap();
+    let mallory = create_key_simple(PW, &["Mallory <mallory@example.org>"]).unwrap();
+
+    let alice_sec = parse_sec(&alice.secret_key);
+    let mallory_sec = parse_sec(&mallory.secret_key);
+
+    // Alice signs a SubkeyBinding with KeyFlags::sign over Mallory's signing subkey
+    // WITHOUT an EmbeddedSignature back-signature from Mallory's subkey.
+    let target_subkey = &mallory_sec.secret_subkeys[1].key;
+    let mut flags = KeyFlags::default();
+    flags.set_sign(true);
+    let mut cfg = SignatureConfig::from_key(
+        &mut rand::rng(),
+        &alice_sec.primary_key,
+        SignatureType::SubkeyBinding,
+    )
+    .unwrap();
+    cfg.hashed_subpackets = vec![
+        Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap(),
+        Subpacket::regular(SubpacketData::IssuerFingerprint(
+            alice_sec.primary_key.fingerprint(),
+        ))
+        .unwrap(),
+        Subpacket::regular(SubpacketData::KeyFlags(flags)).unwrap(),
+    ];
+    let binding_without_backsig = cfg
+        .sign_subkey_binding(
+            &alice_sec.primary_key,
+            alice_sec.primary_key.public_key(),
+            &Password::from(PW),
+            target_subkey.public_key(),
+        )
+        .unwrap();
+
+    let mut update_pub = alice_sec.to_public_key();
+    update_pub.public_subkeys.push(SignedPublicSubKey::new(
+        target_subkey.public_key().clone(),
+        vec![binding_without_backsig],
+    ));
+    let update_bytes = update_pub.to_bytes().unwrap();
+
+    let merged = merge_keys(alice.public_key.as_bytes(), &update_bytes).unwrap();
+    let merged_pub = parse_pub(&merged);
+    assert!(
+        !merged_pub
+            .public_subkeys
+            .iter()
+            .any(|sk| sk.key.fingerprint() == target_subkey.fingerprint()),
+        "KM-2: signing subkey bound without a valid back-signature must be dropped on merge"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// KM-3: Unhashed subpacket poisoning & back-signature shadowing
+// ---------------------------------------------------------------------------
+
+#[test]
+fn km3_unhashed_backsig_shadowing_defeated_in_both_merge_orders() {
+    let alice = create_key_simple(PW, &["Alice <alice@example.org>"]).unwrap();
+    let mallory = create_key_simple(PW, &["Mallory <mallory@example.org>"]).unwrap();
+
+    let mut alice_sec = parse_sec(&alice.secret_key);
+    let mallory_sec = parse_sec(&mallory.secret_key);
+
+    // Locate Alice's signing subkey and produce a binding whose valid backsig
+    // lives in `unhashed_subpackets` (allowed by RFC 4880 §5.2.3.26 and used by GnuPG).
+    let sign_idx = alice_sec
+        .secret_subkeys
+        .iter()
+        .position(|sk| sk.signatures.iter().any(|s| s.key_flags().sign()))
+        .expect("alice has signing subkey");
+    let sign_sk = &alice_sec.secret_subkeys[sign_idx];
+    let sign_fp_hex = fp_hex(&sign_sk.key.fingerprint());
+
+    let valid_backsig = sign_sk
+        .key
+        .sign_primary_key_binding(
+            &mut rand::rng(),
+            alice_sec.primary_key.public_key(),
+            &Password::from(PW),
+        )
+        .unwrap();
+    let mallory_sign_sk = mallory_sec
+        .secret_subkeys
+        .iter()
+        .find(|sk| sk.signatures.iter().any(|s| s.key_flags().sign()))
+        .expect("mallory has signing subkey");
+    let bogus_backsig = mallory_sign_sk
+        .key
+        .sign_primary_key_binding(
+            &mut rand::rng(),
+            mallory_sec.primary_key.public_key(),
+            &Password::from(PW),
+        )
+        .unwrap();
+
+    let mut flags = KeyFlags::default();
+    flags.set_sign(true);
+    let mut cfg = SignatureConfig::from_key(
+        &mut rand::rng(),
+        &alice_sec.primary_key,
+        SignatureType::SubkeyBinding,
+    )
+    .unwrap();
+    cfg.hashed_subpackets = vec![
+        Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap(),
+        Subpacket::regular(SubpacketData::IssuerFingerprint(
+            alice_sec.primary_key.fingerprint(),
+        ))
+        .unwrap(),
+        Subpacket::regular(SubpacketData::KeyFlags(flags)).unwrap(),
+    ];
+    cfg.unhashed_subpackets = vec![
+        Subpacket::regular(SubpacketData::IssuerKeyId(
+            alice_sec.primary_key.legacy_key_id(),
+        ))
+        .unwrap(),
+        Subpacket::regular(SubpacketData::EmbeddedSignature(Box::new(
+            valid_backsig.clone(),
+        )))
+        .unwrap(),
+    ];
+    let valid_binding = cfg
+        .sign_subkey_binding(
+            &alice_sec.primary_key,
+            alice_sec.primary_key.public_key(),
+            &Password::from(PW),
+            sign_sk.key.public_key(),
+        )
+        .unwrap();
+
+    // Attacker copy: identical hashed content & signature value, but with a
+    // bogus EmbeddedSignature inserted at index 0 of unhashed_subpackets.
+    let mut poisoned_binding = valid_binding.clone();
+    poisoned_binding
+        .unhashed_subpacket_insert(
+            0,
+            Subpacket::regular(SubpacketData::EmbeddedSignature(Box::new(bogus_backsig))).unwrap(),
+        )
+        .unwrap();
+
+    alice_sec.secret_subkeys[sign_idx].signatures = vec![valid_binding];
+    let valid_sec_bytes = alice_sec.to_bytes().unwrap();
+
+    let mut poisoned_sec = alice_sec.clone();
+    poisoned_sec.secret_subkeys[sign_idx].signatures = vec![poisoned_binding];
+    let poisoned_pub_bytes = poisoned_sec.to_public_key().to_bytes().unwrap();
+    let poisoned_sec_bytes = poisoned_sec.to_bytes().unwrap();
+
+    // Order 1: valid secret base + poisoned public update.
+    let merged_1 = merge_keys(&valid_sec_bytes, &poisoned_pub_bytes).unwrap();
+    // Order 2: poisoned secret base + valid public update.
+    let merged_2 = merge_keys(
+        &poisoned_sec_bytes,
+        get_pub_key(&valid_sec_bytes).unwrap().as_bytes(),
+    )
+    .unwrap();
+
+    let future = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(24 * 365);
+    for (label, merged) in [("valid+poisoned", merged_1), ("poisoned+valid", merged_2)] {
+        let sec = parse_sec(&merged);
+        let sk = &sec.secret_subkeys[sign_idx];
+        assert!(
+            sk.verify_bindings(sec.primary_key.public_key()).is_ok(),
+            "KM-3 ({label}): verify_bindings must succeed without bogus backsig shadowing"
+        );
+        // Subkey renewal calls `binding.embedded_signature()?.verify_primary_key_binding(...)`.
+        assert!(
+            update_subkeys_expiry(&merged, &[&sign_fp_hex], future, PW).is_ok(),
+            "KM-3 ({label}): subkey renewal must not be broken by bogus unhashed backsig"
+        );
+    }
+}
+
+#[test]
+fn km3_unhashed_merge_blocks_spoofed_issuers_and_security_subpackets_and_appends_safely() {
+    let alice = create_key_simple(PW, &["Alice <alice@example.org>"]).unwrap();
+    let mallory = create_key_simple(PW, &["Mallory <mallory@example.org>"]).unwrap();
+
+    let alice_pub = parse_pub(alice.public_key.as_bytes());
+    let mallory_pub = parse_pub(mallory.public_key.as_bytes());
+
+    let mut update_pub = alice_pub.clone();
+    let sig = &mut update_pub.details.users[0].signatures[0];
+
+    // Duplicate the existing IssuerKeyId twice so a valid trailing PolicyURI
+    // sits at index > target.len() (previously silently dropped by positional insert!).
+    let existing_kid = Subpacket::regular(SubpacketData::IssuerKeyId(
+        alice_pub.primary_key.legacy_key_id(),
+    ))
+    .unwrap();
+    sig.unhashed_subpacket_push(existing_kid.clone()).unwrap();
+    sig.unhashed_subpacket_push(existing_kid).unwrap();
+
+    // Inject spoofed issuer fingerprint (Mallory's), spoofed KeyFlags, and IsPrimary
+    // into unhashed_subpackets, followed by a legitimate PolicyURI.
+    sig.unhashed_subpacket_push(
+        Subpacket::regular(SubpacketData::IssuerFingerprint(
+            mallory_pub.primary_key.fingerprint(),
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut all_flags = KeyFlags::default();
+    all_flags.set_sign(true);
+    sig.unhashed_subpacket_push(Subpacket::regular(SubpacketData::KeyFlags(all_flags)).unwrap())
+        .unwrap();
+    sig.unhashed_subpacket_push(Subpacket::regular(SubpacketData::IsPrimary(true)).unwrap())
+        .unwrap();
+    let policy = Subpacket::regular(SubpacketData::PolicyURI(
+        "https://example.org/policy".into(),
+    ))
+    .unwrap();
+    sig.unhashed_subpacket_push(policy.clone()).unwrap();
+
+    let merged = merge_keys(alice.public_key.as_bytes(), &update_pub.to_bytes().unwrap()).unwrap();
+    let merged_pub = parse_pub(&merged);
+    let merged_sig = &merged_pub.details.users[0].signatures[0];
+    let unhashed = &merged_sig.config().unwrap().unhashed_subpackets;
+
+    assert!(
+        unhashed.contains(&policy),
+        "KM-3: legitimate PolicyURI at high source index must be appended, not silently dropped"
+    );
+    assert!(
+        !unhashed
+            .iter()
+            .any(|sp| matches!(sp.data, SubpacketData::IssuerFingerprint(_))),
+        "KM-3: spoofed unhashed IssuerFingerprint must be rejected"
+    );
+    assert!(
+        !unhashed.iter().any(|sp| matches!(
+            sp.data,
+            SubpacketData::KeyFlags(_) | SubpacketData::IsPrimary(_)
+        )),
+        "KM-3: security-critical subpackets must not be injected into unhashed area"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// KM-4: Per-signature subkey filtering (not all-or-nothing)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn km4_extra_forged_signature_does_not_drop_valid_incoming_secret_subkey() {
+    let alice = create_key_simple(PW, &["Alice <alice@example.org>"]).unwrap();
+    let mallory = create_key_simple(PW, &["Mallory <mallory@example.org>"]).unwrap();
+
+    let alice_sec = parse_sec(&alice.secret_key);
+    let mallory_sec = parse_sec(&mallory.secret_key);
+    let target_sk = alice_sec.secret_subkeys[1].clone();
+    let target_fp = target_sk.key.fingerprint();
+
+    // Base key is missing `target_sk`.
+    let base = SignedSecretKey::new(
+        alice_sec.primary_key.clone(),
+        alice_sec.details.clone(),
+        alice_sec.public_subkeys.clone(),
+        vec![alice_sec.secret_subkeys[0].clone()],
+    );
+
+    // Update carries `target_sk` with its genuine binding PLUS a forged revocation
+    // signed by Mallory (which previously caused `verify_bindings` to fail and drop
+    // the entire legitimate subkey!).
+    let mut noisy_sk = target_sk;
+    let forged_rev =
+        sign_subkey_revocation(&mallory_sec.primary_key, noisy_sk.key.public_key(), PW);
+    noisy_sk.signatures.push(forged_rev);
+
+    let update = SignedSecretKey::new(
+        alice_sec.primary_key.clone(),
+        alice_sec.details.clone(),
+        alice_sec.public_subkeys.clone(),
+        vec![alice_sec.secret_subkeys[0].clone(), noisy_sk],
+    );
+
+    let merged = merge_keys(&base.to_bytes().unwrap(), &update.to_bytes().unwrap()).unwrap();
+    let merged_sec = parse_sec(&merged);
+
+    let absorbed = merged_sec
+        .secret_subkeys
+        .iter()
+        .find(|sk| sk.key.fingerprint() == target_fp)
+        .expect("KM-4: valid secret subkey must survive despite an extra forged signature");
+    assert!(
+        !absorbed
+            .signatures
+            .iter()
+            .any(|s| s.typ() == Some(SignatureType::SubkeyRevocation)),
+        "KM-4: forged SubkeyRevocation must be stripped during absorption"
+    );
+}
+
+#[test]
+fn km4_revocation_only_new_subkey_without_binding_is_not_admitted() {
+    let alice = create_key_simple(PW, &["Alice <alice@example.org>"]).unwrap();
+    let alice_sec = parse_sec(&alice.secret_key);
+    let target_sk = alice_sec.secret_subkeys[1].clone();
+    let target_fp = target_sk.key.fingerprint();
+
+    let base = SignedSecretKey::new(
+        alice_sec.primary_key.clone(),
+        alice_sec.details.clone(),
+        alice_sec.public_subkeys.clone(),
+        vec![alice_sec.secret_subkeys[0].clone()],
+    );
+
+    // Subkey carries ONLY a verified SubkeyRevocation and zero SubkeyBindings.
+    let rev_only = SignedSecretSubKey::new(
+        target_sk.key.clone(),
+        vec![sign_subkey_revocation(
+            &alice_sec.primary_key,
+            target_sk.key.public_key(),
+            PW,
+        )],
+    );
+    let update = SignedSecretKey::new(
+        alice_sec.primary_key.clone(),
+        alice_sec.details.clone(),
+        alice_sec.public_subkeys.clone(),
+        vec![alice_sec.secret_subkeys[0].clone(), rev_only],
+    );
+
+    let merged = merge_keys(&base.to_bytes().unwrap(), &update.to_bytes().unwrap()).unwrap();
+    let merged_sec = parse_sec(&merged);
+    assert!(
+        !merged_sec
+            .secret_subkeys
+            .iter()
+            .any(|sk| sk.key.fingerprint() == target_fp),
+        "KM-4: new secret subkey with only a revocation and no binding must not be admitted"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// KM-5: Resource caps & uncapped verified revocations
+// ---------------------------------------------------------------------------
+
+#[test]
+fn km5_unhashed_subpacket_flood_is_capped() {
+    let alice = create_key_simple(PW, &["Alice <alice@example.org>"]).unwrap();
+    let mut flooded = parse_pub(alice.public_key.as_bytes());
+    let sig = &mut flooded.details.users[0].signatures[0];
+    for i in 0..80 {
+        sig.unhashed_subpacket_push(
+            Subpacket::regular(SubpacketData::PolicyURI(format!("https://example.org/{i}")))
+                .unwrap(),
+        )
+        .unwrap();
+    }
+
+    let merged = merge_keys(alice.public_key.as_bytes(), &flooded.to_bytes().unwrap()).unwrap();
+    let merged_pub = parse_pub(&merged);
+    let count = merged_pub.details.users[0].signatures[0]
+        .config()
+        .unwrap()
+        .unhashed_subpackets
+        .len();
+    assert!(
+        count <= 32,
+        "KM-5: unhashed subpackets must be capped at 32, got {count}"
+    );
+}
+
+#[test]
+fn km5_verified_uid_revocation_survives_third_party_cert_cap() {
+    let alice = create_key_simple(PW, &["Alice <alice@example.org>"]).unwrap();
+    let carol = create_key_simple(PW, &["Carol <carol@example.org>"]).unwrap();
+
+    let alice_pub = parse_pub(alice.public_key.as_bytes());
+    let carol_sec = parse_sec(&carol.secret_key);
+    let uid = &alice_pub.details.users[0].id;
+
+    // Build an update carrying 600 distinct third-party certifications from Carol
+    // (exceeding MAX_THIRD_PARTY_CERTS_PER_COMPONENT = 512) PLUS Alice's genuine
+    // CertRevocation at the end.
+    let mut flooded = alice_pub.clone();
+    let base_ts = Timestamp::now().as_secs();
+    for i in 0..600u32 {
+        let mut cfg = SignatureConfig::from_key(
+            &mut rand::rng(),
+            &carol_sec.primary_key,
+            SignatureType::CertPositive,
+        )
+        .unwrap();
+        cfg.hashed_subpackets = vec![
+            Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::from_secs(
+                base_ts.saturating_sub(i + 1),
+            )))
+            .unwrap(),
+            Subpacket::regular(SubpacketData::IssuerFingerprint(
+                carol_sec.primary_key.fingerprint(),
+            ))
+            .unwrap(),
+        ];
+        let cert = cfg
+            .sign_certification_third_party(
+                &carol_sec.primary_key,
+                &Password::from(PW),
+                &alice_pub.primary_key,
+                Tag::UserId,
+                uid,
+            )
+            .unwrap();
+        flooded.details.users[0].signatures.push(cert);
+    }
+
+    let revoked_alice = revoke_uid(&alice.secret_key, "Alice <alice@example.org>", PW).unwrap();
+    let rev_sig = parse_sec(&revoked_alice).details.users[0]
+        .signatures
+        .iter()
+        .find(|s| s.typ() == Some(SignatureType::CertRevocation))
+        .unwrap()
+        .clone();
+    flooded.details.users[0].signatures.push(rev_sig);
+
+    let merged = merge_keys(alice.public_key.as_bytes(), &flooded.to_bytes().unwrap()).unwrap();
+    let merged_pub = parse_pub(&merged);
+    // Third-party certs are capped (512 + 1 self-cert + 1 revocation = 514).
+    assert!(
+        merged_pub.details.users[0].signatures.len() <= 515,
+        "KM-5: third-party cert flood must be capped, got {}",
+        merged_pub.details.users[0].signatures.len()
+    );
+    // Genuine revocation MUST still survive despite the flood!
+    let info = parse_key_bytes(&merged, true).unwrap();
+    assert!(
+        info.user_ids[0].revoked,
+        "KM-5 / ADR 0008: verified UID revocation must bypass third-party certification cap"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// KM-6: Canonicalization & GNU dummy secret stub upgrade
+// ---------------------------------------------------------------------------
+
+#[test]
+fn km6_canonicalizes_duplicates_and_upgrades_gnu_dummy_stubs() {
+    let alice = create_key_simple(PW, &["Alice <alice@example.org>"]).unwrap();
+    let alice_sec = parse_sec(&alice.secret_key);
+    let sub0 = alice_sec.secret_subkeys[0].clone();
+
+    // Base secret key has:
+    // - GNU dummy stub primary
+    // - GNU dummy stub on subkey 0
+    // - Duplicate UID packet in `details.users`
+    // - Subkey 0 ALSO duplicated in `public_subkeys`
+    let mut dup_details = alice_sec.details.clone();
+    dup_details.users.push(alice_sec.details.users[0].clone());
+
+    let stubbed_base = SignedSecretKey::new(
+        make_stub_primary(&alice_sec.primary_key),
+        dup_details,
+        vec![sub0.signed_public_key()],
+        vec![SignedSecretSubKey::new(
+            make_stub_subkey(&sub0.key),
+            sub0.signatures.clone(),
+        )],
+    );
+
+    // Merge real secret backup into stubbed base: primary & subkey 0 must be upgraded
+    // to usable secret material, and duplicate UID / public_subkey entries collapsed.
+    let merged = merge_keys(&stubbed_base.to_bytes().unwrap(), &alice.secret_key).unwrap();
+    let merged_sec = parse_sec(&merged);
+
+    assert_eq!(
+        merged_sec.details.users.len(),
+        1,
+        "KM-6: duplicate UID packets must be collapsed"
+    );
+    assert!(
+        merged_sec.public_subkeys.is_empty(),
+        "KM-6: subkeys already in secret_subkeys must not remain duplicated in public_subkeys"
+    );
+    // Verify the upgraded primary can actually unlock with the real passphrase!
+    wecanencrypt::verify_software_passphrase(&merged, PW)
+        .expect("KM-6: GNU dummy primary stub must be upgraded to real secret material");
+
+    // Reverse order: merging a stubbed update into a real secret key must NEVER
+    // downgrade the real primary or subkey back to a stub!
+    let merged_rev = merge_keys(&alice.secret_key, &stubbed_base.to_bytes().unwrap()).unwrap();
+    wecanencrypt::verify_software_passphrase(&merged_rev, PW)
+        .expect("KM-6: stub update must never downgrade real secret key material");
+}
+
+#[cfg(feature = "pqc")]
+#[test]
+fn km4_pqc_binding_with_sha1_is_rejected_during_secret_merge() {
+    use pgp::crypto::hash::HashAlgorithm;
+    use wecanencrypt::{create_key, CipherSuite, SubkeyFlags};
+
+    // Use a classical V4 RSA primary (which allows signing with SHA-1 in rpgp)
+    // paired with a V4 ML-KEM-768+X25519 subkey to test RFC 9980 §7.2.
+    let rsa_primary_key = create_key(
+        PW,
+        &["Alice <alice@example.org>"],
+        CipherSuite::Rsa2k,
+        None,
+        None,
+        None,
+        SubkeyFlags::encryption_only(),
+        true,
+        true,
+    )
+    .unwrap();
+    let pqc_source = create_key(
+        PW,
+        &["Alice <alice@example.org>"],
+        CipherSuite::Ed25519MlKem768,
+        None,
+        None,
+        None,
+        SubkeyFlags::encryption_only(),
+        true,
+        true,
+    )
+    .unwrap();
+
+    let rsa_sec = parse_sec(&rsa_primary_key.secret_key);
+    let pqc_subkey = parse_sec(&pqc_source.secret_key).secret_subkeys[0].clone();
+    let pqc_fp = pqc_subkey.key.fingerprint();
+
+    // Base key has only the RSA primary (and its original RSA encryption subkey).
+    let base_bytes = rsa_primary_key.secret_key.to_vec();
+
+    // Sign a cryptographically valid RSA + SHA-1 SubkeyBinding over the composite
+    // ML-KEM subkey (forbidden by RFC 9980 §7.2 even though rpgp verifies it).
+    let mut cfg = SignatureConfig::v4(
+        SignatureType::SubkeyBinding,
+        rsa_sec.primary_key.algorithm(),
+        HashAlgorithm::Sha1,
+    );
+    let mut flags = KeyFlags::default();
+    flags.set_encrypt_comms(true);
+    cfg.hashed_subpackets = vec![
+        Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap(),
+        Subpacket::regular(SubpacketData::IssuerFingerprint(
+            rsa_sec.primary_key.fingerprint(),
+        ))
+        .unwrap(),
+        Subpacket::regular(SubpacketData::KeyFlags(flags)).unwrap(),
+    ];
+    let sha1_binding = cfg
+        .sign_subkey_binding(
+            &rsa_sec.primary_key,
+            rsa_sec.primary_key.public_key(),
+            &Password::from(PW),
+            pqc_subkey.key.public_key(),
+        )
+        .unwrap();
+    assert!(
+        sha1_binding
+            .verify_subkey_binding(
+                rsa_sec.primary_key.public_key(),
+                pqc_subkey.key.public_key()
+            )
+            .is_ok(),
+        "test setup: rpgp itself verifies RSA+SHA-1 binding; our merge policy must reject it"
+    );
+
+    let mut update_sec_subkeys = rsa_sec.secret_subkeys.clone();
+    update_sec_subkeys.push(SignedSecretSubKey::new(pqc_subkey.key, vec![sha1_binding]));
+    let bad_update = SignedSecretKey::new(
+        rsa_sec.primary_key.clone(),
+        rsa_sec.details.clone(),
+        Vec::new(),
+        update_sec_subkeys,
+    );
+
+    let merged = merge_keys(&base_bytes, &bad_update.to_bytes().unwrap()).unwrap();
+    let merged_sec = parse_sec(&merged);
+    assert!(
+        !merged_sec
+            .secret_subkeys
+            .iter()
+            .any(|sk| sk.key.fingerprint() == pqc_fp),
+        "KM-4: PQC subkey bound with SHA-1 must be dropped during secret merge"
+    );
+}
