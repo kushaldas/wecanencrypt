@@ -149,23 +149,29 @@ All incoming components and signatures in `merge_public_key` and
     admitted as new). A single forged extra signature alongside a valid
     binding is stripped rather than causing the subkey to be dropped.
 
-### 4. Append-only allowlisted unhashed subpacket merging
+### 4. Append-only allowlisted unhashed subpacket merging and first-seen sanitization
 
-`merge_unhashed` replaces positional `unhashed_subpacket_insert(pos, sp)` with
-append-only `unhashed_subpacket_push(sp)` and enforces:
+Both duplicate-signature merging (`merge_unhashed`, using append-only
+`unhashed_subpacket_push`) and first-seen signature admission
+(`sanitize_incoming_unhashed`) enforce the same unhashed subpacket policy:
 
 - **Back-signature protection:** `EmbeddedSignature` is accepted only on
-  `SubkeyBinding` signatures after `verify_primary_key_binding` succeeds, and
-  any invalid unhashed `EmbeddedSignature` on either `orig` or `update` is
+  `SubkeyBinding` signatures after `verify_primary_key_binding` succeeds, is
+  prioritized ahead of optional metadata so stuffed optional subpackets cannot
+  evict a required back-signature (and is exempt from the 16-KiB optional-
+  metadata size limit so large post-quantum back-signatures survive), and any
+  invalid unhashed `EmbeddedSignature` on either `orig` or `update` is
   stripped so both merge orders recover the valid back-signature.
 - **Issuer spoofing protection:** `IssuerFingerprint` and `IssuerKeyId` are
-  only added if the signature does not already carry one (hashed or
+  only kept/added if the signature does not already carry one (hashed or
   unhashed), and on verified self-signatures must match `primary`.
 - **Allowlist:** Only benign unhashed metadata (`PolicyURI`,
   `PreferredKeyServer`, `Notation`, `SignersUserID`, plus validated issuer
-  and back-signature subpackets above) may be newly merged; security-critical
+  and back-signature subpackets above) is retained; security-critical
   subpackets (`KeyFlags`, `KeyExpirationTime`, `SignatureCreationTime`,
-  `IsPrimary`, `RevocationKey`, etc.) are rejected from the unhashed area.
+  `IsPrimary`, `RevocationKey`, etc.) are stripped from the unhashed area.
+  Verified revocations are always admitted even when their optional unhashed
+  metadata must be trimmed.
 
 ### 5. Resource caps with uncapped verified revocations
 
@@ -183,7 +189,12 @@ flooding:
 Verified self-revocations (`KeyRevocation`, `SubkeyRevocation`,
 `CertRevocation`) **bypass all signature caps**, preserving ADR 0008's
 guarantee that a valid revocation can never be crowded out by a flood of
-third-party certifications or bindings.
+third-party certifications or bindings. During subkey promotion from
+`public_subkeys` to `secret_subkeys`, already-stored `prior_sigs` are
+preserved first so the cap applies only to incoming additions. Incoming
+duplicate UIDs, User Attributes, and duplicate signatures sharing identical
+signed content are collapsed before verification so repeated component
+packets do not trigger redundant cryptographic checks.
 
 ### 6. Canonicalization and GNU dummy stub upgrades
 

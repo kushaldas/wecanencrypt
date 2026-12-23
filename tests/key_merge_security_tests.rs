@@ -891,6 +891,361 @@ fn km6_canonicalizes_duplicates_and_upgrades_gnu_dummy_stubs() {
         .expect("KM-6: stub update must never downgrade real secret key material");
 }
 
+#[test]
+fn promotion_preserves_existing_public_binding_when_backup_reaches_signature_cap() {
+    use pgp::types::ExpirationDuration;
+    use std::num::NonZeroU32;
+
+    let alice = create_key_simple(PW, &["Alice <alice@example.org>"]).unwrap();
+    let alice_sec = parse_sec(&alice.secret_key);
+    let enc_idx = alice_sec
+        .secret_subkeys
+        .iter()
+        .position(|sk| {
+            sk.signatures
+                .iter()
+                .any(|s| s.key_flags().encrypt_comms() || s.key_flags().encrypt_storage())
+        })
+        .expect("alice has encryption subkey");
+    let enc_sk = &alice_sec.secret_subkeys[enc_idx];
+    let enc_fp = enc_sk.key.fingerprint();
+    let now_secs = Timestamp::now().as_secs();
+
+    let make_enc_binding = |created_secs: u32, key_expiry_secs: u32| {
+        let mut flags = KeyFlags::default();
+        flags.set_encrypt_comms(true);
+        flags.set_encrypt_storage(true);
+        let mut cfg = SignatureConfig::from_key(
+            &mut rand::rng(),
+            &alice_sec.primary_key,
+            SignatureType::SubkeyBinding,
+        )
+        .unwrap();
+        cfg.hashed_subpackets = vec![
+            Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::from_secs(
+                created_secs,
+            )))
+            .unwrap(),
+            Subpacket::regular(SubpacketData::IssuerFingerprint(
+                alice_sec.primary_key.fingerprint(),
+            ))
+            .unwrap(),
+            Subpacket::regular(SubpacketData::KeyFlags(flags)).unwrap(),
+            Subpacket::regular(SubpacketData::KeyExpirationTime(
+                ExpirationDuration::from_secs(NonZeroU32::new(key_expiry_secs).unwrap()),
+            ))
+            .unwrap(),
+        ];
+        cfg.sign_subkey_binding(
+            &alice_sec.primary_key,
+            alice_sec.primary_key.public_key(),
+            &Password::from(PW),
+            enc_sk.key.public_key(),
+        )
+        .unwrap()
+    };
+
+    // Stored key has `enc_sk` demoted to `public_subkeys` with a NEWER binding
+    // granting a 2-year lifetime.
+    let newer_lifetime = 2 * 365 * 24 * 3600;
+    let newer_binding = make_enc_binding(now_secs, newer_lifetime);
+    let mut orig_sec_subkeys = alice_sec.secret_subkeys.clone();
+    orig_sec_subkeys.remove(enc_idx);
+    let orig = SignedSecretKey::new(
+        alice_sec.primary_key.clone(),
+        alice_sec.details.clone(),
+        vec![SignedPublicSubKey::new(
+            enc_sk.key.public_key().clone(),
+            vec![newer_binding.clone()],
+        )],
+        orig_sec_subkeys,
+    );
+
+    // Incoming secret backup has 512 distinct OLDER bindings (1-day lifetime),
+    // filling the entire MAX_SELF_SIGNATURES_PER_COMPONENT budget.
+    let older_lifetime = 24 * 3600;
+    let older_bindings: Vec<Signature> = (1..=512u32)
+        .map(|i| make_enc_binding(now_secs - 10 - i, older_lifetime))
+        .collect();
+    let mut backup_sec_subkeys = alice_sec.secret_subkeys.clone();
+    backup_sec_subkeys[enc_idx] = SignedSecretSubKey::new(enc_sk.key.clone(), older_bindings);
+    let backup = SignedSecretKey::new(
+        alice_sec.primary_key.clone(),
+        alice_sec.details.clone(),
+        Vec::new(),
+        backup_sec_subkeys,
+    );
+
+    let merged = merge_keys(&orig.to_bytes().unwrap(), &backup.to_bytes().unwrap()).unwrap();
+    let merged_sec = parse_sec(&merged);
+
+    assert!(
+        !merged_sec
+            .public_subkeys
+            .iter()
+            .any(|sk| sk.fingerprint() == enc_fp),
+        "promoted subkey must be removed from public_subkeys"
+    );
+    let promoted = merged_sec
+        .secret_subkeys
+        .iter()
+        .find(|sk| sk.key.fingerprint() == enc_fp)
+        .expect("subkey must be promoted to secret_subkeys");
+    assert!(
+        promoted
+            .signatures
+            .iter()
+            .any(|s| s.signature() == newer_binding.signature()),
+        "existing newer binding from public_subkeys must survive promotion even when \
+         the incoming backup supplies 512 older bindings"
+    );
+
+    // Verify effective parsed expiry reflects the preserved 2-year binding, not the 1-day backup.
+    let expected_expiry = jiff::Timestamp::from_second(
+        i64::from(enc_sk.key.created_at().as_secs()) + i64::from(newer_lifetime),
+    )
+    .unwrap();
+    let info = parse_key_bytes(&merged, true).unwrap();
+    let sub_info = info
+        .subkeys
+        .iter()
+        .find(|s| s.fingerprint == fp_hex(&enc_fp))
+        .expect("promoted subkey in KeyInfo");
+    assert_eq!(sub_info.expiration_time, Some(expected_expiry));
+}
+
+#[test]
+fn first_seen_signatures_sanitize_unhashed_metadata_preserving_backsig_and_revocations() {
+    let alice = create_key_simple(PW, &["Alice <alice@example.org>"]).unwrap();
+    let mallory = create_key_simple(PW, &["Mallory <mallory@example.org>"]).unwrap();
+    let carol = create_key_simple(PW, &["Carol <carol@example.org>"]).unwrap();
+
+    let alice_sec = parse_sec(&alice.secret_key);
+    let mallory_pub = parse_pub(mallory.public_key.as_bytes());
+    let carol_sec = parse_sec(&carol.secret_key);
+
+    let stuff_unhashed = |sig: &mut Signature| {
+        for i in 0..45 {
+            sig.unhashed_subpacket_push(
+                Subpacket::regular(SubpacketData::PolicyURI(format!(
+                    "https://flood.example/{i}"
+                )))
+                .unwrap(),
+            )
+            .unwrap();
+        }
+        // Oversized (> 16 KiB) optional metadata.
+        sig.unhashed_subpacket_push(
+            Subpacket::regular(SubpacketData::PolicyURI("x".repeat(20 * 1024))).unwrap(),
+        )
+        .unwrap();
+        // Disallowed security-critical unhashed subpackets + spoofed issuer.
+        let mut flags = KeyFlags::default();
+        flags.set_sign(true);
+        sig.unhashed_subpacket_push(Subpacket::regular(SubpacketData::KeyFlags(flags)).unwrap())
+            .unwrap();
+        sig.unhashed_subpacket_push(Subpacket::regular(SubpacketData::IsPrimary(true)).unwrap())
+            .unwrap();
+        sig.unhashed_subpacket_push(
+            Subpacket::regular(SubpacketData::IssuerFingerprint(
+                mallory_pub.primary_key.fingerprint(),
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+    };
+
+    let assert_sanitized = |label: &str, sig: &Signature| {
+        let unhashed = &sig.config().unwrap().unhashed_subpackets;
+        assert!(
+            unhashed.len() <= 32,
+            "{label}: first-seen unhashed subpackets must be capped at 32, got {}",
+            unhashed.len()
+        );
+        for sp in unhashed {
+            if !matches!(sp.data, SubpacketData::EmbeddedSignature(_)) {
+                assert!(
+                    sp.write_len() <= 16 * 1024,
+                    "{label}: oversized unhashed subpacket ({} bytes) must be trimmed",
+                    sp.write_len()
+                );
+            }
+            assert!(
+                !matches!(
+                    sp.data,
+                    SubpacketData::KeyFlags(_) | SubpacketData::IsPrimary(_)
+                ),
+                "{label}: disallowed security subpacket leaked into unhashed area: {:?}",
+                sp.data
+            );
+            assert!(
+                !matches!(
+                    &sp.data,
+                    SubpacketData::IssuerFingerprint(fp) if *fp == mallory_pub.primary_key.fingerprint()
+                ),
+                "{label}: spoofed unhashed IssuerFingerprint leaked"
+            );
+        }
+    };
+
+    // 1. First-seen signing subkey binding with 45 PolicyURIs prepended BEFORE
+    //    the valid unhashed EmbeddedSignature back-signature.
+    let sign_idx = alice_sec
+        .secret_subkeys
+        .iter()
+        .position(|sk| sk.signatures.iter().any(|s| s.key_flags().sign()))
+        .expect("alice has signing subkey");
+    let sign_sk = &alice_sec.secret_subkeys[sign_idx];
+    let sign_fp = sign_sk.key.fingerprint();
+    let valid_backsig = sign_sk
+        .key
+        .sign_primary_key_binding(
+            &mut rand::rng(),
+            alice_sec.primary_key.public_key(),
+            &Password::from(PW),
+        )
+        .unwrap();
+    let mut flags = KeyFlags::default();
+    flags.set_sign(true);
+    let mut cfg = SignatureConfig::from_key(
+        &mut rand::rng(),
+        &alice_sec.primary_key,
+        SignatureType::SubkeyBinding,
+    )
+    .unwrap();
+    cfg.hashed_subpackets = vec![
+        Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap(),
+        Subpacket::regular(SubpacketData::IssuerFingerprint(
+            alice_sec.primary_key.fingerprint(),
+        ))
+        .unwrap(),
+        Subpacket::regular(SubpacketData::KeyFlags(flags)).unwrap(),
+    ];
+    let mut stuffed_binding = cfg
+        .sign_subkey_binding(
+            &alice_sec.primary_key,
+            alice_sec.primary_key.public_key(),
+            &Password::from(PW),
+            sign_sk.key.public_key(),
+        )
+        .unwrap();
+    // Stuff junk BEFORE the valid unhashed back-signature so Pass-1 priority is exercised.
+    stuff_unhashed(&mut stuffed_binding);
+    stuffed_binding
+        .unhashed_subpacket_push(
+            Subpacket::regular(SubpacketData::EmbeddedSignature(Box::new(valid_backsig))).unwrap(),
+        )
+        .unwrap();
+
+    // Base key does NOT have the signing subkey yet (so the binding is first-seen).
+    let mut base_subkeys = alice_sec.secret_subkeys.clone();
+    base_subkeys.remove(sign_idx);
+    let base_pub = SignedSecretKey::new(
+        alice_sec.primary_key.clone(),
+        alice_sec.details.clone(),
+        Vec::new(),
+        base_subkeys,
+    )
+    .to_public_key();
+
+    // Also build first-seen stuffed revocations (key, subkey, UID) and a first-seen
+    // stuffed third-party certification from Carol.
+    let mut key_rev = parse_sec(&revoke_key(&alice.secret_key, PW).unwrap())
+        .details
+        .revocation_signatures[0]
+        .clone();
+    stuff_unhashed(&mut key_rev);
+
+    let mut uid_rev =
+        parse_sec(&revoke_uid(&alice.secret_key, "Alice <alice@example.org>", PW).unwrap())
+            .details
+            .users[0]
+            .signatures
+            .iter()
+            .find(|s| s.typ() == Some(SignatureType::CertRevocation))
+            .unwrap()
+            .clone();
+    stuff_unhashed(&mut uid_rev);
+
+    let mut sub_rev = sign_subkey_revocation(&alice_sec.primary_key, sign_sk.key.public_key(), PW);
+    stuff_unhashed(&mut sub_rev);
+
+    let mut carol_cert = sign_uid_cert(
+        &carol_sec.primary_key,
+        alice_sec.primary_key.public_key(),
+        &alice_sec.details.users[0].id,
+        PW,
+    );
+    stuff_unhashed(&mut carol_cert);
+
+    let mut update_pub = base_pub.clone();
+    update_pub.details.revocation_signatures.push(key_rev);
+    update_pub.details.users[0].signatures.push(uid_rev);
+    update_pub.details.users[0].signatures.push(carol_cert);
+    update_pub.public_subkeys.push(SignedPublicSubKey::new(
+        sign_sk.key.public_key().clone(),
+        vec![stuffed_binding, sub_rev],
+    ));
+
+    let merged = merge_keys(
+        &base_pub.to_bytes().unwrap(),
+        &update_pub.to_bytes().unwrap(),
+    )
+    .unwrap();
+    let merged_pub = parse_pub(&merged);
+
+    // First-seen signing subkey admitted, sanitized, AND required back-signature preserved!
+    let merged_sign_sk = merged_pub
+        .public_subkeys
+        .iter()
+        .find(|sk| sk.fingerprint() == sign_fp)
+        .expect("first-seen signing subkey must be admitted");
+    assert!(
+        merged_sign_sk
+            .verify_bindings(&merged_pub.primary_key)
+            .is_ok(),
+        "required verified unhashed back-signature must survive first-seen sanitization"
+    );
+    let merged_binding = merged_sign_sk
+        .signatures
+        .iter()
+        .find(|s| s.typ() == Some(SignatureType::SubkeyBinding))
+        .expect("binding present");
+    assert_sanitized("first-seen SubkeyBinding", merged_binding);
+
+    let merged_sub_rev = merged_sign_sk
+        .signatures
+        .iter()
+        .find(|s| s.typ() == Some(SignatureType::SubkeyRevocation))
+        .expect("first-seen SubkeyRevocation must be admitted");
+    assert_sanitized("first-seen SubkeyRevocation", merged_sub_rev);
+
+    let merged_key_rev = merged_pub
+        .details
+        .revocation_signatures
+        .first()
+        .expect("first-seen KeyRevocation must be admitted");
+    assert_sanitized("first-seen KeyRevocation", merged_key_rev);
+
+    let merged_uid_rev = merged_pub.details.users[0]
+        .signatures
+        .iter()
+        .find(|s| s.typ() == Some(SignatureType::CertRevocation))
+        .expect("first-seen CertRevocation must be admitted");
+    assert_sanitized("first-seen CertRevocation", merged_uid_rev);
+
+    let merged_carol_cert = merged_pub.details.users[0]
+        .signatures
+        .iter()
+        .find(|s| {
+            s.issuer_fingerprint()
+                .iter()
+                .any(|fp| **fp == carol_sec.primary_key.fingerprint())
+        })
+        .expect("first-seen third-party cert must be admitted");
+    assert_sanitized("first-seen third-party cert", merged_carol_cert);
+}
+
 #[cfg(feature = "pqc")]
 #[test]
 fn km4_pqc_binding_with_sha1_is_rejected_during_secret_merge() {

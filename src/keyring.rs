@@ -5,6 +5,7 @@
 //! [`KeyInfo`] summary and its serialized key bytes, which lets applications
 //! inspect the keyring and then import or store selected entries unchanged.
 
+use std::collections::HashMap;
 use std::io::Cursor;
 use std::path::Path;
 
@@ -619,24 +620,18 @@ fn merge_secret_key(orig: &mut SignedSecretKey, source: SecretMergeSource) {
                     continue;
                 }
 
-                // Preserve accumulated public-side signatures (including
-                // revocations and prior bindings) alongside the verified
-                // incoming signatures.
-                let mut combined_sigs = Vec::new();
+                // Preserve all already-stored public-side signatures (including
+                // revocations and newer bindings) BEFORE applying the signature
+                // cap to incoming additions, so an older backup with many
+                // bindings cannot crowd out the public entry's current expiry
+                // or key flags.
+                let mut combined_sigs = prior_sigs;
                 merge_subkey_signatures(
                     &mut combined_sigs,
                     verified_sigs,
                     &primary_pub,
                     &subkey_pub,
                 );
-                if !prior_sigs.is_empty() {
-                    merge_subkey_signatures(
-                        &mut combined_sigs,
-                        prior_sigs,
-                        &primary_pub,
-                        &subkey_pub,
-                    );
-                }
                 sk_update.signatures = combined_sigs;
                 orig.public_subkeys.retain(|sk| sk.fingerprint() != upd_fp);
                 orig.secret_subkeys.push(sk_update);
@@ -799,17 +794,70 @@ fn has_any_issuer(sig: &Signature) -> bool {
     !sig.issuer_fingerprint().is_empty() || !sig.issuer_key_id().is_empty()
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static VERIFY_CERT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn verify_component_certification<C>(
+    sig: &Signature,
+    primary: &PublicKey,
+    tag: Tag,
+    component: &C,
+) -> bool
+where
+    C: Serialize + std::fmt::Debug,
+{
+    #[cfg(test)]
+    VERIFY_CERT_CALLS.with(|c| c.set(c.get() + 1));
+    sig.verify_certification(primary, tag, component).is_ok()
+}
+
+/// Group incoming signatures sharing identical signed content so each distinct
+/// signed payload is cryptographically verified at most once.
+fn group_by_signed_content(signatures: Vec<Signature>) -> Vec<(Signature, Vec<Signature>)> {
+    let mut groups: Vec<(Signature, Vec<Signature>)> = Vec::new();
+    for sig in signatures {
+        if let Some((_, extras)) = groups
+            .iter_mut()
+            .find(|(rep, _)| same_signed_content(rep, &sig))
+        {
+            if sig
+                .config()
+                .is_some_and(|c| !c.unhashed_subpackets.is_empty())
+            {
+                extras.push(sig);
+            }
+        } else {
+            groups.push((sig, Vec::new()));
+        }
+    }
+    groups
+}
+
+/// True when `source` carries at least one unhashed subpacket not already
+/// present on `target`. Avoids redundant signature classification when an
+/// incoming duplicate repeats an already-stored signature unchanged.
+fn has_new_unhashed_subpackets(target: &Signature, source: &Signature) -> bool {
+    let (Some(c1), Some(c2)) = (target.config(), source.config()) else {
+        return false;
+    };
+    c2.unhashed_subpackets
+        .iter()
+        .any(|sp| !c1.unhashed_subpackets.contains(sp))
+}
+
 struct ClassifiedCertSigs {
     verified_self_certs: Vec<Signature>,
     verified_revocations: Vec<Signature>,
     third_party_certs: Vec<Signature>,
 }
 
-fn classify_component_signatures<C>(
+fn classify_grouped_component_signatures<C>(
     primary: &PublicKey,
     tag: Tag,
     component: &C,
-    signatures: Vec<Signature>,
+    groups: Vec<(Signature, Vec<Signature>)>,
 ) -> ClassifiedCertSigs
 where
     C: Serialize + std::fmt::Debug,
@@ -818,16 +866,31 @@ where
     let mut verified_revocations = Vec::new();
     let mut third_party_certs = Vec::new();
 
-    for sig in signatures {
-        if sig.typ() == Some(SignatureType::CertRevocation) {
-            if sig.verify_certification(primary, tag, component).is_ok() {
-                verified_revocations.push(sig);
+    for (mut rep, extras) in groups {
+        if rep.typ() == Some(SignatureType::CertRevocation) {
+            if verify_component_certification(&rep, primary, tag, component) {
+                let ctx = UnhashedMergeContext::PrimarySelf(primary);
+                sanitize_incoming_unhashed(&mut rep, ctx);
+                for extra in extras {
+                    merge_unhashed(&mut rep, &extra, ctx);
+                }
+                verified_revocations.push(rep);
             }
-        } else if is_certification_type(&sig) {
-            if sig.verify_certification(primary, tag, component).is_ok() {
-                verified_self_certs.push(sig);
-            } else if has_any_issuer(&sig) && !claims_primary_issuer(&sig, primary) {
-                third_party_certs.push(sig);
+        } else if is_certification_type(&rep) {
+            if verify_component_certification(&rep, primary, tag, component) {
+                let ctx = UnhashedMergeContext::PrimarySelf(primary);
+                sanitize_incoming_unhashed(&mut rep, ctx);
+                for extra in extras {
+                    merge_unhashed(&mut rep, &extra, ctx);
+                }
+                verified_self_certs.push(rep);
+            } else if has_any_issuer(&rep) && !claims_primary_issuer(&rep, primary) {
+                let ctx = UnhashedMergeContext::ThirdParty;
+                sanitize_incoming_unhashed(&mut rep, ctx);
+                for extra in extras {
+                    merge_unhashed(&mut rep, &extra, ctx);
+                }
+                third_party_certs.push(rep);
             }
         }
     }
@@ -852,7 +915,7 @@ where
     let mut third_party_count = 0usize;
     for sig in existing {
         if is_certification_type(sig) {
-            if sig.verify_certification(primary, tag, component).is_ok() {
+            if verify_component_certification(sig, primary, tag, component) {
                 self_count += 1;
             } else {
                 third_party_count += 1;
@@ -862,17 +925,47 @@ where
     (self_count, third_party_count)
 }
 
-fn merge_classified_component_sigs<C>(
+/// Merge grouped incoming signatures into an already-present UID or User
+/// Attribute without re-verifying already-stored signatures or re-counting
+/// existing classifications across duplicate incoming packets.
+fn merge_into_existing_component<C>(
     target: &mut Vec<Signature>,
-    classified: ClassifiedCertSigs,
+    incoming: Vec<Signature>,
     primary: &PublicKey,
     tag: Tag,
     component: &C,
 ) where
     C: Serialize + std::fmt::Debug,
 {
-    let (mut self_count, mut third_party_count) =
-        count_existing_component_sigs(target, primary, tag, component);
+    let mut unseen_groups = Vec::new();
+
+    for (rep, extras) in group_by_signed_content(incoming) {
+        if let Some(existing) = target.iter_mut().find(|s| same_signed_content(s, &rep)) {
+            let needs_merge = has_new_unhashed_subpackets(existing, &rep)
+                || extras
+                    .iter()
+                    .any(|extra| has_new_unhashed_subpackets(existing, extra));
+            if needs_merge {
+                let ctx = if verify_component_certification(existing, primary, tag, component) {
+                    UnhashedMergeContext::PrimarySelf(primary)
+                } else {
+                    UnhashedMergeContext::ThirdParty
+                };
+                merge_unhashed(existing, &rep, ctx);
+                for extra in extras {
+                    merge_unhashed(existing, &extra, ctx);
+                }
+            }
+        } else {
+            unseen_groups.push((rep, extras));
+        }
+    }
+
+    if unseen_groups.is_empty() {
+        return;
+    }
+
+    let classified = classify_grouped_component_signatures(primary, tag, component, unseen_groups);
 
     // Always admit verified self-revocations (uncapped) so third-party
     // certification floods can never suppress a revocation.
@@ -882,7 +975,15 @@ fn merge_classified_component_sigs<C>(
         UnhashedMergeContext::PrimarySelf(primary),
     );
 
-    // Admit verified self-certifications up to the self-signature cap.
+    // Only count existing stored certifications when there is at least one
+    // genuinely new self-cert or third-party cert to add.
+    if classified.verified_self_certs.is_empty() && classified.third_party_certs.is_empty() {
+        return;
+    }
+
+    let (mut self_count, mut third_party_count) =
+        count_existing_component_sigs(target, primary, tag, component);
+
     merge_signatures_bounded(
         target,
         classified.verified_self_certs,
@@ -891,7 +992,6 @@ fn merge_classified_component_sigs<C>(
         MAX_SELF_SIGNATURES_PER_COMPONENT,
     );
 
-    // Admit third-party certifications up to their independent cap.
     merge_signatures_bounded(
         target,
         classified.third_party_certs,
@@ -901,63 +1001,138 @@ fn merge_classified_component_sigs<C>(
     );
 }
 
+fn build_new_component_sigs(classified: ClassifiedCertSigs, primary: &PublicKey) -> Vec<Signature> {
+    let mut sigs = Vec::new();
+    let mut self_count = 0usize;
+    let mut third_party_count = 0usize;
+
+    merge_signatures_with_context(
+        &mut sigs,
+        classified.verified_revocations,
+        UnhashedMergeContext::PrimarySelf(primary),
+    );
+    merge_signatures_bounded(
+        &mut sigs,
+        classified.verified_self_certs,
+        UnhashedMergeContext::PrimarySelf(primary),
+        &mut self_count,
+        MAX_SELF_SIGNATURES_PER_COMPONENT,
+    );
+    merge_signatures_bounded(
+        &mut sigs,
+        classified.third_party_certs,
+        UnhashedMergeContext::ThirdParty,
+        &mut third_party_count,
+        MAX_THIRD_PARTY_CERTS_PER_COMPONENT,
+    );
+    sigs
+}
+
 /// Merge the signature-bearing fields of `src` into `dst`:
 /// direct-key sigs, revocation sigs, UID + sigs, user-attr + sigs.
 /// All incoming self-signatures, revocations, and new UIDs / User Attributes
 /// are cryptographically verified against `primary` before admission.
 fn merge_details(dst: &mut SignedKeyDetails, src: SignedKeyDetails, primary: &PublicKey) {
-    // Direct-key signatures (0x1F): admit only verified self-signatures.
-    let verified_direct: Vec<Signature> = src
-        .direct_signatures
-        .into_iter()
-        .filter(|sig| sig.typ() == Some(SignatureType::Key) && sig.verify_key(primary).is_ok())
-        .collect();
-    let mut direct_count = dst.direct_signatures.len();
-    merge_signatures_bounded(
-        &mut dst.direct_signatures,
-        verified_direct,
-        UnhashedMergeContext::PrimarySelf(primary),
-        &mut direct_count,
-        MAX_SELF_SIGNATURES_PER_COMPONENT,
-    );
+    let primary_ctx = UnhashedMergeContext::PrimarySelf(primary);
 
-    // Primary-key revocations (0x20): admit only verified self-revocations,
-    // uncapped so valid revocations are never dropped.
-    let verified_revocations: Vec<Signature> = src
-        .revocation_signatures
-        .into_iter()
-        .filter(|sig| {
-            sig.typ() == Some(SignatureType::KeyRevocation) && sig.verify_key(primary).is_ok()
-        })
-        .collect();
-    merge_signatures_with_context(
-        &mut dst.revocation_signatures,
-        verified_revocations,
-        UnhashedMergeContext::PrimarySelf(primary),
-    );
+    // Direct-key signatures (0x1F): deduplicate incoming packets before
+    // verifying, merge safe unhashed metadata on already-present matches, and
+    // admit only verified self-signatures up to the cap.
+    let mut direct_count = dst.direct_signatures.len();
+    for (mut rep, extras) in group_by_signed_content(src.direct_signatures) {
+        if rep.typ() != Some(SignatureType::Key) {
+            continue;
+        }
+        if let Some(existing) = dst
+            .direct_signatures
+            .iter_mut()
+            .find(|s| same_signed_content(s, &rep))
+        {
+            if has_new_unhashed_subpackets(existing, &rep) {
+                merge_unhashed(existing, &rep, primary_ctx);
+            }
+            for extra in extras {
+                if has_new_unhashed_subpackets(existing, &extra) {
+                    merge_unhashed(existing, &extra, primary_ctx);
+                }
+            }
+        } else if direct_count < MAX_SELF_SIGNATURES_PER_COMPONENT
+            && rep.verify_key(primary).is_ok()
+        {
+            sanitize_incoming_unhashed(&mut rep, primary_ctx);
+            for extra in extras {
+                merge_unhashed(&mut rep, &extra, primary_ctx);
+            }
+            dst.direct_signatures.push(rep);
+            direct_count += 1;
+        }
+    }
+
+    // Primary-key revocations (0x20): deduplicate incoming packets, admit only
+    // verified self-revocations, uncapped so valid revocations are never dropped.
+    for (mut rep, extras) in group_by_signed_content(src.revocation_signatures) {
+        if rep.typ() != Some(SignatureType::KeyRevocation) {
+            continue;
+        }
+        if let Some(existing) = dst
+            .revocation_signatures
+            .iter_mut()
+            .find(|s| same_signed_content(s, &rep))
+        {
+            if has_new_unhashed_subpackets(existing, &rep) {
+                merge_unhashed(existing, &rep, primary_ctx);
+            }
+            for extra in extras {
+                if has_new_unhashed_subpackets(existing, &extra) {
+                    merge_unhashed(existing, &extra, primary_ctx);
+                }
+            }
+        } else if rep.verify_key(primary).is_ok() {
+            sanitize_incoming_unhashed(&mut rep, primary_ctx);
+            for extra in extras {
+                merge_unhashed(&mut rep, &extra, primary_ctx);
+            }
+            dst.revocation_signatures.push(rep);
+        }
+    }
+
+    // Collapse duplicate incoming UID packets before verification so each
+    // distinct UID is classified and counted at most once per merge.
+    let mut grouped_users: Vec<SignedUser> = Vec::new();
+    let mut user_positions: HashMap<Vec<u8>, usize> = HashMap::new();
+    for uid_update in src.users {
+        if let Some(&idx) = user_positions.get(uid_update.id.id()) {
+            grouped_users[idx].signatures.extend(uid_update.signatures);
+        } else {
+            let idx = grouped_users.len();
+            user_positions.insert(uid_update.id.id().to_vec(), idx);
+            grouped_users.push(uid_update);
+        }
+    }
 
     // User IDs: merge classified signatures into existing UIDs, and admit new
     // UIDs only when they carry at least one verified self-certification.
-    for uid_update in src.users {
-        let classified = classify_component_signatures(
-            primary,
-            Tag::UserId,
-            &uid_update.id,
-            uid_update.signatures,
-        );
+    for uid_update in grouped_users {
         if let Some(existing) = dst
             .users
             .iter_mut()
             .find(|u| u.id.id() == uid_update.id.id())
         {
-            merge_classified_component_sigs(
+            merge_into_existing_component(
                 &mut existing.signatures,
-                classified,
+                uid_update.signatures,
                 primary,
                 Tag::UserId,
                 &existing.id,
             );
         } else {
+            let grouped_sigs = group_by_signed_content(uid_update.signatures);
+            let classified = classify_grouped_component_signatures(
+                primary,
+                Tag::UserId,
+                &uid_update.id,
+                grouped_sigs,
+            );
             if classified.verified_self_certs.is_empty() {
                 log::warn!(
                     "dropping incoming UID '{}' with no verified self-certification",
@@ -973,39 +1148,46 @@ fn merge_details(dst: &mut SignedKeyDetails, src: SignedKeyDetails, primary: &Pu
                 );
                 continue;
             }
-            let mut sigs = Vec::new();
-            merge_classified_component_sigs(
-                &mut sigs,
-                classified,
-                primary,
-                Tag::UserId,
-                &uid_update.id,
-            );
+            let sigs = build_new_component_sigs(classified, primary);
             dst.users.push(SignedUser::new(uid_update.id, sigs));
         }
     }
 
-    // User Attributes: same rules as User IDs.
+    // Collapse duplicate incoming User Attribute packets before verification.
+    let mut grouped_attrs: Vec<SignedUserAttribute> = Vec::new();
     for attr_update in src.user_attributes {
-        let classified = classify_component_signatures(
-            primary,
-            Tag::UserAttribute,
-            &attr_update.attr,
-            attr_update.signatures,
-        );
+        if let Some(existing) = grouped_attrs
+            .iter_mut()
+            .find(|a| a.attr == attr_update.attr)
+        {
+            existing.signatures.extend(attr_update.signatures);
+        } else {
+            grouped_attrs.push(attr_update);
+        }
+    }
+
+    // User Attributes: same rules as User IDs.
+    for attr_update in grouped_attrs {
         if let Some(existing) = dst
             .user_attributes
             .iter_mut()
             .find(|a| a.attr == attr_update.attr)
         {
-            merge_classified_component_sigs(
+            merge_into_existing_component(
                 &mut existing.signatures,
-                classified,
+                attr_update.signatures,
                 primary,
                 Tag::UserAttribute,
                 &existing.attr,
             );
         } else {
+            let grouped_sigs = group_by_signed_content(attr_update.signatures);
+            let classified = classify_grouped_component_signatures(
+                primary,
+                Tag::UserAttribute,
+                &attr_update.attr,
+                grouped_sigs,
+            );
             if classified.verified_self_certs.is_empty() {
                 log::warn!("dropping incoming User Attribute with no verified self-certification");
                 continue;
@@ -1017,14 +1199,7 @@ fn merge_details(dst: &mut SignedKeyDetails, src: SignedKeyDetails, primary: &Pu
                 );
                 continue;
             }
-            let mut sigs = Vec::new();
-            merge_classified_component_sigs(
-                &mut sigs,
-                classified,
-                primary,
-                Tag::UserAttribute,
-                &attr_update.attr,
-            );
+            let sigs = build_new_component_sigs(classified, primary);
             dst.user_attributes
                 .push(SignedUserAttribute::new(attr_update.attr, sigs));
         }
@@ -1203,7 +1378,7 @@ fn merge_subkey_signatures(
         .filter(|s| s.typ() == Some(SignatureType::SubkeyBinding))
         .count();
 
-    for upd in updates {
+    for mut upd in updates {
         let is_revocation = upd.typ() == Some(SignatureType::SubkeyRevocation);
         if let Some(existing) = target.iter_mut().find(|s| same_signed_content(s, &upd)) {
             if existing.typ() == Some(SignatureType::SubkeyBinding) {
@@ -1211,8 +1386,10 @@ fn merge_subkey_signatures(
             }
             merge_unhashed(existing, &upd, ctx);
         } else if is_revocation {
+            sanitize_incoming_unhashed(&mut upd, ctx);
             target.push(upd);
         } else if binding_count < MAX_SELF_SIGNATURES_PER_COMPONENT {
+            sanitize_incoming_unhashed(&mut upd, ctx);
             target.push(upd);
             binding_count += 1;
         }
@@ -1257,10 +1434,11 @@ fn merge_signatures_with_context(
     updates: Vec<Signature>,
     ctx: UnhashedMergeContext<'_>,
 ) {
-    for upd in updates {
+    for mut upd in updates {
         if let Some(existing) = target.iter_mut().find(|s| same_signed_content(s, &upd)) {
             merge_unhashed(existing, &upd, ctx);
         } else {
+            sanitize_incoming_unhashed(&mut upd, ctx);
             target.push(upd);
         }
     }
@@ -1275,13 +1453,137 @@ fn merge_signatures_bounded(
     current_count: &mut usize,
     max_entries: usize,
 ) {
-    for upd in updates {
+    for mut upd in updates {
         if let Some(existing) = target.iter_mut().find(|s| same_signed_content(s, &upd)) {
             merge_unhashed(existing, &upd, ctx);
         } else if *current_count < max_entries {
+            sanitize_incoming_unhashed(&mut upd, ctx);
             target.push(upd);
             *current_count += 1;
         }
+    }
+}
+
+/// Sanitize a first-seen incoming signature's unhashed subpackets in place
+/// using the same allowlist, issuer rules, back-signature verification,
+/// count cap, and per-subpacket size limit as `merge_unhashed`.
+///
+/// Two-pass priority selection reserves slots for essential subpackets
+/// (verified `EmbeddedSignature` on `SubkeyBinding`, plus valid `IssuerFingerprint`
+/// / `IssuerKeyId` when absent from hashed subpackets) before admitting optional
+/// allowlisted metadata (`PolicyURI`, `PreferredKeyServer`, `Notation`,
+/// `SignersUserID`). Verified `EmbeddedSignature` subpackets are exempt from the
+/// 16-KiB optional-metadata byte cap so large post-quantum back-signatures
+/// (e.g. SLH-DSA) are preserved.
+fn sanitize_incoming_unhashed(sig: &mut Signature, ctx: UnhashedMergeContext<'_>) {
+    let remove_indices: Vec<usize> = {
+        let Some(config) = sig.config() else {
+            return;
+        };
+        let n = config.unhashed_subpackets.len();
+        if n == 0 {
+            return;
+        }
+
+        let mut keep = vec![false; n];
+        let mut kept_count = 0usize;
+
+        let mut has_issuer_fp = config
+            .hashed_subpackets()
+            .any(|sp| matches!(sp.data, SubpacketData::IssuerFingerprint(_)));
+        let mut has_issuer_kid = config
+            .hashed_subpackets()
+            .any(|sp| matches!(sp.data, SubpacketData::IssuerKeyId(_)));
+        let is_binding = sig.typ() == Some(SignatureType::SubkeyBinding);
+
+        let mut kept_subpackets: Vec<&pgp::packet::Subpacket> = Vec::new();
+
+        // Pass 1: essential subpackets (verified back-signatures + valid issuers).
+        for (idx, sub) in config.unhashed_subpackets.iter().enumerate() {
+            if kept_count >= MAX_UNHASHED_SUBPACKETS_PER_SIG {
+                break;
+            }
+            if kept_subpackets.contains(&sub) {
+                continue;
+            }
+            let is_essential = match &sub.data {
+                SubpacketData::EmbeddedSignature(backsig) => match ctx {
+                    UnhashedMergeContext::Subkey { primary, subkey } if is_binding => {
+                        backsig.verify_primary_key_binding(subkey, primary).is_ok()
+                    }
+                    _ => false,
+                },
+                SubpacketData::IssuerFingerprint(fp)
+                    if !has_issuer_fp && sub.write_len() <= MAX_UNHASHED_SUBPACKET_BYTES =>
+                {
+                    let ok = match ctx {
+                        UnhashedMergeContext::PrimarySelf(primary)
+                        | UnhashedMergeContext::Subkey { primary, .. } => {
+                            *fp == primary.fingerprint()
+                        }
+                        UnhashedMergeContext::ThirdParty => true,
+                    };
+                    if ok {
+                        has_issuer_fp = true;
+                    }
+                    ok
+                }
+                SubpacketData::IssuerKeyId(kid)
+                    if !has_issuer_kid && sub.write_len() <= MAX_UNHASHED_SUBPACKET_BYTES =>
+                {
+                    let ok = match ctx {
+                        UnhashedMergeContext::PrimarySelf(primary)
+                        | UnhashedMergeContext::Subkey { primary, .. } => {
+                            *kid == primary.legacy_key_id()
+                        }
+                        UnhashedMergeContext::ThirdParty => true,
+                    };
+                    if ok {
+                        has_issuer_kid = true;
+                    }
+                    ok
+                }
+                _ => false,
+            };
+            if is_essential {
+                keep[idx] = true;
+                kept_subpackets.push(sub);
+                kept_count += 1;
+            }
+        }
+
+        // Pass 2: optional allowlisted metadata up to remaining budget.
+        for (idx, sub) in config.unhashed_subpackets.iter().enumerate() {
+            if kept_count >= MAX_UNHASHED_SUBPACKETS_PER_SIG {
+                break;
+            }
+            if keep[idx]
+                || sub.write_len() > MAX_UNHASHED_SUBPACKET_BYTES
+                || kept_subpackets.contains(&sub)
+            {
+                continue;
+            }
+            if matches!(
+                sub.data,
+                SubpacketData::PolicyURI(_)
+                    | SubpacketData::PreferredKeyServer(_)
+                    | SubpacketData::Notation(_)
+                    | SubpacketData::SignersUserID(_)
+            ) {
+                keep[idx] = true;
+                kept_subpackets.push(sub);
+                kept_count += 1;
+            }
+        }
+
+        keep.into_iter()
+            .enumerate()
+            .filter_map(|(idx, kept)| (!kept).then_some(idx))
+            .collect()
+    };
+
+    for idx in remove_indices.into_iter().rev() {
+        let _ = sig.unhashed_subpacket_remove(idx);
     }
 }
 
@@ -1325,7 +1627,8 @@ fn merge_unhashed(target: &mut Signature, source: &Signature, ctx: UnhashedMerge
             if c1.unhashed_subpackets.contains(sub) || to_push.contains(sub) {
                 continue;
             }
-            if sub.write_len() > MAX_UNHASHED_SUBPACKET_BYTES {
+            let is_embedded = matches!(sub.data, SubpacketData::EmbeddedSignature(_));
+            if !is_embedded && sub.write_len() > MAX_UNHASHED_SUBPACKET_BYTES {
                 continue;
             }
 
@@ -1438,5 +1741,84 @@ mod tests {
             UnhashedMergeContext::PrimarySelf(&key.primary_key),
         );
         assert_eq!(merged.len(), 2);
+    }
+
+    #[test]
+    fn duplicate_uid_packets_do_not_reverify_existing_certifications() {
+        use pgp::packet::{SignatureConfig, Subpacket, SubpacketData};
+        use pgp::types::{Password, Timestamp};
+
+        let alice = crate::create_key_simple("", &["alice@example.org"]).unwrap();
+        let secret = crate::internal::parse_secret_key(&alice.secret_key).unwrap();
+        let uid = &secret.details.users[0].id;
+        let base_ts = Timestamp::now().as_secs();
+
+        let make_cert = |offset: u32| {
+            let mut cfg = SignatureConfig::from_key(
+                &mut rand::rng(),
+                &secret.primary_key,
+                SignatureType::CertPositive,
+            )
+            .unwrap();
+            cfg.hashed_subpackets = vec![
+                Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::from_secs(
+                    base_ts - offset,
+                )))
+                .unwrap(),
+                Subpacket::regular(SubpacketData::IssuerFingerprint(
+                    secret.primary_key.fingerprint(),
+                ))
+                .unwrap(),
+            ];
+            cfg.sign_certification(
+                &secret.primary_key,
+                secret.primary_key.public_key(),
+                &Password::empty(),
+                Tag::UserId,
+                uid,
+            )
+            .unwrap()
+        };
+
+        let stored_certs: Vec<Signature> = (1..=60u32).map(make_cert).collect();
+        let mut orig = secret.to_public_key();
+        orig.details.users[0].signatures = stored_certs.clone();
+
+        // Update repeats 20 duplicate UID packets containing only already-stored certs.
+        let mut repeat_update = orig.clone();
+        repeat_update.details.users = (0..20)
+            .map(|_| SignedUser::new(uid.clone(), stored_certs.clone()))
+            .collect();
+
+        VERIFY_CERT_CALLS.with(|c| c.set(0));
+        let mut merged = orig.clone();
+        merge_public_key(&mut merged, repeat_update);
+        let repeat_calls = VERIFY_CERT_CALLS.with(|c| c.get());
+        assert_eq!(
+            repeat_calls, 0,
+            "repeating already-stored certifications across 20 duplicate UID packets \
+             must perform 0 redundant verify_certification calls, got {repeat_calls}"
+        );
+        assert_eq!(merged.details.users[0].signatures.len(), 60);
+
+        // Now repeat 1 genuinely new cert across 20 duplicate UID packets alongside the
+        // 60 stored certs. The new cert must be verified once and existing certs counted once.
+        let new_cert = make_cert(1000);
+        let mut sigs_with_new = stored_certs;
+        sigs_with_new.push(new_cert);
+        let mut add_update = orig.clone();
+        add_update.details.users = (0..20)
+            .map(|_| SignedUser::new(uid.clone(), sigs_with_new.clone()))
+            .collect();
+
+        VERIFY_CERT_CALLS.with(|c| c.set(0));
+        let mut merged_add = orig;
+        merge_public_key(&mut merged_add, add_update);
+        let add_calls = VERIFY_CERT_CALLS.with(|c| c.get());
+        assert_eq!(merged_add.details.users[0].signatures.len(), 61);
+        assert!(
+            add_calls <= 62,
+            "expected at most 1 new verification + 1 existing-count pass (<= 62), got {add_calls}"
+        );
     }
 }
