@@ -15,7 +15,9 @@ use crate::internal::{
     validate_direct_signature, verified_user_id_revocation,
 };
 #[cfg(feature = "network")]
-use crate::internal::{fingerprint_to_hex, keyid_to_hex, most_recent_verified_binding_sig};
+use crate::internal::{
+    fingerprint_to_hex, keyid_to_hex, most_recent_verified_binding_sig, subkey_binding_can_sign,
+};
 use pgp::composed::{Deserializable, SignedPublicKey};
 use pgp::ser::Serialize;
 use pgp::types::{KeyDetails, Timestamp};
@@ -176,7 +178,8 @@ pub fn fetch_key_by_email(email: &str) -> Result<Vec<u8>> {
 /// * `keyserver` - Optional keyserver URL (defaults to keys.openpgp.org)
 ///
 /// # Returns
-/// The matching certificate, including updates without User IDs.
+/// The matching certificate, including updates without User IDs. A signing
+/// subkey must also have signed a binding to the returned primary key.
 ///
 /// # Errors
 /// Invalid identifiers return [`Error::InvalidInput`]. A missing or mismatched
@@ -205,7 +208,8 @@ pub fn fetch_key_by_fingerprint(fingerprint: &str, keyserver: Option<&str>) -> R
 /// * `keyserver` - Optional keyserver URL (defaults to keys.openpgp.org)
 ///
 /// # Returns
-/// The matching certificate, including updates without User IDs.
+/// The matching certificate, including updates without User IDs. A signing
+/// subkey must also have signed a binding to the returned primary key.
 ///
 /// # Errors
 /// Invalid identifiers return [`Error::InvalidInput`]. A missing or mismatched
@@ -240,6 +244,22 @@ impl Identifier {
     }
 }
 
+/// Require a signing subkey's back signature on the latest verified binding.
+/// An older binding cannot supply a missing back signature.
+#[cfg(feature = "network")]
+fn has_verified_lookup_binding(
+    primary: &pgp::packet::PublicKey,
+    subkey: &pgp::composed::SignedPublicSubKey,
+) -> bool {
+    let Some(binding) = most_recent_verified_binding_sig(primary, subkey) else {
+        return false;
+    };
+    !subkey_binding_can_sign(binding)
+        || binding
+            .embedded_signature()
+            .is_some_and(|sig| sig.verify_primary_key_binding(&subkey.key, primary).is_ok())
+}
+
 /// A server may return the primary certificate for a subkey lookup. Require
 /// a verified binding even for refreshes of expired or revoked subkeys.
 #[cfg(feature = "network")]
@@ -263,8 +283,7 @@ fn fetch_by_identifier(input: &str, keyserver: Option<&str>, kind: Identifier) -
     let primary = &key.primary_key;
     if !kind.matches(primary, &id)
         && !key.public_subkeys.iter().any(|subkey| {
-            kind.matches(&subkey.key, &id)
-                && most_recent_verified_binding_sig(primary, subkey).is_some()
+            kind.matches(&subkey.key, &id) && has_verified_lookup_binding(primary, subkey)
         })
     {
         return Err(Error::KeyNotFound(format!(

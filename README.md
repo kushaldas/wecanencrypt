@@ -272,9 +272,11 @@ with a trusted source before relying on a newly discovered key.
 
 For refreshes, prefer a known full fingerprint. VKS accepts V4 and V6
 fingerprints and 16-digit hexadecimal key IDs for primary keys and bound
-subkeys. These lookups can retrieve revocations and certificates without
-User IDs. A VKS HTTP 404 returns `Error::KeyNotFound`. Other HTTP failures
-return `Error::Network` with the status. Back off after HTTP 429.
+subkeys. If the latest verified binding grants signing use, the lookup also
+checks the subkey's embedded signature over the primary key and subkey.
+These lookups can retrieve revocations and certificates without User IDs.
+A VKS HTTP 404 returns `Error::KeyNotFound`. Other HTTP failures return
+`Error::Network` with the status. Back off after HTTP 429.
 
 WKD and VKS accept responses up to 64 MiB, including ASCII armor. Enable
 the `pqc` feature to process V6 post-quantum certificates.
@@ -375,6 +377,7 @@ cargo fmt --check
 cargo clippy --all-targets --features card-pcsc -- -D warnings
 cargo test --features card-pcsc --test '*'
 cargo test --features dane --lib
+cargo test --locked --no-default-features --features dane --test network_dane
 cargo publish --dry-run
 ```
 

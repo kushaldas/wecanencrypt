@@ -17,11 +17,18 @@ use wecanencrypt::{
 const EMAIL: &str = "alice@example.org";
 const TIMEOUT: Duration = Duration::from_secs(5);
 
-fn lookup(records: &[&[u8]], tcp: bool) -> Result<Vec<u8>> {
+#[derive(Clone, Copy, Debug)]
+enum Reply {
+    Udp,
+    Tcp,
+    TruncatedTcp,
+}
+
+fn lookup(records: &[&[u8]], reply: Reply) -> Result<Vec<u8>> {
     let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
     udp.set_read_timeout(Some(TIMEOUT)).unwrap();
     let addr = udp.local_addr().unwrap();
-    let listener = tcp.then(|| TcpListener::bind(addr).unwrap());
+    let listener = (!matches!(reply, Reply::Udp)).then(|| TcpListener::bind(addr).unwrap());
     std::thread::scope(|scope| {
         let server = scope.spawn(|| {
             let mut buf = [0; 4096];
@@ -36,6 +43,7 @@ fn lookup(records: &[&[u8]], tcp: bool) -> Result<Vec<u8>> {
                     RData::OPENPGPKEY(OPENPGPKEY::new(record.to_vec())),
                 ));
             }
+            response.metadata.truncation = matches!(reply, Reply::TruncatedTcp);
             let answer = response.to_vec().unwrap();
             let Some(listener) = &listener else {
                 udp.send_to(&answer, peer).unwrap();
@@ -91,15 +99,27 @@ fn all_records_contribute_to_revocation_and_selection() {
     let uid_revoked =
         binary(&get_pub_key(&revoke_uid(&alice.secret_key, EMAIL, "").unwrap()).unwrap());
     let replacement = binary(&create_key_simple("", &[EMAIL]).unwrap().public_key);
-    for tcp in [false, true] {
+    for reply in [Reply::Udp, Reply::Tcp] {
         for update in [&revoked, &uid_revoked] {
             for (first, second) in [(&original, update), (update, &original)] {
                 assert!(
-                    matches!(lookup(&[first, second], tcp), Err(Error::KeyNotFound(_))),
-                    "TCP fallback: {tcp}"
+                    matches!(lookup(&[first, second], reply), Err(Error::KeyNotFound(_))),
+                    "{reply:?}"
                 );
             }
         }
-        assert_eq!(lookup(&[&revoked, &replacement], tcp).unwrap(), replacement);
+        assert_eq!(
+            lookup(&[&revoked, &replacement], reply).unwrap(),
+            replacement
+        );
     }
+}
+
+#[test]
+fn truncated_tcp_answer_cannot_establish_a_match() {
+    let alice = binary(&create_key_simple("", &[EMAIL]).unwrap().public_key);
+    assert!(matches!(
+        lookup(&[&alice], Reply::TruncatedTcp),
+        Err(Error::Network(message)) if message.contains("Truncated DNS response over TCP")
+    ));
 }

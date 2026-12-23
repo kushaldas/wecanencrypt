@@ -25,8 +25,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Encode email addresses in VKS paths and WKD queries so characters such
   as `+`, `/` and `#` reach the server intact.
 - VKS lookups accept V4 and V6 subkey fingerprints and long key IDs only
-  when the primary key signed the subkey binding. Fingerprint and key ID
-  lookups continue to work without User IDs.
+  when the primary key signed the subkey binding. Signing subkeys must
+  also provide a valid embedded signature binding them to that primary.
+  Fingerprint and key ID lookups continue to work without User IDs.
 - Distinguish missing keys from rate limits and other HTTP errors. Enforce
   the HTTP response limit while reading, even without a content length.
 

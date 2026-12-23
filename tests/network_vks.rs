@@ -155,31 +155,33 @@ fn v4_and_v6_primary_and_bound_subkey_lookups_work_without_uids() {
         assert!(by_email(generated.public_key.as_bytes()).is_ok());
         key.details.users.clear();
         let data = key.to_bytes().unwrap();
-        let subkey = &key.public_subkeys[0].key;
-        let sub_fp = hex::encode_upper(subkey.fingerprint().as_bytes());
-        let sub_id = hex::encode_upper(subkey.legacy_key_id().as_ref());
-        for fp in [&generated.fingerprint, &sub_fp] {
-            let input = format!("0x{}", fp.to_lowercase());
+        let fp = &generated.fingerprint;
+        let bytes = lookup(&format!("by-fingerprint/{fp}"), 200, &data, |server| {
+            fetch_key_by_fingerprint(&format!("0x{}", fp.to_lowercase()), Some(server))
+        })
+        .unwrap();
+        assert_eq!(bytes, data);
+
+        // Exercise both signing subkeys with back signatures and non-signing
+        // subkeys that do not require one.
+        for subkey in &key.public_subkeys {
+            let fp = hex::encode_upper(subkey.key.fingerprint().as_bytes());
+            let id = hex::encode_upper(subkey.key.legacy_key_id().as_ref());
             let bytes = lookup(&format!("by-fingerprint/{fp}"), 200, &data, |server| {
-                fetch_key_by_fingerprint(&input, Some(server))
+                fetch_key_by_fingerprint(&fp, Some(server))
+            })
+            .unwrap();
+            assert_eq!(bytes, data);
+            let bytes = lookup(&format!("by-keyid/{id}"), 200, &data, |server| {
+                fetch_key_by_keyid(&id.to_lowercase(), Some(server))
             })
             .unwrap();
             assert_eq!(bytes, data);
         }
-        let bytes = lookup(&format!("by-keyid/{sub_id}"), 200, &data, |server| {
-            fetch_key_by_keyid(&sub_id.to_lowercase(), Some(server))
-        })
-        .unwrap();
-        assert_eq!(bytes, data);
     }
 }
 
-#[test]
-fn unrelated_primary_cannot_claim_a_subkey() {
-    let alice = alice_key();
-    let bob = create_key_simple("", &["bob@example.org"]).unwrap();
-    let mut key = public(bob.public_key.as_bytes());
-    key.public_subkeys = public(alice.public_key.as_bytes()).public_subkeys;
+fn assert_subkey_lookups_rejected(key: &SignedPublicKey) {
     let sub = &key.public_subkeys[0].key;
     let fp = hex::encode_upper(sub.fingerprint().as_bytes());
     let id = hex::encode_upper(sub.legacy_key_id().as_ref());
@@ -192,6 +194,73 @@ fn unrelated_primary_cannot_claim_a_subkey() {
     });
     assert!(matches!(by_fp, Err(Error::KeyNotFound(_))));
     assert!(matches!(by_id, Err(Error::KeyNotFound(_))));
+}
+
+#[test]
+fn unrelated_primary_cannot_claim_a_subkey() {
+    let alice = alice_key();
+    let bob = create_key_simple("", &["bob@example.org"]).unwrap();
+    let mut key = public(bob.public_key.as_bytes());
+    key.public_subkeys = public(alice.public_key.as_bytes()).public_subkeys;
+    assert_subkey_lookups_rejected(&key);
+}
+
+#[test]
+fn signing_subkey_requires_a_back_signature_for_the_returned_primary() {
+    use pgp::composed::SignedSecretKey;
+    use pgp::packet::{SignatureConfig, SignatureType, Subpacket, SubpacketData};
+    use pgp::types::{Password, Timestamp};
+
+    let alice = public(alice_key().public_key.as_bytes());
+    let signing = alice
+        .public_subkeys
+        .iter()
+        .find(|sub| sub.signatures[0].key_flags().sign())
+        .unwrap();
+    let original = &signing.signatures[0];
+    let backsig = original.embedded_signature().unwrap();
+    backsig
+        .verify_primary_key_binding(&signing.key, &alice.primary_key)
+        .unwrap();
+
+    let bob = create_key_simple("", &["bob@example.org"]).unwrap();
+    let secret = SignedSecretKey::from_bytes(bob.secret_key.as_slice()).unwrap();
+    let mut key = secret.to_public_key();
+    key.public_subkeys = vec![signing.clone()];
+
+    // The outer binding verifies in both cases. The subkey has either
+    // supplied no back signature or signed a different primary.
+    for embedded in [None, Some(backsig)] {
+        let mut cfg = SignatureConfig::from_key(
+            &mut rand::rng(),
+            &secret.primary_key,
+            SignatureType::SubkeyBinding,
+        )
+        .unwrap();
+        cfg.hashed_subpackets = vec![
+            Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap(),
+            Subpacket::regular(SubpacketData::KeyFlags(original.key_flags())).unwrap(),
+        ];
+        if let Some(sig) = embedded {
+            cfg.hashed_subpackets.push(
+                Subpacket::regular(SubpacketData::EmbeddedSignature(Box::new(sig.clone())))
+                    .unwrap(),
+            );
+        }
+        let binding = cfg
+            .sign_subkey_binding(
+                &secret.primary_key,
+                &key.primary_key,
+                &Password::empty(),
+                &signing.key,
+            )
+            .unwrap();
+        binding
+            .verify_subkey_binding(&key.primary_key, &signing.key)
+            .unwrap();
+        key.public_subkeys[0].signatures = vec![binding];
+        assert_subkey_lookups_rejected(&key);
+    }
 }
 
 #[test]

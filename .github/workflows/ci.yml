@@ -104,6 +104,9 @@ jobs:
       - name: Run tests (without card)
         run: cargo test --features card --test '*'
 
+      - name: Test DANE lookups over UDP and TCP
+        run: cargo test --locked --no-default-features --features dane --test network_dane
+
       - name: Run card tests
         run: cargo test --features card --test card_tests -- --ignored --test-threads=1
 
