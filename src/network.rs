@@ -10,13 +10,76 @@
 //! worker thread when integrating with async applications.
 
 use crate::error::{Error, Result};
-use crate::internal::parse_key;
+use crate::internal::{
+    extract_uid_email, get_key_expiration, is_live_uid_certification, is_primary_key_revoked,
+    validate_direct_signature, verified_user_id_revocation,
+};
 #[cfg(feature = "network")]
-use crate::internal::{fingerprint_to_hex, keyid_to_hex};
+use crate::internal::{fingerprint_to_hex, keyid_to_hex, most_recent_verified_binding_sig};
+use pgp::composed::{Deserializable, SignedPublicKey};
+use pgp::ser::Serialize;
+use pgp::types::Timestamp;
 
-/// Maximum response size for key fetches (10 MB).
+/// Bound the HTTP body including ASCII armor. V6 PQC certificates can
+/// accumulate large signatures across subkey renewals and certifications.
 #[cfg(feature = "network")]
-const MAX_KEY_RESPONSE_SIZE: u64 = 10 * 1024 * 1024;
+const MAX_KEY_RESPONSE_SIZE: u64 = 64 * 1024 * 1024;
+
+/// Return only the matching certificate and live, self-certified identities.
+/// A server can verify mailbox control. A self-signature alone proves only
+/// that the key holder certified the address. Never forward unchecked
+/// trailing certificates from a directory response to an importer.
+fn verified_email_key(bytes: &[u8], email: &str) -> Result<Vec<u8>> {
+    let (keys, headers) = SignedPublicKey::from_reader_many(bytes)?;
+    let now = Timestamp::now();
+    for key in keys {
+        let mut key = key?;
+        let primary = &key.primary_key;
+        if is_primary_key_revoked(&key)
+            || validate_direct_signature(primary, &key.details).is_err()
+            || get_key_expiration(&key).is_some_and(|end| end <= std::time::SystemTime::now())
+        {
+            continue;
+        }
+        // A revocation may be attached to a separate copy of the same UID.
+        let revoked: std::collections::HashSet<_> = key
+            .details
+            .users
+            .iter()
+            .filter(|user| verified_user_id_revocation(primary, user).is_some())
+            .map(|user| user.id.id().to_vec())
+            .collect();
+        key.details.users.retain(|user| {
+            let Ok(uid) = std::str::from_utf8(user.id.id()) else {
+                return false;
+            };
+            // Reject ambiguous UIDs with multiple bracketed addresses.
+            !revoked.contains(user.id.id())
+                && !uid.chars().any(char::is_control)
+                && uid.matches('<').count() <= 1
+                && extract_uid_email(uid).is_some_and(|addr| addr.eq_ignore_ascii_case(email))
+                && user
+                    .signatures
+                    .iter()
+                    .any(|sig| is_live_uid_certification(primary, user, sig, now))
+        });
+        if !key.details.users.is_empty() {
+            return encode_public_key(&key, headers.is_some());
+        }
+    }
+    Err(Error::KeyNotFound(format!(
+        "No verified User ID for {email}"
+    )))
+}
+
+/// Preserve the transport format while returning only the checked public key.
+fn encode_public_key(key: &SignedPublicKey, armored: bool) -> Result<Vec<u8>> {
+    if armored {
+        Ok(key.to_armored_bytes(None.into())?)
+    } else {
+        Ok(key.to_bytes()?)
+    }
+}
 
 /// Fetch a key from Web Key Directory (WKD) by email address.
 ///
@@ -27,7 +90,12 @@ const MAX_KEY_RESPONSE_SIZE: u64 = 10 * 1024 * 1024;
 /// * `email` - Email address to look up
 ///
 /// # Returns
-/// The key data if found.
+/// A public certificate with live self-certified User IDs matching the address.
+/// WKD relies on the domain's publication policy for mailbox ownership.
+///
+/// # Errors
+/// Returns an error for invalid input, network or parsing failures, or
+/// when no live, verified match is available.
 ///
 /// # Example
 /// ```no_run
@@ -52,37 +120,36 @@ pub fn fetch_key_by_email(email: &str) -> Result<Vec<u8>> {
 
     for url in urls {
         match client.get(&url).send() {
+            Ok(response) if response.status() == reqwest::StatusCode::OK => {
+                return verified_email_key(&read_response_limited(response)?, email);
+            }
+            Ok(response) if response.status() == reqwest::StatusCode::NOT_FOUND => {}
             Ok(response) => {
-                if response.status().is_success() {
-                    let bytes = read_response_limited(response)?;
-
-                    // Verify it's a valid key
-                    let _ = parse_key(&bytes)?;
-
-                    return Ok(bytes);
-                }
+                last_error = Some(format!("WKD lookup failed (HTTP {})", response.status()))
             }
-            Err(e) => {
-                last_error = Some(e.to_string());
-            }
+            Err(err) => last_error = Some(err.without_url().to_string()),
         }
     }
 
-    Err(Error::KeyNotFound(format!(
-        "No key found for email '{}': {}",
-        email,
-        last_error.unwrap_or_else(|| "Not found".to_string())
-    )))
+    match last_error {
+        Some(message) => Err(Error::Network(message)),
+        None => Err(Error::KeyNotFound(format!("No WKD key for {email}"))),
+    }
 }
 
-/// Fetch a key from an HKP keyserver by fingerprint.
+/// Fetch a public certificate by primary or bound subkey fingerprint via VKS.
 ///
 /// # Arguments
-/// * `fingerprint` - The key fingerprint (40 hex characters)
+/// * `fingerprint` - The key fingerprint (40 or 64 hex characters)
 /// * `keyserver` - Optional keyserver URL (defaults to keys.openpgp.org)
 ///
 /// # Returns
-/// The key data if found.
+/// The matching certificate, including updates without User IDs.
+///
+/// # Errors
+/// Invalid identifiers return [`Error::InvalidInput`]. A missing or mismatched
+/// key returns [`Error::KeyNotFound`]. HTTP failures other than 404 return
+/// [`Error::Network`] with the status. Invalid certificates fail parsing.
 ///
 /// # Example
 /// ```no_run
@@ -96,53 +163,22 @@ pub fn fetch_key_by_email(email: &str) -> Result<Vec<u8>> {
 /// ```
 #[cfg(feature = "network")]
 pub fn fetch_key_by_fingerprint(fingerprint: &str, keyserver: Option<&str>) -> Result<Vec<u8>> {
-    let server = keyserver.unwrap_or("https://keys.openpgp.org");
-    let url = format!(
-        "{}/vks/v1/by-fingerprint/{}",
-        server,
-        fingerprint.to_uppercase()
-    );
-
-    let client = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .map_err(|e| Error::Network(e.to_string()))?;
-
-    let response = client
-        .get(&url)
-        .send()
-        .map_err(|e| Error::Network(e.to_string()))?;
-
-    if !response.status().is_success() {
-        return Err(Error::KeyNotFound(format!(
-            "Key not found on keyserver: {}",
-            fingerprint
-        )));
-    }
-
-    let bytes = read_response_limited(response)?;
-
-    // Verify it's a valid key and matches the requested fingerprint
-    let (public_key, _) = parse_key(&bytes)?;
-    let fetched_fp = fingerprint_to_hex(&public_key.primary_key);
-    if fetched_fp != fingerprint.to_uppercase() {
-        return Err(Error::KeyNotFound(format!(
-            "Fetched key fingerprint {} does not match requested {}",
-            fetched_fp, fingerprint
-        )));
-    }
-
-    Ok(bytes)
+    fetch_by_identifier(fingerprint, keyserver, Identifier::Fingerprint)
 }
 
-/// Fetch a key from an HKP keyserver by key ID.
+/// Fetch a public certificate by primary or bound subkey long key ID via VKS.
 ///
 /// # Arguments
 /// * `key_id` - The key ID (16 hex characters)
 /// * `keyserver` - Optional keyserver URL (defaults to keys.openpgp.org)
 ///
 /// # Returns
-/// The key data if found.
+/// The matching certificate, including updates without User IDs.
+///
+/// # Errors
+/// Invalid identifiers return [`Error::InvalidInput`]. A missing or mismatched
+/// key returns [`Error::KeyNotFound`]. HTTP failures other than 404 return
+/// [`Error::Network`] with the status. Invalid certificates fail parsing.
 ///
 /// # Example
 /// ```no_run
@@ -153,46 +189,58 @@ pub fn fetch_key_by_fingerprint(fingerprint: &str, keyserver: Option<&str>) -> R
 /// ```
 #[cfg(feature = "network")]
 pub fn fetch_key_by_keyid(key_id: &str, keyserver: Option<&str>) -> Result<Vec<u8>> {
-    let server = keyserver.unwrap_or("https://keys.openpgp.org");
-    let url = format!("{}/vks/v1/by-keyid/{}", server, key_id.to_uppercase());
+    fetch_by_identifier(key_id, keyserver, Identifier::KeyId)
+}
 
-    let client = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .map_err(|e| Error::Network(e.to_string()))?;
+#[cfg(feature = "network")]
+enum Identifier {
+    Fingerprint,
+    KeyId,
+}
 
-    let response = client
-        .get(&url)
-        .send()
-        .map_err(|e| Error::Network(e.to_string()))?;
-
-    if !response.status().is_success() {
-        return Err(Error::KeyNotFound(format!(
-            "Key not found on keyserver: {}",
-            key_id
-        )));
-    }
-
-    let bytes = read_response_limited(response)?;
-
-    // Verify it's a valid key and matches the requested key ID
-    let (public_key, _) = parse_key(&bytes)?;
-    let fetched_keyid = keyid_to_hex(&public_key.primary_key);
-    if fetched_keyid != key_id.to_uppercase() {
-        // Also check subkey IDs - the key ID might refer to a subkey
-        let subkey_match = public_key
-            .public_subkeys
-            .iter()
-            .any(|sk| keyid_to_hex(&sk.key) == key_id.to_uppercase());
-        if !subkey_match {
-            return Err(Error::KeyNotFound(format!(
-                "Fetched key ID {} does not match requested {}",
-                fetched_keyid, key_id
-            )));
+#[cfg(feature = "network")]
+impl Identifier {
+    fn matches(&self, key: &impl pgp::types::KeyDetails, id: &str) -> bool {
+        match self {
+            Self::Fingerprint => fingerprint_to_hex(key) == id,
+            Self::KeyId => keyid_to_hex(key) == id,
         }
     }
+}
 
-    Ok(bytes)
+/// A server may return the primary certificate for a subkey lookup. Require
+/// a verified binding even for refreshes of expired or revoked subkeys.
+#[cfg(feature = "network")]
+fn fetch_by_identifier(input: &str, keyserver: Option<&str>, kind: Identifier) -> Result<Vec<u8>> {
+    let id = input
+        .strip_prefix("0x")
+        .or_else(|| input.strip_prefix("0X"))
+        .unwrap_or(input);
+    let endpoint = match kind {
+        Identifier::Fingerprint if matches!(id.len(), 40 | 64) => "by-fingerprint",
+        Identifier::KeyId if id.len() == 16 => "by-keyid",
+        _ => return Err(Error::InvalidInput("Invalid VKS identifier length".into())),
+    };
+    if !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(Error::InvalidInput(
+            "Expected a hexadecimal VKS identifier".into(),
+        ));
+    }
+    let id = id.to_ascii_uppercase();
+    let bytes = vks_get(keyserver, endpoint, &id)?;
+    let (key, headers) = SignedPublicKey::from_reader_single(bytes.as_slice())?;
+    let primary = &key.primary_key;
+    if !kind.matches(primary, &id)
+        && !key.public_subkeys.iter().any(|subkey| {
+            kind.matches(&subkey.key, &id)
+                && most_recent_verified_binding_sig(primary, subkey).is_some()
+        })
+    {
+        return Err(Error::KeyNotFound(format!(
+            "Certificate does not match {id}"
+        )));
+    }
+    encode_public_key(&key, headers.is_some())
 }
 
 /// Fetch a key from a VKS keyserver by email address.
@@ -208,7 +256,14 @@ pub fn fetch_key_by_keyid(key_id: &str, keyserver: Option<&str>) -> Result<Vec<u
 /// * `keyserver` - Optional keyserver URL (defaults to keys.openpgp.org)
 ///
 /// # Returns
-/// The key data if found.
+/// A public certificate containing only live self-certified User IDs for
+/// this address. The selected VKS must be trusted to verify mailbox control.
+/// This function never falls back to another lookup method.
+///
+/// # Errors
+/// Returns [`Error::InvalidInput`] for malformed addresses, [`Error::KeyNotFound`]
+/// for HTTP 404 or no verified match, and [`Error::Network`] for other HTTP
+/// failures including 429 and 5xx. Invalid certificates fail parsing.
 ///
 /// # Example
 /// ```no_run
@@ -219,72 +274,102 @@ pub fn fetch_key_by_keyid(key_id: &str, keyserver: Option<&str>) -> Result<Vec<u
 /// ```
 #[cfg(feature = "network")]
 pub fn fetch_key_by_email_from_keyserver(email: &str, keyserver: Option<&str>) -> Result<Vec<u8>> {
+    parse_email(email)?;
+    let bytes = vks_get(keyserver, "by-email", email)?;
+    verified_email_key(&bytes, email)
+}
+
+/// Encode the query as one URI component, even for addresses with +, / or #.
+#[cfg(feature = "network")]
+fn encode_component(value: &str) -> String {
+    use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
+    const RESERVED: &percent_encoding::AsciiSet = &NON_ALPHANUMERIC
+        .remove(b'-')
+        .remove(b'.')
+        .remove(b'_')
+        .remove(b'~');
+    utf8_percent_encode(value, RESERVED).to_string()
+}
+
+/// Keep lookups on the chosen VKS endpoint. A redirect could bypass the
+/// server's by-email publication policy or disclose the query elsewhere.
+#[cfg(feature = "network")]
+fn vks_get(keyserver: Option<&str>, endpoint: &str, value: &str) -> Result<Vec<u8>> {
     let server = keyserver.unwrap_or("https://keys.openpgp.org");
-    let url = format!("{}/vks/v1/by-email/{}", server, email);
-
-    let client = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .map_err(|e| Error::Network(e.to_string()))?;
-
-    let response = client
-        .get(&url)
-        .send()
-        .map_err(|e| Error::Network(e.to_string()))?;
-
-    if !response.status().is_success() {
-        return Err(Error::KeyNotFound(format!(
-            "Key not found on keyserver for email: {}",
-            email
-        )));
+    let mut url = reqwest::Url::parse(server)
+        .map_err(|_| Error::InvalidInput("Invalid VKS server URL".into()))?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(Error::InvalidInput(
+            "Expected an HTTP(S) VKS base URL".into(),
+        ));
     }
+    url.set_path(&format!(
+        "{}/vks/v1/{endpoint}/{}",
+        url.path().trim_end_matches('/'),
+        encode_component(value)
+    ));
+    let response = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .and_then(|client| client.get(url).send())
+        .map_err(|e| Error::Network(e.without_url().to_string()))?;
 
-    let bytes = read_response_limited(response)?;
+    let status = response.status();
+    match status {
+        reqwest::StatusCode::OK => read_response_limited(response),
+        reqwest::StatusCode::NOT_FOUND => Err(Error::KeyNotFound(format!("No key for {value}"))),
+        reqwest::StatusCode::TOO_MANY_REQUESTS => {
+            Err(Error::Network(format!("VKS rate limited (HTTP {status})")))
+        }
+        _ => Err(Error::Network(format!("VKS lookup failed (HTTP {status})"))),
+    }
+}
 
-    // Verify it's a valid key
-    let _ = parse_key(&bytes)?;
+/// Enforce the limit while reading, including responses without Content-Length.
+#[cfg(feature = "network")]
+fn read_response_limited(response: reqwest::blocking::Response) -> Result<Vec<u8>> {
+    let length = response.content_length();
+    read_key_body(response, length, MAX_KEY_RESPONSE_SIZE)
+}
 
+#[cfg(feature = "network")]
+fn read_key_body(mut body: impl std::io::Read, length: Option<u64>, limit: u64) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let too_large = || Error::Network(format!("Key response exceeds {limit} bytes"));
+    if length.is_some_and(|len| len > limit) {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::new();
+    let read_error = |e: std::io::Error| Error::Network(e.to_string());
+    body.by_ref()
+        .take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(read_error)?;
+    // Probe separately so an oversized body cannot double the Vec for one byte.
+    if bytes.len() as u64 == limit && body.read(&mut [0]).map_err(read_error)? != 0 {
+        return Err(too_large());
+    }
     Ok(bytes)
 }
 
-/// Read response bytes with a size limit to prevent DoS from oversized responses.
-#[cfg(feature = "network")]
-fn read_response_limited(response: reqwest::blocking::Response) -> Result<Vec<u8>> {
-    // Check Content-Length header if available
-    if let Some(len) = response.content_length() {
-        if len > MAX_KEY_RESPONSE_SIZE {
-            return Err(Error::Network(format!(
-                "Response too large: {} bytes (max {})",
-                len, MAX_KEY_RESPONSE_SIZE
-            )));
-        }
-    }
-
-    let bytes = response
-        .bytes()
-        .map_err(|e| Error::Network(e.to_string()))?;
-
-    if bytes.len() as u64 > MAX_KEY_RESPONSE_SIZE {
-        return Err(Error::Network(format!(
-            "Response too large: {} bytes (max {})",
-            bytes.len(),
-            MAX_KEY_RESPONSE_SIZE
-        )));
-    }
-
-    Ok(bytes.to_vec())
-}
-
-/// Parse email into local part and domain.
+/// Require a bare address and keep URI delimiters out of the WKD host.
 fn parse_email(email: &str) -> Result<(String, String)> {
-    let parts: Vec<&str> = email.split('@').collect();
-    if parts.len() != 2 {
-        return Err(Error::InvalidInput(format!(
-            "Invalid email address: {}",
-            email
-        )));
+    let invalid = || Error::InvalidInput("Expected a bare email address".into());
+    let (local, domain) = email.split_once('@').ok_or_else(invalid)?;
+    if local.is_empty()
+        || local.contains(['<', '>'])
+        || email.chars().any(|c| c.is_whitespace() || c.is_control())
+        || domain.split('.').any(|label| {
+            label.is_empty() || !label.chars().all(|c| c.is_alphanumeric() || c == '-')
+        })
+    {
+        return Err(invalid());
     }
-    Ok((parts[0].to_lowercase(), parts[1].to_lowercase()))
+    Ok((local.to_lowercase(), domain.to_lowercase()))
 }
 
 /// Generate WKD URLs for a given email address.
@@ -301,6 +386,7 @@ fn wkd_urls(local: &str, domain: &str) -> Vec<String> {
         zbase32_encode(&result)
     };
 
+    let local = encode_component(local);
     vec![
         // Advanced method
         format!(
@@ -594,6 +680,12 @@ fn dns_query_tcp(name: &str, resolver: &str, wire: &[u8]) -> Result<Vec<u8>> {
 ///   If `None`, uses the system's configured DNS resolver (from `/etc/resolv.conf`
 ///   on Linux/macOS, or platform-appropriate method on Windows).
 ///
+/// Only live self-certified User IDs matching the address are returned.
+///
+/// # Errors
+/// Invalid addresses, DNS errors, malformed certificates and missing or
+/// unverified bindings fail the lookup.
+///
 /// # DNSSEC
 ///
 /// This function does not perform local DNSSEC validation. For production use,
@@ -623,10 +715,7 @@ pub fn fetch_key_by_email_from_dane(email: &str, dns_resolver: Option<&str>) -> 
 
     let key_bytes = dns_query(&name, &resolver)?;
 
-    // Validate that the returned data is a valid OpenPGP key
-    parse_key(&key_bytes)?;
-
-    Ok(key_bytes)
+    verified_email_key(&key_bytes, email)
 }
 
 #[cfg(test)]
@@ -659,6 +748,23 @@ mod tests {
         assert_eq!(urls.len(), 2);
         assert!(urls[0].contains("openpgpkey.example.com"));
         assert!(urls[1].contains("example.com/.well-known"));
+        for url in wkd_urls("a+b&c", "example.com") {
+            assert!(url.ends_with("?l=a%2Bb%26c"));
+        }
+    }
+
+    #[cfg(feature = "network")]
+    #[test]
+    fn response_size_limit_checks_headers_and_streams() {
+        let data = b"abcde";
+        assert_eq!(read_key_body(&data[..4], None, 4).unwrap(), b"abcd");
+        for length in [None, Some(3), Some(5)] {
+            let mut reader = std::io::Cursor::new(data);
+            let error = read_key_body(&mut reader, length, 4).unwrap_err();
+            assert!(matches!(error, Error::Network(msg) if msg.contains("exceeds")));
+            // An excessive declared length must fail before reading any bytes.
+            assert_eq!(reader.position(), if length == Some(5) { 0 } else { 5 });
+        }
     }
 
     #[test]

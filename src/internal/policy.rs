@@ -247,6 +247,20 @@ fn is_signature_live_at(sig: &Signature, at: Timestamp) -> bool {
     signature_window(sig).is_some_and(|window| window.contains(&i64::from(at.as_secs())))
 }
 
+/// A live self-certification must cover this exact User ID and primary key.
+pub(crate) fn is_live_uid_certification(
+    primary: &pgp::packet::PublicKey,
+    user: &SignedUser,
+    sig: &Signature,
+    at: Timestamp,
+) -> bool {
+    is_certification_signature(sig)
+        && is_signature_live_at(sig, at)
+        && sig
+            .verify_certification(primary, Tag::UserId, &user.id)
+            .is_ok()
+}
+
 /// For each distinct raw UID, return the most recent cryptographically verified
 /// self-certification live at `at`.
 fn live_verified_v4_uid_certs_at<'a>(
@@ -258,13 +272,7 @@ fn live_verified_v4_uid_certs_at<'a>(
         std::collections::HashMap::new();
     for user in &details.users {
         for sig in &user.signatures {
-            if !is_certification_signature(sig) || !is_signature_live_at(sig, at) {
-                continue;
-            }
-            if sig
-                .verify_certification(primary, Tag::UserId, &user.id)
-                .is_err()
-            {
+            if !is_live_uid_certification(primary, user, sig, at) {
                 continue;
             }
             let Some(created) = sig.created() else {

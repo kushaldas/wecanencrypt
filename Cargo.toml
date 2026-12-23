@@ -1,6 +1,6 @@
 [package]
 name = "wecanencrypt"
-version = "0.19.1"
+version = "0.19.2"
 edition = "2021"
 license = "MIT"
 description = "Simple Rust OpenPGP library for encryption, signing, and key management."
@@ -19,7 +19,7 @@ include = [
 [features]
 default = ["keystore", "network"]
 keystore = ["rusqlite"]
-network = ["reqwest", "sha1"]
+network = ["reqwest", "sha1", "dep:percent-encoding"]
 
 # Card support is layered:
 #
@@ -98,6 +98,7 @@ log = "0.4.35"
 rusqlite = { version = "0.43.0", features = ["bundled"], optional = true }
 
 # Network key fetching (optional)
+percent-encoding = { version = "2.3", optional = true }
 reqwest = { version = "0.13.5", features = ["blocking"], optional = true }
 
 # DNS DANE OPENPGPKEY support (optional)

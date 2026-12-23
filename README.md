@@ -235,6 +235,41 @@ Nitrokey 3 firmware bundling opcard v1.7.0, the supported operations are:
 The firmware version reported via GET DATA (e.g. `3.4`) is the OpenPGP
 applet version from opcard, not the host firmware version.
 
+## Fetching public keys
+
+With the default `network` feature, choose the directory explicitly.
+
+```rust
+use wecanencrypt::{
+    fetch_key_by_email, fetch_key_by_email_from_keyserver, fetch_key_by_fingerprint,
+};
+
+let wkd = fetch_key_by_email("alice@example.org")?;
+let vks = fetch_key_by_email_from_keyserver("alice@example.org", None)?;
+let updated = fetch_key_by_fingerprint("A4F388BBB194925AE301F844C52B42177857DD79", None)?;
+```
+
+Passing `None` selects [keys.openpgp.org](https://keys.openpgp.org/about/api/).
+Its VKS email endpoint publishes an address only after the owner verifies it.
+A custom VKS must be trusted to enforce that policy. The response carries no
+separate proof of mailbox control. WKD relies on the email domain's publication
+policy. Neither lookup falls back to the other.
+
+Email lookups through VKS, WKD and DANE return one public certificate with
+only the matching User IDs. Each must have a current self-certification
+from that primary key and no verified self-revocation. Revoked or expired
+primary keys are excluded. Compare the fingerprint with a trusted source
+before relying on a newly discovered key.
+
+For refreshes, prefer a known full fingerprint. VKS accepts V4 and V6
+fingerprints and 16-digit hexadecimal key IDs for primary keys and bound
+subkeys. These lookups can retrieve revocations and certificates without
+User IDs. A VKS HTTP 404 returns `Error::KeyNotFound`. Other HTTP failures
+return `Error::Network` with the status. Back off after HTTP 429.
+
+WKD and VKS accept responses up to 64 MiB, including ASCII armor. Enable
+the `pqc` feature to process V6 post-quantum certificates.
+
 ## DNS DANE Key Discovery
 
 Fetch OpenPGP keys published in DNS via OPENPGPKEY records ([RFC 7929](https://datatracker.ietf.org/doc/html/rfc7929)):
