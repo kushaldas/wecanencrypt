@@ -249,8 +249,8 @@ enum SecretMergeSource {
     Public(Box<SignedPublicKey>),
 }
 
-/// Merge a public update into an existing public key, in place.
-fn merge_public_key(orig: &mut SignedPublicKey, update: SignedPublicKey) {
+/// Merge a public update in place. Callers must first match the primary fingerprints.
+pub(crate) fn merge_public_key(orig: &mut SignedPublicKey, update: SignedPublicKey) {
     merge_details(&mut orig.details, update.details);
     merge_public_subkeys(&mut orig.public_subkeys, update.public_subkeys);
 }

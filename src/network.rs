@@ -18,58 +18,86 @@ use crate::internal::{
 use crate::internal::{fingerprint_to_hex, keyid_to_hex, most_recent_verified_binding_sig};
 use pgp::composed::{Deserializable, SignedPublicKey};
 use pgp::ser::Serialize;
-use pgp::types::Timestamp;
+use pgp::types::{KeyDetails, Timestamp};
 
 /// Bound the HTTP body including ASCII armor. V6 PQC certificates can
 /// accumulate large signatures across subkey renewals and certifications.
 #[cfg(feature = "network")]
 const MAX_KEY_RESPONSE_SIZE: u64 = 64 * 1024 * 1024;
 
-/// Return only the matching certificate and live, self-certified identities.
-/// A server can verify mailbox control. A self-signature alone proves only
-/// that the key holder certified the address. Never forward unchecked
-/// trailing certificates from a directory response to an importer.
-fn verified_email_key(bytes: &[u8], email: &str) -> Result<Vec<u8>> {
+/// rPGP iterates certificates inside one armor block. Reject trailing data
+/// so a second block cannot hide an update outside that iterator.
+fn public_certificates(
+    bytes: &[u8],
+) -> Result<(impl Iterator<Item = Result<SignedPublicKey>> + '_, bool)> {
     let (keys, headers) = SignedPublicKey::from_reader_many(bytes)?;
-    let now = Timestamp::now();
-    for key in keys {
-        let mut key = key?;
-        let primary = &key.primary_key;
-        if is_primary_key_revoked(&key)
-            || validate_direct_signature(primary, &key.details).is_err()
-            || get_key_expiration(&key).is_some_and(|end| end <= std::time::SystemTime::now())
+    if headers.is_some() {
+        let text = std::str::from_utf8(bytes)
+            .map_err(|_| Error::Parse("Invalid public key armor".into()))?;
+        if !matches!(text.split_once("-----END PGP PUBLIC KEY BLOCK-----"), Some((_, rest)) if rest.trim().is_empty())
         {
-            continue;
-        }
-        // A revocation may be attached to a separate copy of the same UID.
-        let revoked: std::collections::HashSet<_> = key
-            .details
-            .users
-            .iter()
-            .filter(|user| verified_user_id_revocation(primary, user).is_some())
-            .map(|user| user.id.id().to_vec())
-            .collect();
-        key.details.users.retain(|user| {
-            let Ok(uid) = std::str::from_utf8(user.id.id()) else {
-                return false;
-            };
-            // Reject ambiguous UIDs with multiple bracketed addresses.
-            !revoked.contains(user.id.id())
-                && !uid.chars().any(char::is_control)
-                && uid.matches('<').count() <= 1
-                && extract_uid_email(uid).is_some_and(|addr| addr.eq_ignore_ascii_case(email))
-                && user
-                    .signatures
-                    .iter()
-                    .any(|sig| is_live_uid_certification(primary, user, sig, now))
-        });
-        if !key.details.users.is_empty() {
-            return encode_public_key(&key, headers.is_some());
+            return Err(Error::Parse("Expected one public key armor block".into()));
         }
     }
-    Err(Error::KeyNotFound(format!(
-        "No verified User ID for {email}"
-    )))
+    Ok((keys.map(|key| key.map_err(Error::from)), headers.is_some()))
+}
+
+/// A directory can supply multiple certificates. Combine all updates for
+/// each primary before checking revocations or deciding which key to return.
+fn directory_email_key(bytes: &[u8], email: &str) -> Result<Vec<u8>> {
+    let (keys, armored) = public_certificates(bytes)?;
+    let mut positions = std::collections::HashMap::new();
+    let mut certificates = Vec::new();
+    for key in keys {
+        let key = key?;
+        let index = *positions
+            .entry(key.primary_key.fingerprint())
+            .or_insert(certificates.len());
+        if let Some(existing) = certificates.get_mut(index) {
+            crate::keyring::merge_public_key(existing, key);
+        } else {
+            certificates.push(key);
+        }
+    }
+    let key = certificates
+        .iter()
+        .find(|key| matches_email(key, email))
+        .ok_or_else(|| Error::KeyNotFound(format!("No verified User ID for {email}")))?;
+    encode_public_key(key, armored)
+}
+
+/// Check the requested binding without pruning other User IDs. On V4 keys
+/// another User ID's self-certification can determine the primary expiry.
+fn matches_email(key: &SignedPublicKey, email: &str) -> bool {
+    let primary = &key.primary_key;
+    if is_primary_key_revoked(key)
+        || validate_direct_signature(primary, &key.details).is_err()
+        || get_key_expiration(key).is_some_and(|end| end <= std::time::SystemTime::now())
+    {
+        return false;
+    }
+    // A revocation may be attached to a separate copy of the same UID.
+    let revoked: std::collections::HashSet<_> = key
+        .details
+        .users
+        .iter()
+        .filter(|user| verified_user_id_revocation(primary, user).is_some())
+        .map(|user| user.id.id())
+        .collect();
+    let now = Timestamp::now();
+    key.details.users.iter().any(|user| {
+        let Ok(uid) = std::str::from_utf8(user.id.id()) else {
+            return false;
+        };
+        !revoked.contains(user.id.id())
+            && !uid.chars().any(char::is_control)
+            && uid.matches('<').count() <= 1
+            && extract_uid_email(uid).is_some_and(|addr| addr.eq_ignore_ascii_case(email))
+            && user
+                .signatures
+                .iter()
+                .any(|sig| is_live_uid_certification(primary, user, sig, now))
+    })
 }
 
 /// Preserve the transport format while returning only the checked public key.
@@ -90,7 +118,8 @@ fn encode_public_key(key: &SignedPublicKey, armored: bool) -> Result<Vec<u8>> {
 /// * `email` - Email address to look up
 ///
 /// # Returns
-/// A public certificate with live self-certified User IDs matching the address.
+/// The complete matching certificate, including its other User IDs. Copies
+/// with the same primary fingerprint are merged before validation.
 /// WKD relies on the domain's publication policy for mailbox ownership.
 ///
 /// # Errors
@@ -121,7 +150,7 @@ pub fn fetch_key_by_email(email: &str) -> Result<Vec<u8>> {
     for url in urls {
         match client.get(&url).send() {
             Ok(response) if response.status() == reqwest::StatusCode::OK => {
-                return verified_email_key(&read_response_limited(response)?, email);
+                return directory_email_key(&read_response_limited(response)?, email);
             }
             Ok(response) if response.status() == reqwest::StatusCode::NOT_FOUND => {}
             Ok(response) => {
@@ -149,7 +178,7 @@ pub fn fetch_key_by_email(email: &str) -> Result<Vec<u8>> {
 /// # Errors
 /// Invalid identifiers return [`Error::InvalidInput`]. A missing or mismatched
 /// key returns [`Error::KeyNotFound`]. HTTP failures other than 404 return
-/// [`Error::Network`] with the status. Invalid certificates fail parsing.
+/// [`Error::Network`] with the status. Malformed or multiple certificates fail parsing.
 ///
 /// # Example
 /// ```no_run
@@ -178,7 +207,7 @@ pub fn fetch_key_by_fingerprint(fingerprint: &str, keyserver: Option<&str>) -> R
 /// # Errors
 /// Invalid identifiers return [`Error::InvalidInput`]. A missing or mismatched
 /// key returns [`Error::KeyNotFound`]. HTTP failures other than 404 return
-/// [`Error::Network`] with the status. Invalid certificates fail parsing.
+/// [`Error::Network`] with the status. Malformed or multiple certificates fail parsing.
 ///
 /// # Example
 /// ```no_run
@@ -227,8 +256,7 @@ fn fetch_by_identifier(input: &str, keyserver: Option<&str>, kind: Identifier) -
         ));
     }
     let id = id.to_ascii_uppercase();
-    let bytes = vks_get(keyserver, endpoint, &id)?;
-    let (key, headers) = SignedPublicKey::from_reader_single(bytes.as_slice())?;
+    let (key, armored) = vks_get(keyserver, endpoint, &id)?;
     let primary = &key.primary_key;
     if !kind.matches(primary, &id)
         && !key.public_subkeys.iter().any(|subkey| {
@@ -240,7 +268,7 @@ fn fetch_by_identifier(input: &str, keyserver: Option<&str>, kind: Identifier) -
             "Certificate does not match {id}"
         )));
     }
-    encode_public_key(&key, headers.is_some())
+    encode_public_key(&key, armored)
 }
 
 /// Fetch a key from a VKS keyserver by email address.
@@ -256,14 +284,14 @@ fn fetch_by_identifier(input: &str, keyserver: Option<&str>, kind: Identifier) -
 /// * `keyserver` - Optional keyserver URL (defaults to keys.openpgp.org)
 ///
 /// # Returns
-/// A public certificate containing only live self-certified User IDs for
-/// this address. The selected VKS must be trusted to verify mailbox control.
+/// The complete public certificate with a live self-certification for this
+/// address. The selected VKS must be trusted to verify mailbox control.
 /// This function never falls back to another lookup method.
 ///
 /// # Errors
 /// Returns [`Error::InvalidInput`] for malformed addresses, [`Error::KeyNotFound`]
 /// for HTTP 404 or no verified match, and [`Error::Network`] for other HTTP
-/// failures including 429 and 5xx. Invalid certificates fail parsing.
+/// failures including 429 and 5xx. Malformed or multiple certificates fail parsing.
 ///
 /// # Example
 /// ```no_run
@@ -275,8 +303,13 @@ fn fetch_by_identifier(input: &str, keyserver: Option<&str>, kind: Identifier) -
 #[cfg(feature = "network")]
 pub fn fetch_key_by_email_from_keyserver(email: &str, keyserver: Option<&str>) -> Result<Vec<u8>> {
     parse_email(email)?;
-    let bytes = vks_get(keyserver, "by-email", email)?;
-    verified_email_key(&bytes, email)
+    let (key, armored) = vks_get(keyserver, "by-email", email)?;
+    if !matches_email(&key, email) {
+        return Err(Error::KeyNotFound(format!(
+            "No verified User ID for {email}"
+        )));
+    }
+    encode_public_key(&key, armored)
 }
 
 /// Encode the query as one URI component, even for addresses with +, / or #.
@@ -294,7 +327,11 @@ fn encode_component(value: &str) -> String {
 /// Keep lookups on the chosen VKS endpoint. A redirect could bypass the
 /// server's by-email publication policy or disclose the query elsewhere.
 #[cfg(feature = "network")]
-fn vks_get(keyserver: Option<&str>, endpoint: &str, value: &str) -> Result<Vec<u8>> {
+fn vks_get(
+    keyserver: Option<&str>,
+    endpoint: &str,
+    value: &str,
+) -> Result<(SignedPublicKey, bool)> {
     let server = keyserver.unwrap_or("https://keys.openpgp.org");
     let mut url = reqwest::Url::parse(server)
         .map_err(|_| Error::InvalidInput("Invalid VKS server URL".into()))?;
@@ -320,7 +357,17 @@ fn vks_get(keyserver: Option<&str>, endpoint: &str, value: &str) -> Result<Vec<u
 
     let status = response.status();
     match status {
-        reqwest::StatusCode::OK => read_response_limited(response),
+        reqwest::StatusCode::OK => {
+            let bytes = read_response_limited(response)?;
+            let (mut keys, armored) = public_certificates(&bytes)?;
+            let key = keys
+                .next()
+                .ok_or_else(|| Error::Parse("Empty VKS response".into()))??;
+            if keys.next().is_some() {
+                return Err(Error::Parse("Expected exactly one VKS certificate".into()));
+            }
+            Ok((key, armored))
+        }
         reqwest::StatusCode::NOT_FOUND => Err(Error::KeyNotFound(format!("No key for {value}"))),
         reqwest::StatusCode::TOO_MANY_REQUESTS => {
             Err(Error::Network(format!("VKS rate limited (HTTP {status})")))
@@ -680,7 +727,8 @@ fn dns_query_tcp(name: &str, resolver: &str, wire: &[u8]) -> Result<Vec<u8>> {
 ///   If `None`, uses the system's configured DNS resolver (from `/etc/resolv.conf`
 ///   on Linux/macOS, or platform-appropriate method on Windows).
 ///
-/// Only live self-certified User IDs matching the address are returned.
+/// Returns the complete certificate after checking for a live self-certified
+/// User ID matching the address.
 ///
 /// # Errors
 /// Invalid addresses, DNS errors, malformed certificates and missing or
@@ -715,7 +763,7 @@ pub fn fetch_key_by_email_from_dane(email: &str, dns_resolver: Option<&str>) -> 
 
     let key_bytes = dns_query(&name, &resolver)?;
 
-    verified_email_key(&key_bytes, email)
+    directory_email_key(&key_bytes, email)
 }
 
 #[cfg(test)]
@@ -730,6 +778,43 @@ mod tests {
         let input = b"test";
         let encoded = zbase32_encode(input);
         assert!(!encoded.is_empty());
+    }
+
+    #[test]
+    fn directory_checks_all_copies_for_revocations_in_either_order() {
+        use crate::{create_key_simple, get_pub_key, revoke_key, revoke_uid};
+        let email = "alice@example.org";
+        let alice = create_key_simple("", &[email]).unwrap();
+        let binary = |armor: &str| {
+            SignedPublicKey::from_reader_single(armor.as_bytes())
+                .unwrap()
+                .0
+                .to_bytes()
+                .unwrap()
+        };
+        let original = binary(&alice.public_key);
+        let other = binary(
+            &create_key_simple("", &["bob@example.org"])
+                .unwrap()
+                .public_key,
+        );
+        let multiple = [&other[..], &original[..], &original[..]].concat();
+        assert_eq!(directory_email_key(&multiple, email).unwrap(), original);
+        for revoked in [
+            revoke_uid(&alice.secret_key, email, "").unwrap(),
+            revoke_key(&alice.secret_key, "").unwrap(),
+        ] {
+            let update = binary(&get_pub_key(&revoked).unwrap());
+            for data in [
+                [&original[..], &other[..], &update[..]].concat(),
+                [&update[..], &other[..], &original[..]].concat(),
+            ] {
+                assert!(matches!(
+                    directory_email_key(&data, email),
+                    Err(Error::KeyNotFound(_))
+                ));
+            }
+        }
     }
 
     #[test]

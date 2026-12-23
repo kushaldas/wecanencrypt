@@ -11,10 +11,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- VKS, WKD and DANE email lookups return only matching, live,
-  self-certified User IDs. They reject revoked identities and revoked
-  or expired primary keys. VKS uses the selected server's verified email
-  endpoint without following redirects.
+- VKS, WKD and DANE email lookups require a matching, live, self-certified
+  User ID and preserve the complete certificate, including signed expiry
+  information on other User IDs. They reject revoked identities and revoked
+  or expired primary keys.
+- VKS rejects multiple certificates in a response and uses the selected
+  server's verified email endpoint without following redirects. WKD and
+  DANE merge copies of the same primary key before checking revocations.
 - Encode email addresses in VKS paths and WKD queries so characters such
   as `+`, `/` and `#` reach the server intact.
 - VKS lookups accept V4 and V6 subkey fingerprints and long key IDs only

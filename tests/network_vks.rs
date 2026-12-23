@@ -83,7 +83,7 @@ fn by_email(bytes: &[u8]) -> Result<Vec<u8>> {
 }
 
 #[test]
-fn email_is_one_uri_component_and_only_the_requested_identity_is_returned() {
+fn email_is_one_uri_component_and_preserves_the_complete_certificate() {
     let uid = "Alice <alice+work/#?%Bob@example.org>";
     let key = create_key_simple("", &["Other <other@example.org>", uid]).unwrap();
     let bytes = lookup(
@@ -96,8 +96,8 @@ fn email_is_one_uri_component_and_only_the_requested_identity_is_returned() {
     assert!(bytes.starts_with(b"-----BEGIN PGP PUBLIC KEY BLOCK-----"));
     let info = parse_key_bytes(&bytes, false).unwrap();
     assert_eq!(info.fingerprint, key.fingerprint);
-    assert_eq!(info.user_ids.len(), 1);
-    assert_eq!(info.user_ids[0].value, uid);
+    assert_eq!(info.user_ids.len(), 2);
+    assert_eq!(public(&bytes), public(key.public_key.as_bytes()));
 }
 
 #[test]
@@ -124,7 +124,7 @@ fn email_requires_a_matching_verified_self_certification() {
     assert!(by_email(&alice.secret_key).is_err());
     let mut response = alice_key.to_bytes().unwrap();
     response.extend(key.to_bytes().unwrap());
-    assert_eq!(by_email(&response).unwrap(), alice_key.to_bytes().unwrap());
+    assert!(matches!(by_email(&response), Err(Error::Parse(_))));
 }
 
 #[test]
@@ -278,18 +278,117 @@ fn email_rejects_expired_and_future_self_certifications() {
 }
 
 #[test]
-fn lookup_rejects_ambiguous_uids_and_ignores_unrelated_certificates() {
+fn lookup_rejects_ambiguous_uids_and_multiple_certificates() {
     let bad = create_key_simple("", &["Alice <alice@example.org> <other@example.org>"]).unwrap();
     let mut bytes = public(bad.public_key.as_bytes()).to_bytes().unwrap();
     assert!(matches!(by_email(&bytes), Err(Error::KeyNotFound(_))));
-    let alice = create_key_simple("", &["Alice <alice@example.org>"]).unwrap();
+    let alice = alice_key();
     bytes.extend(public(alice.public_key.as_bytes()).to_bytes().unwrap());
-    assert_eq!(
-        parse_key_bytes(&by_email(&bytes).unwrap(), false)
-            .unwrap()
-            .fingerprint,
-        alice.fingerprint
-    );
+    assert!(matches!(by_email(&bytes), Err(Error::Parse(_))));
+    let blocks = format!("{}\n{}", alice.public_key, bad.public_key);
+    assert!(matches!(by_email(blocks.as_bytes()), Err(Error::Parse(_))));
+}
+
+#[test]
+fn vks_rejects_duplicate_primary_even_if_the_first_copy_matches() {
+    let alice = alice_key();
+    let original = public(alice.public_key.as_bytes());
+    let fp = &alice.fingerprint;
+    let id = hex::encode_upper(original.primary_key.legacy_key_id().as_ref());
+    let original = original.to_bytes().unwrap();
+    for revoked in [
+        revoke_uid(&alice.secret_key, "alice@example.org", "").unwrap(),
+        revoke_key(&alice.secret_key, "").unwrap(),
+    ] {
+        let update = public(get_pub_key(&revoked).unwrap().as_bytes())
+            .to_bytes()
+            .unwrap();
+        for data in [
+            [&original[..], &update[..]].concat(),
+            [&update[..], &original[..]].concat(),
+        ] {
+            assert!(matches!(by_email(&data), Err(Error::Parse(_))));
+            let by_fp = lookup(&format!("by-fingerprint/{fp}"), 200, &data, |server| {
+                fetch_key_by_fingerprint(fp, Some(server))
+            });
+            assert!(matches!(by_fp, Err(Error::Parse(_))));
+            let by_id = lookup(&format!("by-keyid/{id}"), 200, &data, |server| {
+                fetch_key_by_keyid(&id, Some(server))
+            });
+            assert!(matches!(by_id, Err(Error::Parse(_))));
+        }
+    }
+}
+
+#[test]
+fn v4_expiry_on_another_uid_survives_email_lookup() {
+    use pgp::composed::SignedSecretKey;
+    use pgp::packet::{SignatureConfig, SignatureType, Subpacket, SubpacketData};
+    use pgp::types::{ExpirationDuration, Password, Tag, Timestamp};
+    use wecanencrypt::{create_key, SubkeyFlags};
+
+    const DAY: u32 = 86400;
+    let now = Timestamp::now().as_secs();
+    let start = now - DAY;
+    let generated = create_key(
+        "",
+        &["alice@example.org", "work@example.org"],
+        CipherSuite::Cv25519,
+        Some(jiff::Timestamp::from_second(start.into()).unwrap()),
+        None,
+        None,
+        SubkeyFlags::encryption_only(),
+        false,
+        true,
+    )
+    .unwrap();
+    let secret = SignedSecretKey::from_bytes(generated.secret_key.as_slice()).unwrap();
+    let cert = |uid: usize, created: u32, lifetime: u32| {
+        let mut cfg = SignatureConfig::from_key(
+            &mut rand::rng(),
+            &secret.primary_key,
+            SignatureType::CertPositive,
+        )
+        .unwrap();
+        cfg.hashed_subpackets = vec![
+            Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::from_secs(
+                created,
+            )))
+            .unwrap(),
+            Subpacket::regular(SubpacketData::KeyExpirationTime(
+                ExpirationDuration::from_secs(std::num::NonZeroU32::new(lifetime).unwrap()),
+            ))
+            .unwrap(),
+        ];
+        cfg.sign_certification(
+            &secret.primary_key,
+            secret.primary_key.public_key(),
+            &Password::empty(),
+            Tag::UserId,
+            &secret.details.users[uid].id,
+        )
+        .unwrap()
+    };
+    let expected = jiff::Timestamp::from_second((start + 2 * DAY).into()).unwrap();
+    // Removing the work UID would either erase the expiry or restore an expired one.
+    for old_expiry in [false, true] {
+        let mut key = secret.to_public_key();
+        if old_expiry {
+            key.details.users[0].signatures = vec![cert(0, start, 3600)];
+        }
+        key.details.users[1].signatures = vec![cert(1, start + 1, 2 * DAY)];
+        let bytes = key.to_bytes().unwrap();
+        assert_eq!(
+            parse_key_bytes(&bytes, true).unwrap().expiration_time,
+            Some(expected)
+        );
+        let fetched = by_email(&bytes).unwrap();
+        assert_eq!(
+            parse_key_bytes(&fetched, true).unwrap().expiration_time,
+            Some(expected)
+        );
+        assert_eq!(public(&fetched), key);
+    }
 }
 
 #[test]
