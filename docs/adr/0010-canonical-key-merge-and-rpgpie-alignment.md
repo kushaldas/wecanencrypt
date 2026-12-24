@@ -184,33 +184,48 @@ just like `rpgpie::util::canonicalize`. When `orig` contains no duplicate
 signatures, `dedup_component_signatures` performs zero cryptographic
 verifications.
 
-#### 3. Two-Pass Priority and Optional-Metadata Eviction in `merge_unhashed`
+#### 3. Two-Pass Priority, Inner Back-Signature Sanitization, and Cumulative Byte Limits in `merge_unhashed`
 
 `merge_unhashed` matches the two-pass priority policy of
-`sanitize_incoming_unhashed`:
+`sanitize_incoming_unhashed` and enforces both the 32-subpacket count cap and a
+version-specific cumulative unhashed-area byte limit (`u16::MAX` = 65,535 bytes
+for V4 signatures so `rpgp` V4 serialization never overflows its 16-bit length
+field; 512 KiB for V6):
 
-1. Clean invalid unhashed back-signatures (on `SubkeyBinding`) and
-   non-matching unhashed issuers (on `PrimarySelf` / `Subkey`) from `target`.
+1. Clean invalid unhashed back-signatures (on `SubkeyBinding`, using the shared
+   back-signature cache/budget and leaving already-stored back-signatures
+   untouched if budget is exhausted), sanitize any bloated stored
+   back-signatures, and strip non-matching unhashed issuers (on `PrimarySelf` /
+   `Subkey`) from `target`.
 2. **Pass 1:** Collect essential subpackets from `source` (verified
-   `EmbeddedSignature` on `SubkeyBinding`, valid missing `IssuerFingerprint` /
-   `IssuerKeyId`). If `target` is already at `MAX_UNHASHED_SUBPACKETS_PER_SIG`
-   (32), evict trailing non-essential unhashed subpackets from `target` so the
-   essential subpacket is always admitted while remaining within the 32-entry
-   cap.
+   `EmbeddedSignature` on `SubkeyBinding`, deduplicated by `same_signed_content`
+   with its own unauthenticated unhashed area sanitized and bounded so only raw
+   cryptographic signature material for PQC is exempt from the 16-KiB limit;
+   plus valid missing `IssuerFingerprint` / `IssuerKeyId`). If pushing an
+   essential subpacket would exceed either `MAX_UNHASHED_SUBPACKETS_PER_SIG`
+   (32) or the version-specific cumulative byte cap, evict trailing
+   non-essential subpackets from `target` first.
 3. **Pass 2:** Append allowlisted optional metadata (`PolicyURI`,
    `PreferredKeyServer`, `Notation`, `SignersUserID`, each `<= 16 KiB`) only
-   while `target.unhashed_subpackets.len() < 32`.
+   while both `target.unhashed_subpackets.len() < 32` and cumulative serialized
+   length stays within the version-specific byte cap.
 
-#### 4. Unified Incoming Subkey Grouping & O(N) Indexed Verification Budgets
+#### 4. Unified Incoming Subkey Grouping, O(N) Indexing, & Shared Verification Budgets
 
 Both `merge_public_subkeys` and `merge_secret_key` group incoming subkey
 packets by fingerprint in O(N) (`HashMap<Fingerprint, usize>`) before filtering
-signatures:
+signatures, and incoming User Attributes are grouped and matched in O(N) via a
+serialized-content SHA-256 digest index (`UserAttributeIndex`, confirming exact
+`PartialEq` equality on bucket hits and skipping brand-new attributes
+immediately when `MAX_USER_ATTRIBUTES_PER_KEY` is already reached):
 
 - In `merge_secret_key`, incoming `public_subkeys` and `secret_subkeys` are
   merged into a single `GroupedIncomingSubkey` list per fingerprint, preferring
   usable secret key material over GNU dummy stubs and rejecting public-parameter
-  mismatches.
+  mismatches. When promotion of an existing public subkey to `secret_subkeys`
+  fails (for example, because its signing binding lacks a valid back-signature),
+  filtered signature changes—including verified `SubkeyRevocation`s—are written
+  back to the existing public subkey before rejecting promotion.
 - Signature grouping (`group_by_signed_content`) and lookup against stored
   signatures use `SignedContentIndex`, keyed by a SHA-256 digest of every
   field compared by `same_signed_content` (confirmed with exact
@@ -220,21 +235,25 @@ signatures:
   matching a stored signature skip outer `verify_subkey_binding` calls (0 outer
   verifications on unchanged repeats) while still merging safe unhashed
   metadata and cryptographically verifying any incoming `EmbeddedSignature`
-  back-signatures.
-- For genuinely unseen incoming non-revocation signatures (direct-key
-  signatures, UID/User Attribute certifications, and subkey bindings),
-  verification attempts are bounded per component by
-  `MAX_NON_REVOCATION_VERIFY_ATTEMPTS_PER_COMPONENT` (1,024), and new
+  back-signatures through a shared cache and verification budget
+  (`MergeVerifyBudget`).
+- Non-revocation cryptographic verification attempts (direct-key signatures,
+  UID/User Attribute certifications, subkey bindings, and embedded
+  back-signatures across sanitization, duplicate merging, and invalid-backsig
+  stripping) are bounded by both
+  `MAX_NON_REVOCATION_VERIFY_ATTEMPTS_PER_COMPONENT` (1,024) and a shared
+  merge-wide `MAX_NON_REVOCATION_VERIFY_ATTEMPTS_PER_MERGE` (4,096) ceiling so
+  arbitrarily many rejected forged components cannot bypass CPU bounds. New
   component count caps (`MAX_UIDS_PER_KEY`, `MAX_USER_ATTRIBUTES_PER_KEY`,
   `MAX_SUBKEYS_PER_KEY`) are checked *before* verifying signatures on
   unadmittable new components. Verified revocations (`KeyRevocation`,
-  `SubkeyRevocation`, `CertRevocation`) bypass both the admission caps and the
-  non-revocation verification budget.
+  `SubkeyRevocation`, `CertRevocation`) remain completely independent of both
+  admission caps and non-revocation verification budgets.
 - As a result, a split update carrying a `SubkeyRevocation` on one subkey
   packet and a `SubkeyBinding` on another (or across `public_subkeys` and
   `secret_subkeys`) retains both the binding and the revocation, and flooding
-  thousands of distinct forged non-revocation signatures cannot cause quadratic
-  comparisons or unbounded public-key verification work.
+  thousands of distinct forged components or non-revocation signatures cannot
+  cause quadratic comparisons or unbounded public-key verification work.
 
 #### 5. Primary Key Guard in `merge_public_key`
 

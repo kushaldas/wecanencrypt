@@ -1803,3 +1803,526 @@ fn km4_pqc_binding_with_sha1_is_rejected_during_secret_merge() {
         "KM-4: PQC subkey bound with SHA-1 must be dropped during secret merge"
     );
 }
+
+#[test]
+fn failed_secret_subkey_promotion_preserves_verified_subkey_revocation() {
+    let alice = create_key_simple(PW, &["Alice <alice@example.org>"]).unwrap();
+    let alice_sec = parse_sec(&alice.secret_key);
+    let primary = &alice_sec.primary_key;
+
+    let sign_idx = alice_sec
+        .secret_subkeys
+        .iter()
+        .position(|sk| sk.signatures.iter().any(|s| s.key_flags().sign()))
+        .expect("alice has signing subkey");
+    let sign_sk = alice_sec.secret_subkeys[sign_idx].clone();
+    let sign_pub = sign_sk.key.public_key().clone();
+    let sign_fp = sign_pub.fingerprint();
+
+    // Build a signing SubkeyBinding WITHOUT a primary-key binding back-signature
+    // so the existing public subkey lacks a fully valid binding and cannot be
+    // promoted to `secret_subkeys`.
+    let mut flags = KeyFlags::default();
+    flags.set_sign(true);
+    let mut bind_cfg =
+        SignatureConfig::from_key(&mut rand::rng(), primary, SignatureType::SubkeyBinding).unwrap();
+    bind_cfg.hashed_subpackets = vec![
+        Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap(),
+        Subpacket::regular(SubpacketData::IssuerFingerprint(primary.fingerprint())).unwrap(),
+        Subpacket::regular(SubpacketData::KeyFlags(flags)).unwrap(),
+    ];
+    let binding_without_backsig = bind_cfg
+        .sign_subkey_binding(
+            primary,
+            primary.public_key(),
+            &Password::from(PW),
+            &sign_pub,
+        )
+        .unwrap();
+
+    // Build a cryptographically verified SubkeyRevocation for `sign_pub`.
+    let subkey_rev = sign_subkey_revocation(primary, &sign_pub, PW);
+
+    // 1. (Secret, Secret) path: `orig_sec` holds `sign_pub` in `public_subkeys`
+    //    with only `binding_without_backsig`; `update_sec` carries `sign_sk` in
+    //    `secret_subkeys` with the verified `SubkeyRevocation`.
+    let mut orig_sec = alice_sec.clone();
+    orig_sec
+        .secret_subkeys
+        .retain(|sk| sk.key.fingerprint() != sign_fp);
+    orig_sec.public_subkeys.push(SignedPublicSubKey::new(
+        sign_pub.clone(),
+        vec![binding_without_backsig.clone()],
+    ));
+
+    let mut update_sec = alice_sec.clone();
+    update_sec.public_subkeys.clear();
+    update_sec.secret_subkeys = vec![SignedSecretSubKey::new(
+        sign_sk.key.clone(),
+        vec![subkey_rev.clone()],
+    )];
+
+    let merged_sec = parse_sec(
+        &merge_keys(
+            &orig_sec.to_bytes().unwrap(),
+            &update_sec.to_bytes().unwrap(),
+        )
+        .unwrap(),
+    );
+    assert!(
+        !merged_sec
+            .secret_subkeys
+            .iter()
+            .any(|sk| sk.key.fingerprint() == sign_fp),
+        "secret promotion must still be rejected when no valid signing binding with back-signature exists"
+    );
+    let preserved_pub = merged_sec
+        .public_subkeys
+        .iter()
+        .find(|sk| sk.fingerprint() == sign_fp)
+        .expect("existing public subkey must remain in public_subkeys after failed promotion");
+    assert!(
+        preserved_pub
+            .signatures
+            .iter()
+            .any(|s| s.typ() == Some(SignatureType::SubkeyRevocation)),
+        "verified SubkeyRevocation must be preserved on existing public subkey when secret promotion fails"
+    );
+
+    // 2. (Public, Secret) path: same scenario when `orig` is a public key.
+    let mut orig_pub = alice_sec.to_public_key();
+    orig_pub
+        .public_subkeys
+        .retain(|sk| sk.fingerprint() != sign_fp);
+    orig_pub.public_subkeys.push(SignedPublicSubKey::new(
+        sign_pub,
+        vec![binding_without_backsig],
+    ));
+
+    let merged_pub_sec = parse_sec(
+        &merge_keys(
+            &orig_pub.to_bytes().unwrap(),
+            &update_sec.to_bytes().unwrap(),
+        )
+        .unwrap(),
+    );
+    assert!(
+        !merged_pub_sec
+            .secret_subkeys
+            .iter()
+            .any(|sk| sk.key.fingerprint() == sign_fp),
+        "(Public, Secret): secret promotion must be rejected without a valid back-signature"
+    );
+    let preserved_pub2 = merged_pub_sec
+        .public_subkeys
+        .iter()
+        .find(|sk| sk.fingerprint() == sign_fp)
+        .expect("(Public, Secret): existing public subkey must remain in public_subkeys");
+    assert!(
+        preserved_pub2
+            .signatures
+            .iter()
+            .any(|s| s.typ() == Some(SignatureType::SubkeyRevocation)),
+        "(Public, Secret): verified SubkeyRevocation must survive failed secret subkey promotion"
+    );
+}
+
+#[test]
+fn embedded_backsig_unhashed_metadata_is_sanitized_and_bounded() {
+    let alice = create_key_simple(PW, &["Alice <alice@example.org>"]).unwrap();
+    let mallory = create_key_simple(PW, &["Mallory <mallory@evil.example>"]).unwrap();
+    let alice_sec = parse_sec(&alice.secret_key);
+    let mallory_sec = parse_sec(&mallory.secret_key);
+    let primary = &alice_sec.primary_key;
+
+    let sign_idx = alice_sec
+        .secret_subkeys
+        .iter()
+        .position(|sk| sk.signatures.iter().any(|s| s.key_flags().sign()))
+        .expect("alice has signing subkey");
+    let sign_sk = &alice_sec.secret_subkeys[sign_idx];
+    let sign_pub = sign_sk.key.public_key().clone();
+    let sign_fp = sign_pub.fingerprint();
+
+    // Create a V4 primary-key binding back-signature whose issuer lives only in
+    // its unhashed area, then stuff its inner unhashed area with attacker junk:
+    // spoofed IssuerKeyId, disallowed KeyFlags, an oversized 20 KiB PolicyURI,
+    // two 10 KiB PolicyURIs (each < 16 KiB individually, > 16 KiB cumulatively),
+    // 80 inner PolicyURIs, and (trailing) the subkey's genuine IssuerKeyId.
+    let mut bs_cfg =
+        SignatureConfig::from_key(&mut rand::rng(), &sign_sk.key, SignatureType::KeyBinding)
+            .unwrap();
+    bs_cfg.hashed_subpackets =
+        vec![Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap()];
+    bs_cfg.unhashed_subpackets = Vec::new();
+    let clean_backsig = bs_cfg
+        .sign_primary_key_binding(
+            &sign_sk.key,
+            &sign_pub,
+            &Password::from(PW),
+            primary.public_key(),
+        )
+        .unwrap();
+
+    let mut bloated_backsig = clean_backsig;
+    // Spoofed inner issuer (Mallory)
+    bloated_backsig
+        .unhashed_subpacket_push(
+            Subpacket::regular(SubpacketData::IssuerKeyId(
+                mallory_sec.primary_key.legacy_key_id(),
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+    // Disallowed security-critical inner subpacket
+    let mut bad_flags = KeyFlags::default();
+    bad_flags.set_certify(true);
+    bloated_backsig
+        .unhashed_subpacket_push(Subpacket::regular(SubpacketData::KeyFlags(bad_flags)).unwrap())
+        .unwrap();
+    // Oversized inner PolicyURI (> 16 KiB)
+    bloated_backsig
+        .unhashed_subpacket_push(
+            Subpacket::regular(SubpacketData::PolicyURI("a".repeat(20 * 1024))).unwrap(),
+        )
+        .unwrap();
+    // Two 10 KiB inner PolicyURIs (each <= 16 KiB, but combined > 16 KiB so
+    // cumulative non-signature-material bounding must trim the second).
+    bloated_backsig
+        .unhashed_subpacket_push(
+            Subpacket::regular(SubpacketData::PolicyURI(format!(
+                "https://big1.example/{}",
+                "b".repeat(10 * 1024)
+            )))
+            .unwrap(),
+        )
+        .unwrap();
+    bloated_backsig
+        .unhashed_subpacket_push(
+            Subpacket::regular(SubpacketData::PolicyURI(format!(
+                "https://big2.example/{}",
+                "c".repeat(10 * 1024)
+            )))
+            .unwrap(),
+        )
+        .unwrap();
+    // 80 inner PolicyURIs (exceeding 32 cap)
+    for i in 0..80u32 {
+        bloated_backsig
+            .unhashed_subpacket_push(
+                Subpacket::regular(SubpacketData::PolicyURI(format!(
+                    "https://inner-flood.example/{i}"
+                )))
+                .unwrap(),
+            )
+            .unwrap();
+    }
+    // Genuine subkey IssuerKeyId placed AFTER all the junk (Pass 1 must preserve it)
+    bloated_backsig
+        .unhashed_subpacket_push(
+            Subpacket::regular(SubpacketData::IssuerKeyId(sign_pub.legacy_key_id())).unwrap(),
+        )
+        .unwrap();
+
+    let mut flags = KeyFlags::default();
+    flags.set_sign(true);
+    let mut bind_cfg =
+        SignatureConfig::from_key(&mut rand::rng(), primary, SignatureType::SubkeyBinding).unwrap();
+    bind_cfg.hashed_subpackets = vec![
+        Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap(),
+        Subpacket::regular(SubpacketData::IssuerFingerprint(primary.fingerprint())).unwrap(),
+        Subpacket::regular(SubpacketData::KeyFlags(flags)).unwrap(),
+    ];
+    let bare_binding = bind_cfg
+        .sign_subkey_binding(
+            primary,
+            primary.public_key(),
+            &Password::from(PW),
+            &sign_pub,
+        )
+        .unwrap();
+
+    let mut binding_with_bloated_bs = bare_binding.clone();
+    binding_with_bloated_bs
+        .unhashed_subpacket_push(
+            Subpacket::regular(SubpacketData::EmbeddedSignature(Box::new(bloated_backsig)))
+                .unwrap(),
+        )
+        .unwrap();
+
+    let assert_sanitized_backsig = |label: &str, merged: &SignedPublicKey| {
+        let sk = merged
+            .public_subkeys
+            .iter()
+            .find(|sk| sk.fingerprint() == sign_fp)
+            .unwrap_or_else(|| panic!("{label}: signing subkey must survive"));
+        let binding = sk
+            .signatures
+            .iter()
+            .find(|s| s.typ() == Some(SignatureType::SubkeyBinding))
+            .unwrap_or_else(|| panic!("{label}: signing binding must survive"));
+        let bs_sp = binding
+            .config()
+            .unwrap()
+            .unhashed_subpackets
+            .iter()
+            .find(|sp| matches!(sp.data, SubpacketData::EmbeddedSignature(_)))
+            .unwrap_or_else(|| panic!("{label}: verified embedded back-signature must survive"));
+        let SubpacketData::EmbeddedSignature(inner_bs) = &bs_sp.data else {
+            unreachable!();
+        };
+        inner_bs
+            .verify_primary_key_binding(&sign_pub, primary.public_key())
+            .unwrap_or_else(|e| panic!("{label}: sanitized back-signature must still verify: {e}"));
+
+        let inner_unhashed = &inner_bs.config().unwrap().unhashed_subpackets;
+        assert!(
+            inner_unhashed.len() <= 32,
+            "{label}: embedded backsig inner unhashed count must be <= 32, got {}",
+            inner_unhashed.len()
+        );
+        assert!(
+            bs_sp.write_len() <= 16 * 1024 + 256,
+            "{label}: classical embedded backsig subpacket must be bounded, got {} bytes",
+            bs_sp.write_len()
+        );
+        assert!(
+            !inner_unhashed
+                .iter()
+                .any(|sp| matches!(sp.data, SubpacketData::KeyFlags(_))),
+            "{label}: disallowed KeyFlags must be stripped from embedded backsig"
+        );
+        assert!(
+            !inner_unhashed
+                .iter()
+                .any(|sp| matches!(sp.data, SubpacketData::EmbeddedSignature(_))),
+            "{label}: nested EmbeddedSignature must be stripped from embedded backsig"
+        );
+        assert!(
+            !inner_unhashed.iter().any(|sp| matches!(
+                sp.data,
+                SubpacketData::IssuerKeyId(kid) if kid == mallory_sec.primary_key.legacy_key_id()
+            )),
+            "{label}: spoofed inner IssuerKeyId must be stripped from embedded backsig"
+        );
+        assert!(
+            inner_unhashed.iter().any(|sp| matches!(
+                sp.data,
+                SubpacketData::IssuerKeyId(kid) if kid == sign_pub.legacy_key_id()
+            )),
+            "{label}: genuine subkey IssuerKeyId must be preserved in embedded backsig"
+        );
+        assert!(
+            inner_unhashed.iter().all(|sp| sp.write_len() <= 16 * 1024),
+            "{label}: oversized inner subpackets must be stripped from embedded backsig"
+        );
+    };
+
+    // Path 1: first-seen admission of a new signing subkey carrying the bloated back-sig.
+    let mut orig_without_sign = alice_sec.to_public_key();
+    orig_without_sign
+        .public_subkeys
+        .retain(|sk| sk.fingerprint() != sign_fp);
+    let mut update_first_seen = orig_without_sign.clone();
+    update_first_seen
+        .public_subkeys
+        .push(SignedPublicSubKey::new(
+            sign_pub.clone(),
+            vec![binding_with_bloated_bs.clone()],
+        ));
+    let merged_first = parse_pub(
+        &merge_keys(
+            &orig_without_sign.to_bytes().unwrap(),
+            &update_first_seen.to_bytes().unwrap(),
+        )
+        .unwrap(),
+    );
+    assert_sanitized_backsig("first-seen", &merged_first);
+
+    // Path 2: duplicate-merge path (`orig` holds bare binding missing back-sig;
+    // `update` carries duplicate binding with bloated back-sig).
+    let mut orig_missing_bs = orig_without_sign.clone();
+    orig_missing_bs.public_subkeys.push(SignedPublicSubKey::new(
+        sign_pub.clone(),
+        vec![bare_binding],
+    ));
+    let mut update_dup = orig_without_sign;
+    update_dup.public_subkeys.push(SignedPublicSubKey::new(
+        sign_pub.clone(),
+        vec![binding_with_bloated_bs],
+    ));
+    let merged_dup = parse_pub(
+        &merge_keys(
+            &orig_missing_bs.to_bytes().unwrap(),
+            &update_dup.to_bytes().unwrap(),
+        )
+        .unwrap(),
+    );
+    assert_sanitized_backsig("duplicate-merge", &merged_dup);
+}
+
+#[test]
+fn v4_unhashed_merge_enforces_u16_cumulative_byte_limit_and_prioritizes_essential_subpackets() {
+    let alice = create_key_simple(PW, &["Alice <alice@example.org>"]).unwrap();
+    let alice_sec = parse_sec(&alice.secret_key);
+    let primary = &alice_sec.primary_key;
+
+    // Case A: Two valid V4 copies of the same UID self-certification each carry
+    // four distinct ~15 KiB PolicyURIs (~60 KiB each, each valid V4 <= 65,535).
+    // Merging all eight would be ~120 KiB and overflow V4's u16 length field;
+    // merge_keys must enforce the cumulative V4 u16 byte budget and succeed.
+    let mut orig_a = alice_sec.to_public_key();
+    let mut update_a = orig_a.clone();
+    let base_sig_a = orig_a.details.users[0].signatures[0].clone();
+
+    let mut sig_left = base_sig_a.clone();
+    let mut sig_right = base_sig_a;
+    for i in 0..4u8 {
+        let left_uri = format!("https://left.example/{i}/{}", "L".repeat(14_800));
+        let right_uri = format!("https://right.example/{i}/{}", "R".repeat(14_800));
+        sig_left
+            .unhashed_subpacket_push(
+                Subpacket::regular(SubpacketData::PolicyURI(left_uri)).unwrap(),
+            )
+            .unwrap();
+        sig_right
+            .unhashed_subpacket_push(
+                Subpacket::regular(SubpacketData::PolicyURI(right_uri)).unwrap(),
+            )
+            .unwrap();
+    }
+    assert!(
+        sig_left.config().unwrap().unhashed_subpackets.write_len() <= u16::MAX as usize,
+        "test setup: left V4 copy must serialize cleanly"
+    );
+    assert!(
+        sig_right.config().unwrap().unhashed_subpackets.write_len() <= u16::MAX as usize,
+        "test setup: right V4 copy must serialize cleanly"
+    );
+    orig_a.details.users[0].signatures = vec![sig_left];
+    update_a.details.users[0].signatures = vec![sig_right];
+
+    let merged_a_bytes = merge_keys(&orig_a.to_bytes().unwrap(), &update_a.to_bytes().unwrap())
+        .expect("merging two ~60 KiB V4 unhashed copies must stay within u16::MAX and serialize");
+    let merged_a = parse_pub(&merged_a_bytes);
+    let merged_a_len = merged_a.details.users[0].signatures[0]
+        .config()
+        .unwrap()
+        .unhashed_subpackets
+        .write_len();
+    assert!(
+        merged_a_len <= u16::MAX as usize,
+        "merged V4 unhashed area must fit in u16::MAX, got {merged_a_len}"
+    );
+
+    // Case B: A stored V4 signing SubkeyBinding missing its back-signature has
+    // ~65,450 bytes of optional PolicyURIs (just under u16::MAX, leaving no room
+    // for a ~150-byte back-signature without eviction). Merging an update with
+    // the verified back-signature plus more ~15 KiB PolicyURIs must evict
+    // trailing optional PolicyURIs to admit the essential back-signature and
+    // serialize cleanly within u16::MAX.
+    let sign_idx = alice_sec
+        .secret_subkeys
+        .iter()
+        .position(|sk| sk.signatures.iter().any(|s| s.key_flags().sign()))
+        .expect("alice has signing subkey");
+    let sign_sk = &alice_sec.secret_subkeys[sign_idx];
+    let sign_pub = sign_sk.key.public_key().clone();
+    let sign_fp = sign_pub.fingerprint();
+
+    let mut bs_cfg =
+        SignatureConfig::from_key(&mut rand::rng(), &sign_sk.key, SignatureType::KeyBinding)
+            .unwrap();
+    bs_cfg.hashed_subpackets = vec![
+        Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap(),
+        Subpacket::regular(SubpacketData::IssuerFingerprint(sign_pub.fingerprint())).unwrap(),
+    ];
+    let valid_backsig = bs_cfg
+        .sign_primary_key_binding(
+            &sign_sk.key,
+            &sign_pub,
+            &Password::from(PW),
+            primary.public_key(),
+        )
+        .unwrap();
+
+    let mut flags = KeyFlags::default();
+    flags.set_sign(true);
+    let mut bind_cfg =
+        SignatureConfig::from_key(&mut rand::rng(), primary, SignatureType::SubkeyBinding).unwrap();
+    bind_cfg.hashed_subpackets = vec![
+        Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap(),
+        Subpacket::regular(SubpacketData::IssuerFingerprint(primary.fingerprint())).unwrap(),
+        Subpacket::regular(SubpacketData::KeyFlags(flags)).unwrap(),
+    ];
+    let bare_binding = bind_cfg
+        .sign_subkey_binding(
+            primary,
+            primary.public_key(),
+            &Password::from(PW),
+            &sign_pub,
+        )
+        .unwrap();
+
+    // Fill stored binding to ~65,484 bytes (within u16::MAX, but too full to
+    // append the ~107-byte back-signature without evicting optional metadata).
+    let mut stored_binding = bare_binding.clone();
+    for i in 0..4u8 {
+        let uri = format!("https://stored.example/{i}/{}", "S".repeat(16_340));
+        stored_binding
+            .unhashed_subpacket_push(Subpacket::regular(SubpacketData::PolicyURI(uri)).unwrap())
+            .unwrap();
+    }
+    let stored_len = stored_binding
+        .config()
+        .unwrap()
+        .unhashed_subpackets
+        .write_len();
+    assert!(
+        stored_len <= u16::MAX as usize && stored_len + valid_backsig.write_len() > u16::MAX as usize,
+        "test setup: stored V4 unhashed area ({stored_len}) must leave insufficient room for backsig ({})",
+        valid_backsig.write_len()
+    );
+
+    let mut incoming_binding = bare_binding;
+    for i in 0..3u8 {
+        let uri = format!("https://incoming.example/{i}/{}", "I".repeat(15_000));
+        incoming_binding
+            .unhashed_subpacket_push(Subpacket::regular(SubpacketData::PolicyURI(uri)).unwrap())
+            .unwrap();
+    }
+    incoming_binding
+        .unhashed_subpacket_push(
+            Subpacket::regular(SubpacketData::EmbeddedSignature(Box::new(valid_backsig))).unwrap(),
+        )
+        .unwrap();
+
+    let mut orig_b = alice_sec.to_public_key();
+    orig_b.public_subkeys[sign_idx].signatures = vec![stored_binding];
+    let mut update_b = alice_sec.to_public_key();
+    update_b.public_subkeys[sign_idx].signatures = vec![incoming_binding];
+
+    let merged_b_bytes = merge_keys(&orig_b.to_bytes().unwrap(), &update_b.to_bytes().unwrap())
+        .expect("V4 merge must evict optional metadata to admit essential back-signature");
+    let merged_b = parse_pub(&merged_b_bytes);
+    let merged_sk = merged_b
+        .public_subkeys
+        .iter()
+        .find(|sk| sk.fingerprint() == sign_fp)
+        .expect("signing subkey must remain");
+    let merged_binding = &merged_sk.signatures[0];
+    let merged_b_len = merged_binding
+        .config()
+        .unwrap()
+        .unhashed_subpackets
+        .write_len();
+    assert!(
+        merged_b_len <= u16::MAX as usize,
+        "merged V4 binding unhashed area must fit in u16::MAX, got {merged_b_len}"
+    );
+    merged_binding
+        .embedded_signature()
+        .expect("verified back-signature must be admitted by evicting optional V4 metadata")
+        .verify_primary_key_binding(&sign_pub, primary.public_key())
+        .expect("admitted back-signature must verify");
+}

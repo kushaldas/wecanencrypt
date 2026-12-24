@@ -156,20 +156,28 @@ Both duplicate-signature merging (`merge_unhashed`, using append-only
 (`sanitize_incoming_unhashed`) enforce the same unhashed subpacket policy:
 
 - **Back-signature protection:** `EmbeddedSignature` is accepted only on
-  `SubkeyBinding` signatures after `verify_primary_key_binding` succeeds, is
-  prioritized ahead of optional metadata so stuffed optional subpackets cannot
-  evict a required back-signature (and is exempt from the 16-KiB optional-
-  metadata size limit so large post-quantum back-signatures survive), and any
-  invalid unhashed `EmbeddedSignature` on either `orig` or `update` is
-  stripped so both merge orders recover the valid back-signature.
+  `SubkeyBinding` signatures after cached, budgeted
+  `verify_primary_key_binding` succeeds, is prioritized ahead of optional
+  metadata so stuffed optional subpackets cannot evict a required
+  back-signature, and has its **own unauthenticated unhashed subpacket area
+  sanitized and bounded** (keeping valid subkey issuers and allowlisted
+  metadata while stripping nested `EmbeddedSignature`s and exempting only the
+  raw cryptographic signature material needed for large PQC algorithms such as
+  SLH-DSA from the 16-KiB per-subpacket metadata cap). Any invalid unhashed
+  `EmbeddedSignature` on either `orig` or `update` is stripped so both merge
+  orders recover the valid back-signature.
 - **Issuer spoofing protection:** `IssuerFingerprint` and `IssuerKeyId` are
   only kept/added if the signature does not already carry one (hashed or
   unhashed), and on verified self-signatures must match `primary`.
-- **Allowlist:** Only benign unhashed metadata (`PolicyURI`,
-  `PreferredKeyServer`, `Notation`, `SignersUserID`, plus validated issuer
-  and back-signature subpackets above) is retained; security-critical
-  subpackets (`KeyFlags`, `KeyExpirationTime`, `SignatureCreationTime`,
-  `IsPrimary`, `RevocationKey`, etc.) are stripped from the unhashed area.
+- **Allowlist & cumulative byte limits:** Only benign unhashed metadata
+  (`PolicyURI`, `PreferredKeyServer`, `Notation`, `SignersUserID`, plus
+  validated issuer and back-signature subpackets above) is retained;
+  security-critical subpackets (`KeyFlags`, `KeyExpirationTime`,
+  `SignatureCreationTime`, `IsPrimary`, `RevocationKey`, etc.) are stripped
+  from the unhashed area. Both sanitization and duplicate merging enforce a
+  version-specific cumulative unhashed-area byte cap (`u16::MAX` = 65,535 bytes
+  for V4 so V4 serialization never overflows its 16-bit length field; 512 KiB
+  for V6), evicting trailing optional metadata before essential subpackets.
   Verified revocations are always admitted even when their optional unhashed
   metadata must be trimmed.
 
@@ -179,22 +187,32 @@ Incoming components and signatures are bounded to prevent certificate
 flooding:
 
 - Max UIDs per key: `256`
-- Max User Attributes per key: `64`
+- Max User Attributes per key: `64` (grouped in O(N) via serialized-content
+  digest indexing)
 - Max subkeys per key: `256`
 - Max self-signatures per component: `512`
 - Max third-party certifications per UID / User Attribute: `512` (counted
   independently of self-signatures)
-- Max unhashed subpackets per signature: `32` (max `16 KiB` per subpacket)
+- Max non-revocation verification attempts: `1,024` per component and `4,096`
+  shared across an entire merge (covering direct-key signatures, UID/User
+  Attribute certifications, subkey bindings, and embedded back-signatures even
+  across rejected components)
+- Max unhashed subpackets per signature: `32` (max `16 KiB` per optional
+  subpacket; cumulative max `65,535` bytes for V4 and `512 KiB` for V6)
 
 Verified self-revocations (`KeyRevocation`, `SubkeyRevocation`,
-`CertRevocation`) **bypass all signature caps**, preserving ADR 0008's
-guarantee that a valid revocation can never be crowded out by a flood of
-third-party certifications or bindings. During subkey promotion from
-`public_subkeys` to `secret_subkeys`, already-stored `prior_sigs` are
-preserved first so the cap applies only to incoming additions. Incoming
-duplicate UIDs, User Attributes, and duplicate signatures sharing identical
-signed content are collapsed before verification so repeated component
-packets do not trigger redundant cryptographic checks.
+`CertRevocation`) **bypass all signature caps and non-revocation verification
+budgets**, preserving ADR 0008's guarantee that a valid revocation can never be
+crowded out by a flood of forged components, third-party certifications, or
+bindings. During subkey promotion from `public_subkeys` to `secret_subkeys`,
+already-stored `prior_sigs` are preserved first so the cap applies only to
+incoming additions, and if promotion fails (for example, when an existing
+public signing subkey lacks a valid back-signature), filtered signature changes
+including verified `SubkeyRevocation`s are written back to the existing public
+subkey before rejecting promotion. Incoming duplicate UIDs, User Attributes,
+and duplicate signatures sharing identical signed content are collapsed before
+verification so repeated component packets do not trigger redundant
+cryptographic checks.
 
 ### 6. Canonicalization and GNU dummy stub upgrades
 

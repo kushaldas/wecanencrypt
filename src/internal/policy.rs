@@ -91,36 +91,24 @@ pub(crate) fn binding_hash_allowed(sig: &Signature, subkey: &impl KeyDetails) ->
     !subkey.algorithm().is_pqc() || !matches!(sig.hash_alg(), None | Some(Md5 | Sha1 | Ripemd160))
 }
 
-/// Check whether a `SubkeyBinding` carries at least one cryptographically
-/// verified primary-key binding back-signature (type 0x19) from `subkey_key`
-/// over `primary`.
+/// Iterate over every `EmbeddedSignature` subpacket carried in either the
+/// hashed or unhashed subpacket areas of `binding`.
 ///
-/// Inspects every `EmbeddedSignature` subpacket across both hashed and
-/// unhashed areas rather than stopping at the first match, so an unhashed
-/// forged `EmbeddedSignature` cannot shadow a legitimate back-signature.
-pub(crate) fn subkey_binding_has_valid_backsig<K>(
-    primary: &pgp::packet::PublicKey,
-    subkey_key: &K,
+/// Inspecting all `EmbeddedSignature` subpackets rather than stopping at the
+/// first match prevents an unhashed forged `EmbeddedSignature` from shadowing
+/// a legitimate primary-key binding back-signature (type 0x19).
+pub(crate) fn subkey_binding_embedded_signatures(
     binding: &Signature,
-) -> bool
-where
-    K: VerifyingKey + Serialize,
-{
-    let Some(config) = binding.config() else {
-        return false;
-    };
-    config
-        .hashed_subpackets()
-        .chain(config.unhashed_subpackets())
-        .filter_map(|sp| match &sp.data {
-            pgp::packet::SubpacketData::EmbeddedSignature(backsig) => Some(backsig.as_ref()),
-            _ => None,
-        })
-        .any(|backsig| {
-            backsig
-                .verify_primary_key_binding(subkey_key, primary)
-                .is_ok()
-        })
+) -> impl Iterator<Item = &Signature> {
+    binding.config().into_iter().flat_map(|config| {
+        config
+            .hashed_subpackets()
+            .chain(config.unhashed_subpackets())
+            .filter_map(|sp| match &sp.data {
+                pgp::packet::SubpacketData::EmbeddedSignature(backsig) => Some(backsig.as_ref()),
+                _ => None,
+            })
+    })
 }
 
 /// Share binding policy between key selection, metadata and renewal.
