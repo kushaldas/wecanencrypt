@@ -15,9 +15,10 @@ use pgp::types::KeyDetails;
 use crate::error::Result;
 use crate::internal::{
     classify_key_algorithm, fingerprint_to_hex, get_algorithm_name, get_key_bit_size,
-    is_subkey_revoked, keyid_to_hex, most_recent_verified_binding_sig, parse_key,
-    subkey_binding_expiration_time, system_time_to_datetime, verified_primary_revocation,
-    verified_usable_subkey_binding, verified_user_id_revocation,
+    is_subkey_revoked, keyid_to_hex, most_recent_verified_binding_sig_with_backsig_budgeted,
+    parse_key, subkey_binding_expiration_time, system_time_to_datetime,
+    verified_primary_revocation, verified_usable_subkey_binding_budgeted,
+    verified_user_id_revocation, MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS,
 };
 use crate::types::{
     AvailableSubkey, KeyCipherDetails, KeyInfo, KeyType, SubkeyInfo, UIDCertification, UserIDInfo,
@@ -236,6 +237,7 @@ fn extract_key_info(
 /// Extract information about all subkeys.
 fn extract_subkey_info(public_key: &SignedPublicKey, allow_expired: bool) -> Vec<SubkeyInfo> {
     let mut subkeys = Vec::new();
+    let mut backsig_budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
 
     for subkey in &public_key.public_subkeys {
         let key_id = keyid_to_hex(&subkey.key);
@@ -244,17 +246,21 @@ fn extract_subkey_info(public_key: &SignedPublicKey, allow_expired: bool) -> Vec
 
         // Read metadata from the most recent verified subkey-binding signature
         // (RFC 4880 §11.1: the latest binding sig is authoritative for
-        // the binding's properties). `signatures.first()` returns
-        // whatever happens to be first in the packet stream, which after
-        // a `merge_signatures` re-import is the OLDEST binding (existing
-        // sigs are kept first, new sigs appended) - making a renewed key
-        // look as if its original (long-since-expired) binding still
-        // governs the subkey. Aligns with `verified_usable_subkey_binding`
-        // which already uses the most-recent-binding rule.
+        // the binding's properties), including the embedded primary-key
+        // binding back-signature (0x19) required for signing subkeys.
         let binding = if allow_expired {
-            most_recent_verified_binding_sig(&public_key.primary_key, subkey)
+            most_recent_verified_binding_sig_with_backsig_budgeted(
+                &public_key.primary_key,
+                subkey,
+                &mut backsig_budget,
+            )
         } else {
-            verified_usable_subkey_binding(&public_key.primary_key, subkey, false)
+            verified_usable_subkey_binding_budgeted(
+                &public_key.primary_key,
+                subkey,
+                false,
+                &mut backsig_budget,
+            )
         };
 
         // Only include if valid or allowing expired.
@@ -407,12 +413,18 @@ where
     let (public_key, _) = parse_key(data)?;
     crate::internal::validate_direct_signature(&public_key.primary_key, &public_key.details)?;
     let mut available = Vec::new();
+    let mut backsig_budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
 
     for subkey in &public_key.public_subkeys {
-        // Verify the binding once. It is then reused for validity, key flags,
-        // and expiration instead of repeating the public-key operation.
-        let Some(binding) = verified_usable_subkey_binding(&public_key.primary_key, subkey, false)
-        else {
+        // Verify the binding once (including the signing back-signature when
+        // required). It is then reused for validity, key flags, and expiration
+        // instead of repeating the public-key operation.
+        let Some(binding) = verified_usable_subkey_binding_budgeted(
+            &public_key.primary_key,
+            subkey,
+            false,
+            &mut backsig_budget,
+        ) else {
             continue;
         };
 

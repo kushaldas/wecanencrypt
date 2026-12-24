@@ -23,7 +23,8 @@ use rand::rng;
 use crate::error::{Error, Result};
 use crate::internal::{
     can_secret_primary_sign, parse_secret_key, subkey_binding_can_sign,
-    validate_secret_signing_usage, verified_usable_secret_subkey_binding, SigningKeyUsage,
+    validate_secret_signing_usage, verified_usable_secret_subkey_binding_budgeted, SigningKeyUsage,
+    MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS,
 };
 
 /// Select appropriate hash algorithm based on public key params.
@@ -54,12 +55,14 @@ pub(crate) fn select_hash_for_params(params: &PublicParams) -> HashAlgorithm {
 /// preferred (e.g. after key rotation the newest subkey should be used).
 pub(crate) fn find_signing_subkey(secret_key: &SignedSecretKey) -> Option<&SignedSecretSubKey> {
     let mut best: Option<&SignedSecretSubKey> = None;
+    let mut backsig_budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
 
     for subkey in &secret_key.secret_subkeys {
-        let Some(binding) = verified_usable_secret_subkey_binding(
+        let Some(binding) = verified_usable_secret_subkey_binding_budgeted(
             secret_key.primary_key.public_key(),
             subkey,
             false,
+            &mut backsig_budget,
         ) else {
             continue;
         };

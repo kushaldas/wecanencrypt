@@ -35,6 +35,7 @@ use zeroize::Zeroizing;
 use crate::error::{Error, Result};
 use crate::internal::{
     subkey_binding_can_encrypt, subkey_binding_can_sign, verified_usable_secret_subkey_binding,
+    verified_usable_secret_subkey_binding_budgeted, MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS,
 };
 use pgp::composed::{Deserializable, SignedSecretKey};
 use pgp::types::{KeyDetails, Password, PlainSecretParams, PublicParams};
@@ -487,15 +488,17 @@ fn is_encryption_algorithm(params: &PublicParams) -> bool {
 }
 
 fn find_signing_key(secret_key: &SignedSecretKey, password: &Password) -> Result<KeyUploadInfo> {
+    let mut backsig_budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
     for subkey in &secret_key.secret_subkeys {
         let pub_params = subkey.key.public_params();
         if !is_signing_algorithm(pub_params) {
             continue;
         }
-        let Some(binding) = verified_usable_secret_subkey_binding(
+        let Some(binding) = verified_usable_secret_subkey_binding_budgeted(
             secret_key.primary_key.public_key(),
             subkey,
             false,
+            &mut backsig_budget,
         ) else {
             continue;
         };

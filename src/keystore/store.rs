@@ -13,14 +13,13 @@ use pgp::types::{KeyDetails, KeyVersion, Timestamp};
 
 use crate::error::{Error, Result};
 use crate::internal::{
-    extract_uid_email, fingerprint_to_hex, get_algorithm_name, get_key_bit_size, keyid_to_hex,
-    most_recent_verified_binding_sig, parse_key, public_key_to_armored, system_time_to_datetime,
-    verified_primary_revocation,
+    extract_uid_email, fingerprint_to_hex, parse_key, public_key_to_armored,
+    system_time_to_datetime, verified_primary_revocation,
 };
 use crate::parse::parse_key_bytes;
 use crate::types::{KeyInfo, KeySummary, SubkeySummary, UserIdSummary};
 
-use super::schema::{cache_v4_expirations, cache_v6_expirations, init_schema};
+use super::schema::{cache_v4_expirations, cache_v6_expirations, index_key_subkeys, init_schema};
 
 // Both summary APIs use one reference time. Only keys that could not be
 // backfilled retain a legacy expiration_time. A live row with NULL expiry
@@ -280,60 +279,11 @@ impl KeyStore {
             )?;
         }
 
-        // Update subkeys
-        tx.execute("DELETE FROM subkeys WHERE fingerprint = ?1", [&fingerprint])?;
-
-        // Add primary key (cached algorithm + bit_length enable the
-        // summary-view query to avoid re-parsing the blob).
-        let primary_key_id = keyid_to_hex(&public_key.primary_key);
-        let primary_algorithm = get_algorithm_name(&public_key.primary_key);
-        let primary_bit_length = get_key_bit_size(&public_key.primary_key) as i64;
-        tx.execute(
-            "INSERT OR REPLACE INTO subkeys
-                (fingerprint, subkey_fingerprint, key_id, key_type, algorithm, bit_length)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                &fingerprint,
-                &fingerprint,
-                &primary_key_id,
-                "certification",
-                &primary_algorithm,
-                primary_bit_length,
-            ],
-        )?;
-
-        // Add subkeys
-        for subkey in &public_key.public_subkeys {
-            let subkey_fp = fingerprint_to_hex(&subkey.key);
-            let key_id = keyid_to_hex(&subkey.key);
-
-            // Determine key type from the most recent verified binding.
-            let key_type = match most_recent_verified_binding_sig(&public_key.primary_key, subkey)
-                .map(|sig| sig.key_flags())
-            {
-                Some(flags) if flags.encrypt_comms() || flags.encrypt_storage() => "encryption",
-                Some(flags) if flags.sign() => "signing",
-                Some(flags) if flags.authentication() => "authentication",
-                _ => "unknown",
-            };
-
-            let algorithm = get_algorithm_name(&subkey.key);
-            let bit_length = get_key_bit_size(&subkey.key) as i64;
-
-            tx.execute(
-                "INSERT OR REPLACE INTO subkeys
-                    (fingerprint, subkey_fingerprint, key_id, key_type, algorithm, bit_length)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
-                    &fingerprint,
-                    &subkey_fp,
-                    &key_id,
-                    key_type,
-                    &algorithm,
-                    bit_length,
-                ],
-            )?;
-        }
+        // Update subkeys: index primary + only cryptographically verified
+        // subkeys (including signing back-signatures) under
+        // UNIQUE(fingerprint, subkey_fingerprint) so an attacker cannot
+        // hijack or overwrite another key's subkey rows.
+        index_key_subkeys(&tx, &fingerprint, &public_key)?;
 
         tx.commit()?;
         Ok(fingerprint)
@@ -940,7 +890,16 @@ impl KeyStore {
     /// ```
     pub fn find_by_key_id(&self, key_id: &str) -> Result<Option<Vec<u8>>> {
         let result: std::result::Result<String, _> = self.conn.query_row(
-            "SELECT fingerprint FROM subkeys WHERE key_id = ?1",
+            "SELECT s.fingerprint
+             FROM subkeys s
+             JOIN keys k ON k.fingerprint = s.fingerprint
+             WHERE s.key_id = ?1
+             ORDER BY
+                 CASE WHEN s.fingerprint = s.subkey_fingerprint THEN 0 ELSE 1 END,
+                 CASE WHEN s.key_type = 'signing' THEN 0 ELSE 1 END,
+                 k.is_secret DESC,
+                 k.rowid ASC
+             LIMIT 1",
             [key_id],
             |row| row.get(0),
         );
@@ -955,11 +914,51 @@ impl KeyStore {
         }
     }
 
+    /// Find all keys matching a key ID (primary key or verified subkey).
+    ///
+    /// Multiple certificates can legitimately reference the same 64-bit key ID
+    /// (or bind the same encryption subkey). Results are returned in
+    /// deterministic priority order: primary-key matches first, then
+    /// back-signature-verified signing subkeys, then secret keys owned by the
+    /// user, then earliest-imported keys.
+    pub fn find_all_by_key_id(&self, key_id: &str) -> Result<Vec<Vec<u8>>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT s.fingerprint
+             FROM subkeys s
+             JOIN keys k ON k.fingerprint = s.fingerprint
+             WHERE s.key_id = ?1
+             GROUP BY s.fingerprint
+             ORDER BY
+                 MIN(CASE WHEN s.fingerprint = s.subkey_fingerprint THEN 0 ELSE 1 END),
+                 MIN(CASE WHEN s.key_type = 'signing' THEN 0 ELSE 1 END),
+                 k.is_secret DESC,
+                 k.rowid ASC",
+        )?;
+
+        let fps = stmt
+            .query_map([key_id], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+
+        let mut keys = Vec::with_capacity(fps.len());
+        for fp in fps {
+            keys.push(self.export_key(&fp)?);
+        }
+        Ok(keys)
+    }
+
     /// Find key by subkey fingerprint.
     ///
-    /// Searches for a key that contains a subkey with the given
-    /// fingerprint. This is useful when a signature's issuer is a subkey
-    /// rather than the primary key.
+    /// Searches for a key that contains a verified subkey (or primary key)
+    /// with the given fingerprint. This is useful when a signature's issuer
+    /// is a subkey rather than the primary key.
+    ///
+    /// When multiple certificates reference the same subkey fingerprint (for
+    /// example, an encryption subkey bound under more than one primary),
+    /// primary-key matches and back-signature-verified signing subkeys take
+    /// precedence over non-signing bindings, followed by secret keys and
+    /// earliest-imported keys. Use [`KeyStore::find_all_by_subkey_fingerprint`]
+    /// to inspect every candidate certificate.
     ///
     /// # Arguments
     /// * `subkey_fp` - The subkey fingerprint to search for (hex string)
@@ -981,7 +980,16 @@ impl KeyStore {
     /// ```
     pub fn find_by_subkey_fingerprint(&self, subkey_fp: &str) -> Result<Option<Vec<u8>>> {
         let result: std::result::Result<String, _> = self.conn.query_row(
-            "SELECT fingerprint FROM subkeys WHERE subkey_fingerprint = ?1",
+            "SELECT s.fingerprint
+             FROM subkeys s
+             JOIN keys k ON k.fingerprint = s.fingerprint
+             WHERE s.subkey_fingerprint = ?1
+             ORDER BY
+                 CASE WHEN s.fingerprint = s.subkey_fingerprint THEN 0 ELSE 1 END,
+                 CASE WHEN s.key_type = 'signing' THEN 0 ELSE 1 END,
+                 k.is_secret DESC,
+                 k.rowid ASC
+             LIMIT 1",
             [subkey_fp],
             |row| row.get(0),
         );
@@ -994,6 +1002,38 @@ impl KeyStore {
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// Find all keys containing a verified subkey (or primary key) with the
+    /// given fingerprint.
+    ///
+    /// Results are ordered with primary-key matches first, then
+    /// back-signature-verified signing subkeys, then secret keys, then
+    /// earliest-imported keys.
+    pub fn find_all_by_subkey_fingerprint(&self, subkey_fp: &str) -> Result<Vec<Vec<u8>>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT s.fingerprint
+             FROM subkeys s
+             JOIN keys k ON k.fingerprint = s.fingerprint
+             WHERE s.subkey_fingerprint = ?1
+             GROUP BY s.fingerprint
+             ORDER BY
+                 MIN(CASE WHEN s.fingerprint = s.subkey_fingerprint THEN 0 ELSE 1 END),
+                 MIN(CASE WHEN s.key_type = 'signing' THEN 0 ELSE 1 END),
+                 k.is_secret DESC,
+                 k.rowid ASC",
+        )?;
+
+        let fps = stmt
+            .query_map([subkey_fp], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(stmt);
+
+        let mut keys = Vec::with_capacity(fps.len());
+        for fp in fps {
+            keys.push(self.export_key(&fp)?);
+        }
+        Ok(keys)
     }
 
     /// Save a card-key association.

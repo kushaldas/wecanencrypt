@@ -15,9 +15,7 @@ use crate::internal::{
     validate_direct_signature, verified_user_id_revocation,
 };
 #[cfg(feature = "network")]
-use crate::internal::{
-    fingerprint_to_hex, keyid_to_hex, most_recent_verified_binding_sig, subkey_binding_can_sign,
-};
+use crate::internal::{fingerprint_to_hex, keyid_to_hex, most_recent_verified_binding_sig};
 use pgp::composed::{Deserializable, SignedPublicKey};
 use pgp::ser::Serialize;
 use pgp::types::{KeyDetails, Timestamp};
@@ -271,14 +269,12 @@ fn has_verified_lookup_binding(
     let Some(binding) = most_recent_verified_binding_sig(primary, subkey) else {
         return false;
     };
-    !subkey_binding_can_sign(binding)
-        || crate::internal::verified_subkey_backsig_budgeted(
-            primary,
-            &subkey.key,
-            binding,
-            remaining_backsig_attempts,
-        )
-        .is_some()
+    crate::internal::subkey_binding_satisfies_backsig_budgeted(
+        primary,
+        &subkey.key,
+        binding,
+        remaining_backsig_attempts,
+    )
 }
 
 /// A server may return the primary certificate for a subkey lookup. Require

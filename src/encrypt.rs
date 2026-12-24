@@ -24,7 +24,8 @@ use rand::rng;
 use crate::error::{Error, Result};
 use crate::internal::{
     can_secret_primary_sign, parse_public_key, parse_secret_key, subkey_binding_can_encrypt,
-    validate_secret_signing_usage, verified_usable_subkey_binding, SigningKeyUsage,
+    validate_secret_signing_usage, verified_usable_subkey_binding_budgeted, SigningKeyUsage,
+    MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS,
 };
 use crate::sign::{find_signing_subkey, select_hash_for_params};
 
@@ -1037,6 +1038,7 @@ fn find_valid_encryption_subkeys(
     key: &SignedPublicKey,
 ) -> Result<Vec<pgp::composed::SignedPublicSubKey>> {
     let mut valid_keys = Vec::new();
+    let mut backsig_budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
 
     for subkey in &key.public_subkeys {
         // Check if the subkey can encrypt
@@ -1045,7 +1047,12 @@ fn find_valid_encryption_subkeys(
         }
 
         // Verify the binding once, then use it for both validity and key flags.
-        let Some(binding) = verified_usable_subkey_binding(&key.primary_key, subkey, false) else {
+        let Some(binding) = verified_usable_subkey_binding_budgeted(
+            &key.primary_key,
+            subkey,
+            false,
+            &mut backsig_budget,
+        ) else {
             continue;
         };
 

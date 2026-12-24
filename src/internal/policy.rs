@@ -280,6 +280,16 @@ pub(crate) fn select_verified_renewal_backsig<'a>(
     }
 }
 
+/// Maximum embedded back-signature cryptographic verification attempts allowed
+/// across a single certificate policy check (signature verification, key
+/// parsing, signing-subkey selection, or keystore indexing).
+///
+/// Bounds worst-case CPU work against untrusted certificates that stuff many
+/// invalid `EmbeddedSignature` subpackets into a signing-subkey binding while
+/// allowing valid back-signatures that follow a small number of earlier
+/// invalid hashed or unhashed entries.
+pub(crate) const MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS: usize = 32;
+
 /// Return the first embedded primary-key binding back-signature (type 0x19)
 /// on `binding` (scanning both hashed and unhashed subpacket areas) that
 /// cryptographically verifies from `subkey_key` over `primary`, decrementing
@@ -291,9 +301,8 @@ pub(crate) fn select_verified_renewal_backsig<'a>(
 /// inspects entries across both areas so an invalid earlier `EmbeddedSignature`
 /// (including one inside the hashed subpacket area that unhashed sanitization
 /// cannot remove) cannot shadow a valid back-signature, while bounding
-/// worst-case CPU work against untrusted keyserver responses that prepend many
+/// worst-case CPU work against untrusted certificates that prepend many
 /// invalid unhashed back-signatures.
-#[cfg(feature = "network")]
 pub(crate) fn verified_subkey_backsig_budgeted<'a, K>(
     primary: &pgp::packet::PublicKey,
     subkey_key: &K,
@@ -308,14 +317,36 @@ where
             return None;
         }
         *remaining_attempts -= 1;
-        if backsig
-            .verify_primary_key_binding(subkey_key, primary)
-            .is_ok()
+        if binding_hash_allowed(backsig, subkey_key)
+            && backsig
+                .verify_primary_key_binding(subkey_key, primary)
+                .is_ok()
         {
             return Some(backsig);
         }
     }
     None
+}
+
+/// Check whether a verified `SubkeyBinding` satisfies RFC 4880 §5.2.3.26 /
+/// RFC 9580 §5.2.3.34: whenever `KeyFlags::sign` is set, the binding MUST
+/// carry a cryptographically verified embedded primary-key binding
+/// back-signature (type 0x19) from `subkey_key` over `primary`.
+///
+/// Non-signing bindings (encryption-only, authentication-only, etc.) do not
+/// require a back-signature and return `true`.
+pub(crate) fn subkey_binding_satisfies_backsig_budgeted<K>(
+    primary: &pgp::packet::PublicKey,
+    subkey_key: &K,
+    binding: &Signature,
+    remaining_attempts: &mut usize,
+) -> bool
+where
+    K: VerifyingKey + Serialize,
+{
+    !subkey_binding_can_sign(binding)
+        || verified_subkey_backsig_budgeted(primary, subkey_key, binding, remaining_attempts)
+            .is_some()
 }
 
 /// Share binding policy between key selection, metadata and renewal.
@@ -342,6 +373,25 @@ pub(crate) fn most_recent_verified_binding_sig<'a>(
     subkey: &'a SignedPublicSubKey,
 ) -> Option<&'a pgp::packet::Signature> {
     most_recent_verified_subkey_binding(primary, &subkey.signatures, &subkey.key)
+}
+
+/// Find the most recent cryptographically verified binding signature for a
+/// public subkey, additionally requiring a verified primary-key binding
+/// back-signature (type 0x19) when the latest binding grants signing use.
+///
+/// Evaluates the back-signature requirement against the *latest* verified
+/// binding only so an older binding cannot supply a missing back-signature.
+pub(crate) fn most_recent_verified_binding_sig_with_backsig_budgeted<'a>(
+    primary: &pgp::packet::PublicKey,
+    subkey: &'a SignedPublicSubKey,
+    remaining_attempts: &mut usize,
+) -> Option<&'a pgp::packet::Signature> {
+    let binding = most_recent_verified_binding_sig(primary, subkey)?;
+    if !subkey_binding_satisfies_backsig_budgeted(primary, &subkey.key, binding, remaining_attempts)
+    {
+        return None;
+    }
+    Some(binding)
 }
 
 /// Find the most recent cryptographically verified binding signature for a
@@ -394,11 +444,13 @@ fn subkey_binding_is_expired_from_creation(binding: &Signature, creation_time: S
 }
 
 /// Return the most recent verified binding only if the subkey is usable
-/// under the current revocation and expiration policy.
-pub(crate) fn verified_usable_subkey_binding<'a>(
+/// under the current revocation, expiration, and signing back-signature
+/// policy, using a caller-supplied back-signature attempt budget.
+pub(crate) fn verified_usable_subkey_binding_budgeted<'a>(
     primary: &pgp::packet::PublicKey,
     subkey: &'a SignedPublicSubKey,
     allow_expired: bool,
+    remaining_attempts: &mut usize,
 ) -> Option<&'a Signature> {
     let binding = most_recent_verified_binding_sig(primary, subkey)?;
 
@@ -411,15 +463,33 @@ pub(crate) fn verified_usable_subkey_binding<'a>(
         return None;
     }
 
+    if !subkey_binding_satisfies_backsig_budgeted(primary, &subkey.key, binding, remaining_attempts)
+    {
+        return None;
+    }
+
     Some(binding)
 }
 
+/// Return the most recent verified binding only if the subkey is usable
+/// under the current revocation, expiration, and signing back-signature policy.
+pub(crate) fn verified_usable_subkey_binding<'a>(
+    primary: &pgp::packet::PublicKey,
+    subkey: &'a SignedPublicSubKey,
+    allow_expired: bool,
+) -> Option<&'a Signature> {
+    let mut budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
+    verified_usable_subkey_binding_budgeted(primary, subkey, allow_expired, &mut budget)
+}
+
 /// Return the most recent verified binding only if the secret subkey is usable
-/// under the current revocation and expiration policy.
-pub(crate) fn verified_usable_secret_subkey_binding<'a>(
+/// under the current revocation, expiration, and signing back-signature
+/// policy, using a caller-supplied back-signature attempt budget.
+pub(crate) fn verified_usable_secret_subkey_binding_budgeted<'a>(
     primary: &pgp::packet::PublicKey,
     subkey: &'a SignedSecretSubKey,
     allow_expired: bool,
+    remaining_attempts: &mut usize,
 ) -> Option<&'a Signature> {
     let binding = most_recent_verified_secret_binding_sig(primary, subkey)?;
 
@@ -432,22 +502,49 @@ pub(crate) fn verified_usable_secret_subkey_binding<'a>(
         return None;
     }
 
+    if !subkey_binding_satisfies_backsig_budgeted(
+        primary,
+        subkey.key.public_key(),
+        binding,
+        remaining_attempts,
+    ) {
+        return None;
+    }
+
     Some(binding)
 }
 
+/// Return the most recent verified binding only if the secret subkey is usable
+/// under the current revocation, expiration, and signing back-signature policy.
+pub(crate) fn verified_usable_secret_subkey_binding<'a>(
+    primary: &pgp::packet::PublicKey,
+    subkey: &'a SignedSecretSubKey,
+    allow_expired: bool,
+) -> Option<&'a Signature> {
+    let mut budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
+    verified_usable_secret_subkey_binding_budgeted(primary, subkey, allow_expired, &mut budget)
+}
+
 /// Check if a subkey has the signing capability flag in its most recent
-/// verified binding signature.
+/// verified binding signature AND carries a cryptographically verified
+/// primary-key binding back-signature (type 0x19) from the subkey over the
+/// primary key, using a caller-supplied back-signature attempt budget.
 ///
-/// Per RFC 4880 §5.2.3.3, the most recent binding signature is
-/// authoritative for subkey key flags. The binding signature must verify
-/// against the primary key before its flags are trusted.
-pub(crate) fn can_subkey_sign(
+/// Per RFC 4880 §5.2.3.3 & §5.2.3.26 (RFC 9580 §5.2.3.34), the most recent
+/// binding signature is authoritative for subkey key flags, and any
+/// signing-capable subkey binding must be countersigned by the subkey itself
+/// to prevent cross-key subkey spoofing.
+pub(crate) fn can_subkey_sign_budgeted(
     primary: &pgp::packet::PublicKey,
     subkey: &SignedPublicSubKey,
+    remaining_attempts: &mut usize,
 ) -> bool {
-    most_recent_verified_binding_sig(primary, subkey)
-        .map(subkey_binding_can_sign)
-        .unwrap_or(false)
+    let Some(binding) = most_recent_verified_binding_sig(primary, subkey) else {
+        return false;
+    };
+    subkey_binding_can_sign(binding)
+        && verified_subkey_backsig_budgeted(primary, &subkey.key, binding, remaining_attempts)
+            .is_some()
 }
 
 fn is_certification_signature(sig: &pgp::packet::Signature) -> bool {

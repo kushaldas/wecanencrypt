@@ -844,6 +844,10 @@ fn renew_subkey_binding(
             .push(Subpacket::regular(SubpacketData::EmbeddedSignature(
                 Box::new(sanitized),
             ))?);
+    } else if crate::internal::subkey_binding_can_sign(binding) {
+        return Err(Error::Crypto(
+            "Signing subkey binding is missing a valid primary-key binding back-signature".into(),
+        ));
     }
     if primary.version() <= KeyVersion::V4 {
         config.unhashed_subpackets = vec![Subpacket::regular(SubpacketData::IssuerKeyId(

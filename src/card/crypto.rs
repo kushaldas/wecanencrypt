@@ -1255,6 +1255,10 @@ fn build_card_subkey_renewal_subpackets(
             Subpacket::regular(SubpacketData::EmbeddedSignature(Box::new(sanitized)))
                 .map_err(|e| Error::Crypto(e.to_string()))?,
         );
+    } else if subkey_binding_can_sign(existing_binding) {
+        return Err(Error::Crypto(
+            "Signing subkey binding is missing a valid primary-key binding back-signature".into(),
+        ));
     }
 
     let mut new_unhashed_subpackets: Vec<Subpacket> = Vec::new();
@@ -2573,6 +2577,20 @@ mod tests {
                 alice_sign.key.public_key(),
             )
             .unwrap();
+        // Signing subkey binding with zero embedded back-signatures must be rejected.
+        let mut missing_budget = RenewalBacksigBudget::new(MAX_RENEWAL_BACKSIG_VERIFY_ATTEMPTS);
+        assert!(
+            build_card_subkey_renewal_subpackets(
+                primary.public_key(),
+                alice_sign.key.public_key(),
+                &flooded_binding,
+                Timestamp::now(),
+                expiry,
+                &mut missing_budget,
+            )
+            .is_err(),
+            "card subkey renewal must reject a signing binding missing a back-signature"
+        );
         for i in 0..(MAX_RENEWAL_BACKSIG_VERIFY_ATTEMPTS + 10) {
             let variant = distinct_bogus(i);
             flooded_binding

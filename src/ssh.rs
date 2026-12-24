@@ -14,6 +14,7 @@ use crate::error::{Error, Result};
 use crate::internal::{
     can_primary_sign, parse_public_key, parse_secret_key, subkey_binding_can_authenticate,
     verified_usable_secret_subkey_binding, verified_usable_subkey_binding,
+    verified_usable_subkey_binding_budgeted, MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS,
 };
 use crate::types::{RsaPublicKey, SigningPublicKey};
 
@@ -252,11 +253,17 @@ pub fn get_signing_pubkey(key_data: &[u8]) -> Result<SigningPublicKey> {
     let public_key = parse_public_key(key_data)?;
     crate::internal::validate_direct_signature(&public_key.primary_key, &public_key.details)?;
 
-    // Find a signing-capable subkey
+    // Find a signing-capable subkey (with verified primary-key binding back-signature).
+    let mut backsig_budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
     let sign_subkey = public_key.public_subkeys.iter().find(|sk| {
-        verified_usable_subkey_binding(&public_key.primary_key, sk, false)
-            .map(crate::internal::subkey_binding_can_sign)
-            .unwrap_or(false)
+        verified_usable_subkey_binding_budgeted(
+            &public_key.primary_key,
+            sk,
+            false,
+            &mut backsig_budget,
+        )
+        .map(crate::internal::subkey_binding_can_sign)
+        .unwrap_or(false)
     });
 
     if let Some(sk) = sign_subkey {

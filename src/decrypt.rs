@@ -17,7 +17,8 @@ use pgp::types::{KeyDetails, Password};
 
 use crate::error::{Error, Result};
 use crate::internal::{
-    can_subkey_sign, is_subkey_revoked, parse_secret_key, verification_scope, VerificationScope,
+    can_subkey_sign_budgeted, is_subkey_revoked, parse_secret_key, verification_scope,
+    VerificationScope, MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS,
 };
 
 /// Decrypt bytes using a secret key.
@@ -370,13 +371,14 @@ where
                 verifier_fingerprint: primary_fp,
             });
         }
+        let mut backsig_budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
         for sub in &cert.public_subkeys {
             let sub_fp = hex::encode(sub.fingerprint().as_bytes()).to_uppercase();
             let sub_kid = hex::encode(sub.legacy_key_id()).to_uppercase();
             if issuer_matches(&issuer_ids, &sub_fp, &sub_kid)
-                && can_subkey_sign(&cert.primary_key, sub)
                 && !is_subkey_revoked(&cert.primary_key, sub)
                 && message.verify_nested_explicit(index, &sub.key).is_ok()
+                && can_subkey_sign_budgeted(&cert.primary_key, sub, &mut backsig_budget)
             {
                 return Ok(DecryptVerifySignature::Good {
                     verifier_fingerprint: sub_fp,

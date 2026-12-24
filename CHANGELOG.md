@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- Require a cryptographically verified embedded primary-key binding
+  back-signature (type `0x19`, RFC 4880 §5.2.3.26 / RFC 9580 §5.2.3.34) on
+  signing-capable subkey bindings across verification (`verify_*`,
+  `decrypt_and_verify`), signing, SSH signing-key export, key parsing,
+  subkey expiry renewal, card signing/upload, and keystore indexing, with a
+  finite per-operation verification budget across all hashed and unhashed
+  `EmbeddedSignature` subpackets.
+- Harden `KeyStore` subkey indexing against cross-key subkey hijacking:
+  migrate the `subkeys` table (schema v8, `20261224`) from global
+  `subkey_fingerprint UNIQUE` to `UNIQUE(fingerprint, subkey_fingerprint)`
+  with a dedicated `idx_subkeys_subkey_fingerprint` index, index only
+  cryptographically verified subkey bindings (including signing
+  back-signatures), repair/re-index existing stores on upgrade, and add
+  `KeyStore::find_all_by_key_id` and `KeyStore::find_all_by_subkey_fingerprint`
+  with deterministic primary/signing-first ordering.
+
 ## [0.19.2] - 2026-12-24
 
 ### Fixed

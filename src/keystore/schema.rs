@@ -6,9 +6,11 @@ use pgp::types::{KeyDetails, KeyVersion, PublicParams};
 use rusqlite::{params, Connection};
 
 use crate::internal::{
-    direct_signature_order, get_algorithm_name, get_key_bit_size, get_key_expiration, parse_key,
-    primary_expiration_from_signature, system_time_to_datetime, v4_expiry_windows,
-    verified_primary_revocation,
+    direct_signature_order, fingerprint_to_hex, get_algorithm_name, get_key_bit_size,
+    get_key_expiration, keyid_to_hex, most_recent_verified_subkey_binding, parse_key,
+    primary_expiration_from_signature, subkey_binding_satisfies_backsig_budgeted,
+    system_time_to_datetime, v4_expiry_windows, verified_primary_revocation,
+    MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS,
 };
 
 /// Current schema version.
@@ -24,7 +26,12 @@ use crate::internal::{
 ///   certification windows, including removals and fallback on expiration.
 /// - `20261223` (v7): include direct-key and User Attribute self-signatures
 ///   in the V4 expiry cache.
-pub const SCHEMA_VERSION: u32 = 20261223;
+/// - `20261224` (v8): replace global `subkeys.subkey_fingerprint UNIQUE` with
+///   `UNIQUE(fingerprint, subkey_fingerprint)`, add an index on
+///   `subkeys(subkey_fingerprint)`, and rebuild `subkeys` to index only
+///   cryptographically verified subkey bindings (including signing
+///   back-signatures).
+pub const SCHEMA_VERSION: u32 = 20261224;
 
 /// Initialize the database schema.
 pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
@@ -50,15 +57,17 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
         // build couldn't verify PQC primaries. Recover those rows once.
         if !table_exists(conn, "pending_v6_expirations")? {
             migrate_v5(conn)?;
-        } else if cfg!(feature = "pqc") {
-            let tx = conn.unchecked_transaction()?;
-            backfill_pending_v6_expirations(&tx)?;
-            tx.commit()?;
         }
     }
 
     if current_version < SCHEMA_VERSION {
         migrate(conn, current_version)?;
+    }
+
+    if cfg!(feature = "pqc") && table_exists(conn, "pending_v6_expirations")? {
+        let tx = conn.unchecked_transaction()?;
+        backfill_pending_v6_expirations(&tx, true)?;
+        tx.commit()?;
     }
     Ok(())
 }
@@ -86,6 +95,9 @@ fn migrate(conn: &Connection, from_version: u32) -> rusqlite::Result<()> {
     // Reuse the idempotent v6 backfill for v7 so older stores need only one pass.
     if from_version < 20261223 {
         migrate_v6(&tx)?;
+    }
+    if from_version < 20261224 {
+        migrate_v8(&tx)?;
     }
     tx.execute("DELETE FROM schema_version", [])?;
     tx.execute(
@@ -432,8 +444,232 @@ fn migrate_v5(conn: &Connection) -> rusqlite::Result<()> {
                 SELECT 1 FROM v6_expirations e WHERE e.fingerprint = keys.fingerprint
             );",
     )?;
-    backfill_pending_v6_expirations(&tx)?;
+    backfill_pending_v6_expirations(&tx, false)?;
     tx.commit()
+}
+
+/// Migration to version 8 (2026-12-24):
+///
+/// Replaces the global `subkeys.subkey_fingerprint UNIQUE` constraint with a
+/// per-certificate `UNIQUE(fingerprint, subkey_fingerprint)` constraint and
+/// adds `idx_subkeys_subkey_fingerprint`. Previously, importing a certificate
+/// that attached another key's subkey (or primary key) triggered `INSERT OR
+/// REPLACE` on `subkey_fingerprint`, deleting the victim's `subkeys` row and
+/// hijacking `find_by_subkey_fingerprint` / `find_by_key_id`.
+///
+/// After rebuilding the table, re-index every parseable key with supported
+/// primary-key parameters via [`index_key_subkeys`] so:
+/// - Any subkey rows previously wiped by a conflicting import are restored.
+/// - Any unverified subkeys (or signing subkeys lacking a verified 0x19
+///   back-signature) are removed from the index.
+/// - Unreadable legacy blobs or keys whose primary parameters are unsupported
+///   in this build (e.g. PQC keys without `--features pqc`) preserve their
+///   existing migrated rows rather than failing the upgrade.
+fn migrate_v8(conn: &Connection) -> rusqlite::Result<()> {
+    // Legacy johnnycanencrypt databases (`oldjce.db`) carried a dead `subkeys`
+    // table with a different column layout (no `subkey_fingerprint` column).
+    // Only preserve pre-existing rows when `subkeys` already has our schema.
+    let copy_existing = table_exists(conn, "subkeys")?
+        && column_exists(conn, "subkeys", "subkey_fingerprint")?
+        && column_exists(conn, "subkeys", "key_type")?;
+
+    conn.execute_batch(
+        "DROP TABLE IF EXISTS subkeys_new;
+         CREATE TABLE subkeys_new (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             fingerprint TEXT NOT NULL,
+             subkey_fingerprint TEXT NOT NULL,
+             key_id TEXT NOT NULL,
+             key_type TEXT NOT NULL,
+             algorithm TEXT,
+             bit_length INTEGER,
+             FOREIGN KEY (fingerprint) REFERENCES keys(fingerprint) ON DELETE CASCADE,
+             UNIQUE(fingerprint, subkey_fingerprint)
+         );",
+    )?;
+
+    if copy_existing {
+        conn.execute(
+            "INSERT OR IGNORE INTO subkeys_new
+                 (id, fingerprint, subkey_fingerprint, key_id, key_type, algorithm, bit_length)
+             SELECT id, fingerprint, subkey_fingerprint, key_id, key_type, algorithm, bit_length
+             FROM subkeys",
+            [],
+        )?;
+    }
+
+    conn.execute_batch(
+        "DROP TABLE IF EXISTS subkeys;
+         ALTER TABLE subkeys_new RENAME TO subkeys;
+         CREATE INDEX IF NOT EXISTS idx_subkeys_key_id ON subkeys(key_id);
+         CREATE INDEX IF NOT EXISTS idx_subkeys_subkey_fingerprint ON subkeys(subkey_fingerprint);",
+    )?;
+
+    let mut stmt = conn.prepare("SELECT fingerprint FROM keys ORDER BY rowid ASC")?;
+    let fingerprints = stmt
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+
+    let mut select = conn.prepare("SELECT key_data FROM keys WHERE fingerprint = ?1")?;
+    for fp in fingerprints {
+        let mut rows = select.query([&fp])?;
+        let Some(row) = rows.next()? else { continue };
+        let Ok(bytes) = row.get_ref(0)?.as_blob() else {
+            log::warn!("Skipping invalid key data for {fp} during subkeys migration");
+            continue;
+        };
+        let bytes = bytes.to_vec();
+        drop(rows);
+        match parse_key(&bytes) {
+            Ok((key, _)) => {
+                if matches!(
+                    key.primary_key.public_params(),
+                    PublicParams::Unknown { .. }
+                ) {
+                    log::warn!(
+                        "Deferring subkeys backfill for unsupported primary algorithm on {fp}"
+                    );
+                    continue;
+                }
+                index_key_subkeys(conn, &fp, &key)?;
+            }
+            Err(e) => {
+                log::warn!("Skipping unreadable key {fp} during subkeys migration: {e}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Replace all `subkeys` index rows for `fingerprint` from `key`.
+///
+/// Always indexes the primary key row `(fingerprint, fingerprint, ...)`.
+/// Indexes a subkey ONLY when its most recent `SubkeyBinding` signature
+/// cryptographically verifies against `key.primary_key` (respecting RFC 9980
+/// hash rules) AND, if `KeyFlags::sign` is set, carries a cryptographically
+/// verified primary-key binding back-signature (type 0x19) within a finite
+/// per-certificate attempt budget.
+///
+/// Duplicate subkey packets with the same fingerprint and matching public-key
+/// parameters are grouped before selecting the most recent verified binding so
+/// uncanonicalized certificates are indexed consistently without relying on
+/// packet order.
+pub(super) fn index_key_subkeys(
+    conn: &Connection,
+    fingerprint: &str,
+    key: &SignedPublicKey,
+) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM subkeys WHERE fingerprint = ?1", [fingerprint])?;
+
+    let mut insert = conn.prepare(
+        "INSERT INTO subkeys
+            (fingerprint, subkey_fingerprint, key_id, key_type, algorithm, bit_length)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(fingerprint, subkey_fingerprint) DO UPDATE SET
+            key_id     = excluded.key_id,
+            key_type   = excluded.key_type,
+            algorithm  = excluded.algorithm,
+            bit_length = excluded.bit_length",
+    )?;
+
+    // Primary key row (cached algorithm + bit_length enable summary queries
+    // to avoid re-parsing the blob).
+    let primary_key_id = keyid_to_hex(&key.primary_key);
+    let primary_algorithm = get_algorithm_name(&key.primary_key);
+    let primary_bit_length = get_key_bit_size(&key.primary_key) as i64;
+    insert.execute(params![
+        fingerprint,
+        fingerprint,
+        &primary_key_id,
+        "certification",
+        &primary_algorithm,
+        primary_bit_length,
+    ])?;
+
+    // Group subkey packets by fingerprint in order of first appearance so
+    // duplicate subkey packets in an uncanonicalized cert are evaluated
+    // together and a malformed self-subkey cannot overwrite the primary row.
+    let mut subkey_groups: Vec<(String, usize, Vec<usize>)> = Vec::new();
+    let mut group_by_fp: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for (idx, subkey) in key.public_subkeys.iter().enumerate() {
+        let subkey_fp = fingerprint_to_hex(&subkey.key);
+        if subkey_fp == fingerprint {
+            continue;
+        }
+        if let Some(&group_idx) = group_by_fp.get(&subkey_fp) {
+            let first_idx = subkey_groups[group_idx].1;
+            if subkey.key == key.public_subkeys[first_idx].key {
+                subkey_groups[group_idx].2.push(idx);
+            }
+        } else {
+            let group_idx = subkey_groups.len();
+            group_by_fp.insert(subkey_fp.clone(), group_idx);
+            subkey_groups.push((subkey_fp, idx, vec![idx]));
+        }
+    }
+
+    let mut backsig_budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
+    for (subkey_fp, first_idx, indices) in subkey_groups {
+        let primary_subkey = &key.public_subkeys[first_idx];
+
+        let combined_sigs;
+        let sigs: &[pgp::packet::Signature] = if indices.len() == 1 {
+            &primary_subkey.signatures
+        } else {
+            combined_sigs = indices
+                .iter()
+                .flat_map(|&i| key.public_subkeys[i].signatures.iter().cloned())
+                .collect::<Vec<_>>();
+            &combined_sigs
+        };
+
+        let Some(binding) =
+            most_recent_verified_subkey_binding(&key.primary_key, sigs, &primary_subkey.key)
+        else {
+            // Never index unverified subkeys.
+            continue;
+        };
+
+        if !subkey_binding_satisfies_backsig_budgeted(
+            &key.primary_key,
+            &primary_subkey.key,
+            binding,
+            &mut backsig_budget,
+        ) {
+            // Signing subkey lacks a valid primary-key binding back-signature.
+            continue;
+        }
+
+        let flags = binding.key_flags();
+        let key_type = if flags.encrypt_comms() || flags.encrypt_storage() {
+            "encryption"
+        } else if flags.sign() {
+            "signing"
+        } else if flags.authentication() {
+            "authentication"
+        } else if flags.certify() {
+            "certification"
+        } else {
+            "unknown"
+        };
+
+        let key_id = keyid_to_hex(&primary_subkey.key);
+        let algorithm = get_algorithm_name(&primary_subkey.key);
+        let bit_length = get_key_bit_size(&primary_subkey.key) as i64;
+
+        insert.execute(params![
+            fingerprint,
+            &subkey_fp,
+            &key_id,
+            key_type,
+            &algorithm,
+            bit_length,
+        ])?;
+    }
+
+    Ok(())
 }
 
 /// Re-evaluate existing V4 keys once, without rewriting the key blobs or
@@ -511,7 +747,10 @@ pub(super) fn cache_v4_expirations(
 
 /// Snapshot only fingerprints before changing the queue. Read one key at
 /// a time and keep its legacy expiry until we can process its algorithm.
-fn backfill_pending_v6_expirations(conn: &Connection) -> rusqlite::Result<()> {
+fn backfill_pending_v6_expirations(
+    conn: &Connection,
+    reindex_subkeys: bool,
+) -> rusqlite::Result<()> {
     let mut pending = conn.prepare("SELECT fingerprint FROM pending_v6_expirations")?;
     let fingerprints = pending
         .query_map([], |row| row.get::<_, String>(0))?
@@ -524,8 +763,20 @@ fn backfill_pending_v6_expirations(conn: &Connection) -> rusqlite::Result<()> {
             log::warn!("Skipping invalid key data for {fp} during expiry migration");
             continue;
         };
-        match parse_key(bytes) {
-            Ok((key, _)) => cache_v6_expirations(conn, &fp, &key)?,
+        let bytes = bytes.to_vec();
+        drop(rows);
+        match parse_key(&bytes) {
+            Ok((key, _)) => {
+                cache_v6_expirations(conn, &fp, &key)?;
+                if reindex_subkeys
+                    && !matches!(
+                        key.primary_key.public_params(),
+                        PublicParams::Unknown { .. }
+                    )
+                {
+                    index_key_subkeys(conn, &fp, &key)?;
+                }
+            }
             Err(e) => log::warn!("Deferring expiry backfill for unreadable V6 key {fp}: {e}"),
         }
     }
