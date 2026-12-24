@@ -112,6 +112,184 @@ pub(crate) fn subkey_binding_embedded_signatures(
     })
 }
 
+/// Maximum embedded back-signature cryptographic verification attempts allowed
+/// across a single subkey expiry renewal call (software or smartcard).
+///
+/// Bounds worst-case CPU work against caller-supplied certificates whose
+/// unhashed `EmbeddedSignature` subpackets carry repeated or distinct bogus
+/// back-signatures, while allowing valid back-signatures across multiple
+/// renewed subkeys (including those preceded by a small number of invalid
+/// hashed or unhashed entries).
+pub(crate) const MAX_RENEWAL_BACKSIG_VERIFY_ATTEMPTS: usize = 32;
+
+#[cfg(test)]
+std::thread_local! {
+    static RENEWAL_BACKSIG_VERIFY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_renewal_backsig_verify_calls() {
+    RENEWAL_BACKSIG_VERIFY_CALLS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn renewal_backsig_verify_calls() -> usize {
+    RENEWAL_BACKSIG_VERIFY_CALLS.with(|c| c.get())
+}
+
+enum RenewalBacksigError {
+    Invalid(pgp::errors::Error),
+    CachedInvalid,
+    BudgetExhausted,
+}
+
+/// Shared per-renewal verification budget and duplicate cache for embedded
+/// primary-key binding back-signatures (type 0x19), shared across both
+/// software (`update_subkeys_expiry`) and smartcard
+/// (`update_subkeys_expiry_on_card`) renewal paths.
+pub(crate) struct RenewalBacksigBudget {
+    remaining_attempts: usize,
+    /// Cached verification results keyed by `(subkey_fingerprint, sha256(backsig_wire_bytes))`
+    /// so identical repeated back-signatures consume at most one attempt.
+    cache: std::collections::HashMap<(pgp::types::Fingerprint, [u8; 32]), bool>,
+    /// Subkey fingerprints that already have at least one cached-valid
+    /// back-signature in `cache`. Allows O(1) short-circuiting after budget
+    /// exhaustion when no cached-valid entry exists for a subkey, avoiding
+    /// serializing/hashing thousands of remaining bogus unhashed entries.
+    cached_valid_subkeys: std::collections::HashSet<pgp::types::Fingerprint>,
+}
+
+impl RenewalBacksigBudget {
+    pub(crate) fn new(max_attempts: usize) -> Self {
+        Self {
+            remaining_attempts: max_attempts,
+            cache: std::collections::HashMap::new(),
+            cached_valid_subkeys: std::collections::HashSet::new(),
+        }
+    }
+
+    fn has_cached_valid(&self, subkey_fp: &pgp::types::Fingerprint) -> bool {
+        self.cached_valid_subkeys.contains(subkey_fp)
+    }
+
+    fn backsig_digest(sig: &Signature) -> Option<[u8; 32]> {
+        use sha2::{Digest as _, Sha256};
+
+        struct Sha256Writer<'a>(&'a mut Sha256);
+        impl std::io::Write for Sha256Writer<'_> {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.update(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut hasher = Sha256::new();
+        sig.to_writer(&mut Sha256Writer(&mut hasher)).ok()?;
+        Some(hasher.finalize().into())
+    }
+
+    fn verify(
+        &mut self,
+        primary: &pgp::packet::PublicKey,
+        subkey: &pgp::packet::PublicSubkey,
+        backsig: &Signature,
+    ) -> std::result::Result<(), RenewalBacksigError> {
+        let subkey_fp = subkey.fingerprint();
+        if self.remaining_attempts == 0 && !self.has_cached_valid(&subkey_fp) {
+            return Err(RenewalBacksigError::BudgetExhausted);
+        }
+        let cache_key = Self::backsig_digest(backsig).map(|digest| (subkey_fp.clone(), digest));
+        if let Some(ref key) = cache_key {
+            if let Some(&cached_ok) = self.cache.get(key) {
+                return if cached_ok {
+                    Ok(())
+                } else {
+                    Err(RenewalBacksigError::CachedInvalid)
+                };
+            }
+        }
+        if self.remaining_attempts == 0 {
+            return Err(RenewalBacksigError::BudgetExhausted);
+        }
+        self.remaining_attempts -= 1;
+        #[cfg(test)]
+        RENEWAL_BACKSIG_VERIFY_CALLS.with(|c| c.set(c.get() + 1));
+        match backsig.verify_primary_key_binding(subkey, primary) {
+            Ok(()) => {
+                if let Some(key) = cache_key {
+                    self.cache.insert(key, true);
+                    self.cached_valid_subkeys.insert(subkey_fp);
+                }
+                Ok(())
+            }
+            Err(err) => {
+                if let Some(key) = cache_key {
+                    self.cache.insert(key, false);
+                }
+                Err(RenewalBacksigError::Invalid(err))
+            }
+        }
+    }
+}
+
+/// Select a cryptographically verified embedded primary-key binding
+/// back-signature (type 0x19) from `binding` (scanning both hashed and
+/// unhashed subpacket areas) under the shared finite `budget`.
+///
+/// - Returns `Ok(Some(backsig))` if a valid back-signature verifies within
+///   budget (or hits a cached-valid entry).
+/// - Returns `Ok(None)` if `binding` carries no `EmbeddedSignature` subpackets
+///   at all (normal for encryption/authentication subkeys).
+/// - Fails closed (`Err`) if `binding` carries one or more `EmbeddedSignature`
+///   subpackets and none verify within the remaining budget.
+pub(crate) fn select_verified_renewal_backsig<'a>(
+    primary: &pgp::packet::PublicKey,
+    subkey: &pgp::packet::PublicSubkey,
+    binding: &'a Signature,
+    budget: &mut RenewalBacksigBudget,
+) -> Result<Option<&'a Signature>> {
+    let subkey_fp = subkey.fingerprint();
+    let mut first_err = None;
+    let mut saw_invalid = false;
+    let mut budget_exhausted = false;
+
+    for backsig in subkey_binding_embedded_signatures(binding) {
+        match budget.verify(primary, subkey, backsig) {
+            Ok(()) => return Ok(Some(backsig)),
+            Err(RenewalBacksigError::Invalid(err)) => {
+                saw_invalid = true;
+                first_err.get_or_insert(err);
+            }
+            Err(RenewalBacksigError::CachedInvalid) => {
+                saw_invalid = true;
+            }
+            Err(RenewalBacksigError::BudgetExhausted) => {
+                budget_exhausted = true;
+                if !budget.has_cached_valid(&subkey_fp) {
+                    break;
+                }
+            }
+        }
+    }
+
+    if let Some(err) = first_err {
+        Err(err.into())
+    } else if budget_exhausted {
+        Err(Error::Crypto(
+            "Subkey embedded back-signature verification budget exhausted".into(),
+        ))
+    } else if saw_invalid {
+        Err(Error::Crypto(
+            "Subkey embedded back-signature verification failed".into(),
+        ))
+    } else {
+        Ok(None)
+    }
+}
+
 /// Return the first embedded primary-key binding back-signature (type 0x19)
 /// on `binding` (scanning both hashed and unhashed subpacket areas) that
 /// cryptographically verifies from `subkey_key` over `primary`, decrementing
@@ -125,6 +303,7 @@ pub(crate) fn subkey_binding_embedded_signatures(
 /// cannot remove) cannot shadow a valid back-signature, while bounding
 /// worst-case CPU work against untrusted keyserver responses that prepend many
 /// invalid unhashed back-signatures.
+#[cfg(feature = "network")]
 pub(crate) fn verified_subkey_backsig_budgeted<'a, K>(
     primary: &pgp::packet::PublicKey,
     subkey_key: &K,

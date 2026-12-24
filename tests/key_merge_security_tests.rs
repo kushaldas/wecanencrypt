@@ -3287,3 +3287,590 @@ fn legacy_v4_unhashed_only_third_party_cert_preserves_bounded_distinct_issuer_hi
         "distinct unhashed third-party IssuerFingerprint hints must be bounded at 8, got {kept_fps}"
     );
 }
+
+/// Reframe the final OpenPGP signature packet of a binary certificate so its
+/// packet header uses old-format indeterminate length (`0x80 | (2 << 2) | 3 =
+/// 0x8B`), which `rpgp` parses as `PacketLength::Indeterminate` and rejects in
+/// `unhashed_subpacket_remove` / `unhashed_subpacket_push`.
+fn reframe_trailing_signature_indeterminate(
+    cert_bytes: &[u8],
+    trailing_sig: &Signature,
+) -> Vec<u8> {
+    use pgp::packet::PacketTrait as _;
+    use pgp::types::PacketLength;
+
+    assert!(
+        matches!(
+            trailing_sig.packet_header().packet_length(),
+            PacketLength::Fixed(_)
+        ),
+        "test setup: original signature starts with fixed framing"
+    );
+    let header_bytes = trailing_sig
+        .packet_header()
+        .to_bytes()
+        .expect("serialize trailing sig header");
+    let body_bytes = trailing_sig
+        .to_bytes()
+        .expect("serialize trailing sig body");
+    let mut framed = Vec::with_capacity(header_bytes.len() + body_bytes.len());
+    framed.extend_from_slice(&header_bytes);
+    framed.extend_from_slice(&body_bytes);
+    assert!(
+        cert_bytes.ends_with(&framed),
+        "test setup: cert bytes must end with the framed trailing signature"
+    );
+
+    let prefix = &cert_bytes[..cert_bytes.len() - framed.len()];
+    let mut reframed = Vec::with_capacity(prefix.len() + 1 + body_bytes.len());
+    reframed.extend_from_slice(prefix);
+    // Old-format packet header: bit 7 set (0x80), tag 2 (Signature -> 2 << 2),
+    // length type 3 (indeterminate length).
+    reframed.push(0x80 | (2 << 2) | 3);
+    reframed.extend_from_slice(&body_bytes);
+    reframed
+}
+
+#[test]
+fn indeterminate_length_signatures_are_sanitized_and_repaired_on_merge() {
+    use pgp::packet::PacketTrait as _;
+    use pgp::types::PacketLength;
+
+    let alice = create_key_simple("", &["Alice <alice@example.org>"]).unwrap();
+    let alice_sec = parse_sec(&alice.secret_key);
+    let alice_pub = alice_sec.to_public_key();
+    let primary = &alice_sec.primary_key;
+
+    let sign_idx = alice_sec
+        .secret_subkeys
+        .iter()
+        .position(|sk| sk.signatures.iter().any(|s| s.key_flags().sign()))
+        .expect("alice has signing subkey");
+    let alice_sign = &alice_sec.secret_subkeys[sign_idx];
+    let sign_pub = alice_sign.key.public_key().clone();
+    let sign_fp = sign_pub.fingerprint();
+
+    let valid_backsig = alice_sign
+        .key
+        .sign_primary_key_binding(&mut rand::rng(), primary.public_key(), &Password::empty())
+        .unwrap();
+
+    // Build a valid signing SubkeyBinding whose back-signature lives in the
+    // unhashed area (matching legacy / GnuPG-style keys).
+    let mut flags = KeyFlags::default();
+    flags.set_sign(true);
+    let mut bind_cfg =
+        SignatureConfig::from_key(&mut rand::rng(), primary, SignatureType::SubkeyBinding).unwrap();
+    bind_cfg.hashed_subpackets = vec![
+        Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap(),
+        Subpacket::regular(SubpacketData::IssuerFingerprint(primary.fingerprint())).unwrap(),
+        Subpacket::regular(SubpacketData::KeyFlags(flags.clone())).unwrap(),
+    ];
+    let bare_binding = bind_cfg
+        .sign_subkey_binding(primary, primary.public_key(), &Password::empty(), &sign_pub)
+        .unwrap();
+
+    // ------------------------------------------------------------------
+    // Case 1: First-seen sanitization of an indeterminate-length incoming
+    // signature carrying disallowed unhashed `KeyFlags` + 40 `PolicyURI`s.
+    // ------------------------------------------------------------------
+    let mut stuffed_binding = bare_binding.clone();
+    stuffed_binding
+        .unhashed_subpacket_push(
+            Subpacket::regular(SubpacketData::EmbeddedSignature(Box::new(
+                valid_backsig.clone(),
+            )))
+            .unwrap(),
+        )
+        .unwrap();
+    stuffed_binding
+        .unhashed_subpacket_push(Subpacket::regular(SubpacketData::KeyFlags(flags)).unwrap())
+        .unwrap();
+    for i in 0..40 {
+        stuffed_binding
+            .unhashed_subpacket_push(
+                Subpacket::regular(SubpacketData::PolicyURI(format!(
+                    "https://attacker.example/indet/{i}"
+                )))
+                .unwrap(),
+            )
+            .unwrap();
+    }
+
+    let mut base_without_sign = alice_pub.clone();
+    base_without_sign
+        .public_subkeys
+        .retain(|sk| sk.fingerprint() != sign_fp);
+
+    let mut incoming_with_stuffed = base_without_sign.clone();
+    incoming_with_stuffed
+        .public_subkeys
+        .push(SignedPublicSubKey::new(
+            sign_pub.clone(),
+            vec![stuffed_binding.clone()],
+        ));
+    let incoming_fixed_bytes = incoming_with_stuffed.to_bytes().unwrap();
+    let incoming_indet_bytes =
+        reframe_trailing_signature_indeterminate(&incoming_fixed_bytes, &stuffed_binding);
+
+    // Confirm rPGP actually parses the trailing signature with indeterminate length.
+    let parsed_incoming = parse_pub(&incoming_indet_bytes);
+    let parsed_trailing = parsed_incoming
+        .public_subkeys
+        .last()
+        .unwrap()
+        .signatures
+        .last()
+        .unwrap();
+    assert_eq!(
+        parsed_trailing.packet_header().packet_length(),
+        PacketLength::Indeterminate,
+        "test setup: incoming trailing signature must parse with Indeterminate length"
+    );
+
+    let merged_first_bytes = merge_keys(
+        &base_without_sign.to_bytes().unwrap(),
+        &incoming_indet_bytes,
+    )
+    .unwrap();
+    let merged_first = parse_pub(&merged_first_bytes);
+    let merged_first_sk = merged_first
+        .public_subkeys
+        .iter()
+        .find(|sk| sk.fingerprint() == sign_fp)
+        .expect("sanitized signing subkey admitted");
+    let merged_first_sig = &merged_first_sk.signatures[0];
+    assert!(
+        matches!(
+            merged_first_sig.packet_header().packet_length(),
+            PacketLength::Fixed(_)
+        ),
+        "admitted signature must be normalized to Fixed packet framing"
+    );
+    let first_unhashed = &merged_first_sig.config().unwrap().unhashed_subpackets;
+    assert!(
+        !first_unhashed
+            .iter()
+            .any(|sp| matches!(sp.data, SubpacketData::KeyFlags(_))),
+        "disallowed unhashed KeyFlags must be stripped even from indeterminate-length signatures"
+    );
+    assert!(
+        first_unhashed.len() <= 32,
+        "indeterminate-length signature must still obey 32-subpacket cap, got {}",
+        first_unhashed.len()
+    );
+    assert!(
+        merged_first_sk
+            .verify_bindings(&merged_first.primary_key)
+            .is_ok(),
+        "normalized and sanitized signing subkey binding must verify"
+    );
+
+    // ------------------------------------------------------------------
+    // Case 2: Duplicate repair of a stored indeterminate-length binding
+    // missing its back-signature from a clean duplicate carrying the back-sig.
+    // ------------------------------------------------------------------
+    let mut stored_indet_key = base_without_sign.clone();
+    stored_indet_key
+        .public_subkeys
+        .push(SignedPublicSubKey::new(
+            sign_pub.clone(),
+            vec![bare_binding.clone()],
+        ));
+    let stored_indet_bytes = reframe_trailing_signature_indeterminate(
+        &stored_indet_key.to_bytes().unwrap(),
+        &bare_binding,
+    );
+    let parsed_stored = parse_pub(&stored_indet_bytes);
+    assert_eq!(
+        parsed_stored
+            .public_subkeys
+            .last()
+            .unwrap()
+            .signatures
+            .last()
+            .unwrap()
+            .packet_header()
+            .packet_length(),
+        PacketLength::Indeterminate,
+        "test setup: stored binding must parse with Indeterminate length"
+    );
+
+    let mut clean_binding = bare_binding;
+    clean_binding
+        .unhashed_subpacket_push(
+            Subpacket::regular(SubpacketData::EmbeddedSignature(Box::new(valid_backsig))).unwrap(),
+        )
+        .unwrap();
+    let mut clean_update = base_without_sign;
+    clean_update
+        .public_subkeys
+        .push(SignedPublicSubKey::new(sign_pub, vec![clean_binding]));
+
+    let repaired_bytes =
+        merge_keys(&stored_indet_bytes, &clean_update.to_bytes().unwrap()).unwrap();
+    let repaired = parse_pub(&repaired_bytes);
+    let repaired_sk = repaired
+        .public_subkeys
+        .iter()
+        .find(|sk| sk.fingerprint() == sign_fp)
+        .expect("repaired signing subkey present");
+    let repaired_sig = &repaired_sk.signatures[0];
+    assert!(
+        matches!(
+            repaired_sig.packet_header().packet_length(),
+            PacketLength::Fixed(_)
+        ),
+        "repaired stored signature must be normalized to Fixed packet framing"
+    );
+    assert!(
+        repaired_sk.verify_bindings(&repaired.primary_key).is_ok(),
+        "indeterminate-length stored signing binding must be repaired by clean duplicate"
+    );
+}
+
+#[test]
+fn poisoned_base_with_32_matching_issuer_key_ids_repairs_from_clean_duplicate() {
+    let alice = create_key_simple("", &["Alice <alice@example.org>"]).unwrap();
+    let alice_sec = parse_sec(&alice.secret_key);
+    let primary = &alice_sec.primary_key;
+
+    let sign_idx = alice_sec
+        .secret_subkeys
+        .iter()
+        .position(|sk| sk.signatures.iter().any(|s| s.key_flags().sign()))
+        .expect("alice has signing subkey");
+    let alice_sign = &alice_sec.secret_subkeys[sign_idx];
+    let sign_pub = alice_sign.key.public_key().clone();
+    let sign_fp = sign_pub.fingerprint();
+    let sign_fp_hex = fp_hex(&sign_fp);
+
+    let valid_backsig = alice_sign
+        .key
+        .sign_primary_key_binding(&mut rand::rng(), primary.public_key(), &Password::empty())
+        .unwrap();
+
+    // Signing binding whose back-signature lives in the unhashed area.
+    let mut flags = KeyFlags::default();
+    flags.set_sign(true);
+    let mut bind_cfg =
+        SignatureConfig::from_key(&mut rand::rng(), primary, SignatureType::SubkeyBinding).unwrap();
+    bind_cfg.hashed_subpackets = vec![
+        Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap(),
+        Subpacket::regular(SubpacketData::IssuerFingerprint(primary.fingerprint())).unwrap(),
+        Subpacket::regular(SubpacketData::KeyFlags(flags)).unwrap(),
+    ];
+    let bare_binding = bind_cfg
+        .sign_subkey_binding(primary, primary.public_key(), &Password::empty(), &sign_pub)
+        .unwrap();
+
+    // Poisoned base: replaces the unhashed back-signature with 32 copies of the
+    // matching primary `IssuerKeyId` without changing the signed content.
+    let mut poisoned_binding = bare_binding.clone();
+    for _ in 0..32 {
+        poisoned_binding
+            .unhashed_subpacket_push(
+                Subpacket::regular(SubpacketData::IssuerKeyId(primary.legacy_key_id())).unwrap(),
+            )
+            .unwrap();
+    }
+
+    // Clean update: carries the genuine unhashed back-signature and 1 IssuerKeyId.
+    let mut clean_binding = bare_binding;
+    clean_binding
+        .unhashed_subpacket_push(
+            Subpacket::regular(SubpacketData::IssuerKeyId(primary.legacy_key_id())).unwrap(),
+        )
+        .unwrap();
+    clean_binding
+        .unhashed_subpacket_push(
+            Subpacket::regular(SubpacketData::EmbeddedSignature(Box::new(valid_backsig))).unwrap(),
+        )
+        .unwrap();
+
+    // Test both public-key and secret-key merges.
+    let mut poisoned_base_pub = alice_sec.to_public_key();
+    poisoned_base_pub.public_subkeys[sign_idx].signatures = vec![poisoned_binding.clone()];
+    let mut poisoned_base_sec = alice_sec.clone();
+    poisoned_base_sec.secret_subkeys[sign_idx].signatures = vec![poisoned_binding];
+    let mut clean_update_pub = alice_sec.to_public_key();
+    clean_update_pub.public_subkeys[sign_idx].signatures = vec![clean_binding];
+
+    let repaired_pub_bytes = merge_keys(
+        &poisoned_base_pub.to_bytes().unwrap(),
+        &clean_update_pub.to_bytes().unwrap(),
+    )
+    .unwrap();
+    let repaired_pub_only = parse_pub(&repaired_pub_bytes);
+    let repaired_pub_sk = &repaired_pub_only.public_subkeys[sign_idx];
+    assert!(
+        repaired_pub_sk
+            .verify_bindings(&repaired_pub_only.primary_key)
+            .is_ok(),
+        "public-key merge must repair poisoned base stuffed with 32 matching IssuerKeyIds"
+    );
+    let pub_unhashed = &repaired_pub_sk.signatures[0]
+        .config()
+        .unwrap()
+        .unhashed_subpackets;
+    assert_eq!(
+        pub_unhashed
+            .iter()
+            .filter(|sp| matches!(sp.data, SubpacketData::IssuerKeyId(_)))
+            .count(),
+        1,
+        "public-key merge must collapse 32 duplicate matching IssuerKeyIds to 1"
+    );
+    assert_eq!(
+        pub_unhashed
+            .iter()
+            .filter(|sp| matches!(sp.data, SubpacketData::EmbeddedSignature(_)))
+            .count(),
+        1,
+        "public-key merge must admit the verified back-signature from clean duplicate"
+    );
+
+    let repaired_sec_bytes = merge_keys(
+        &poisoned_base_sec.to_bytes().unwrap(),
+        &clean_update_pub.to_bytes().unwrap(),
+    )
+    .unwrap();
+    let repaired_sec = parse_sec(&repaired_sec_bytes);
+    let repaired_pub = repaired_sec.to_public_key();
+    let repaired_sk = &repaired_pub.public_subkeys[sign_idx];
+    assert!(
+        repaired_sk
+            .verify_bindings(&repaired_pub.primary_key)
+            .is_ok(),
+        "clean duplicate must repair poisoned base stuffed with 32 matching IssuerKeyIds"
+    );
+
+    let unhashed = &repaired_sk.signatures[0]
+        .config()
+        .unwrap()
+        .unhashed_subpackets;
+    let kid_count = unhashed
+        .iter()
+        .filter(|sp| matches!(sp.data, SubpacketData::IssuerKeyId(_)))
+        .count();
+    let backsig_count = unhashed
+        .iter()
+        .filter(|sp| matches!(sp.data, SubpacketData::EmbeddedSignature(_)))
+        .count();
+    assert_eq!(
+        kid_count, 1,
+        "32 duplicate matching IssuerKeyIds must collapse to 1, got {kid_count}"
+    );
+    assert_eq!(
+        backsig_count, 1,
+        "verified back-signature from clean duplicate must be admitted, got {backsig_count}"
+    );
+
+    // Renewal on the repaired secret key must succeed as well.
+    let new_expiry = jiff::Timestamp::now()
+        .checked_add(jiff::Span::new().hours(24 * 365))
+        .unwrap();
+    update_subkeys_expiry(&repaired_sec_bytes, &[sign_fp_hex.as_str()], new_expiry, "")
+        .expect("renewing repaired signing subkey must succeed");
+}
+
+/// Reframe the final OpenPGP signature packet of a binary certificate using an
+/// old-format fixed-length header (`0x88` for 1-octet length `< 256`, `0x89`
+/// for 2-octet length `< 65536`). `rpgp` 0.23.x's `unhashed_subpacket_push` /
+/// `unhashed_subpacket_remove` update the fixed length without updating
+/// `OldPacketHeader::length_type`, so mutating across the 256-byte boundary
+/// corrupts the wire packet unless the framing is normalized to new-format.
+fn reframe_trailing_signature_old_fixed(cert_bytes: &[u8], trailing_sig: &Signature) -> Vec<u8> {
+    use pgp::packet::PacketTrait as _;
+
+    let header_bytes = trailing_sig
+        .packet_header()
+        .to_bytes()
+        .expect("serialize trailing sig header");
+    let body_bytes = trailing_sig
+        .to_bytes()
+        .expect("serialize trailing sig body");
+    let mut framed = Vec::with_capacity(header_bytes.len() + body_bytes.len());
+    framed.extend_from_slice(&header_bytes);
+    framed.extend_from_slice(&body_bytes);
+    assert!(
+        cert_bytes.ends_with(&framed),
+        "test setup: cert bytes must end with the framed trailing signature"
+    );
+
+    let prefix = &cert_bytes[..cert_bytes.len() - framed.len()];
+    let mut reframed = Vec::with_capacity(prefix.len() + 3 + body_bytes.len());
+    reframed.extend_from_slice(prefix);
+    if body_bytes.len() < 256 {
+        // Old-format tag 2, length_type 0 (1-octet length)
+        reframed.push(0x80 | (2 << 2));
+        reframed.push(body_bytes.len() as u8);
+    } else {
+        // Old-format tag 2, length_type 1 (2-octet length)
+        reframed.push(0x80 | (2 << 2) | 1);
+        reframed.extend_from_slice(&(body_bytes.len() as u16).to_be_bytes());
+    }
+    reframed.extend_from_slice(&body_bytes);
+    reframed
+}
+
+#[test]
+fn old_format_fixed_length_signatures_crossing_256_bytes_do_not_corrupt_wire_output() {
+    use pgp::packet::{PacketHeader, PacketTrait as _};
+    use pgp::types::PacketLength;
+
+    let alice = create_key_simple("", &["Alice <alice@example.org>"]).unwrap();
+    let alice_sec = parse_sec(&alice.secret_key);
+    let alice_pub = alice_sec.to_public_key();
+    let primary = &alice_sec.primary_key;
+
+    let sign_idx = alice_sec
+        .secret_subkeys
+        .iter()
+        .position(|sk| sk.signatures.iter().any(|s| s.key_flags().sign()))
+        .expect("alice has signing subkey");
+    let alice_sign = &alice_sec.secret_subkeys[sign_idx];
+    let sign_pub = alice_sign.key.public_key().clone();
+    let sign_fp = sign_pub.fingerprint();
+
+    let valid_backsig = alice_sign
+        .key
+        .sign_primary_key_binding(&mut rand::rng(), primary.public_key(), &Password::empty())
+        .unwrap();
+
+    let mut flags = KeyFlags::default();
+    flags.set_sign(true);
+    let mut bind_cfg =
+        SignatureConfig::from_key(&mut rand::rng(), primary, SignatureType::SubkeyBinding).unwrap();
+    bind_cfg.hashed_subpackets = vec![
+        Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap(),
+        Subpacket::regular(SubpacketData::IssuerFingerprint(primary.fingerprint())).unwrap(),
+        Subpacket::regular(SubpacketData::KeyFlags(flags.clone())).unwrap(),
+    ];
+    let bare_binding = bind_cfg
+        .sign_subkey_binding(primary, primary.public_key(), &Password::empty(), &sign_pub)
+        .unwrap();
+    assert!(
+        bare_binding.to_bytes().unwrap().len() < 256,
+        "test setup: bare Ed25519 binding must start under 256 bytes to exercise 1-byte old-format growth"
+    );
+
+    // Case 1: Old-format 1-octet fixed-length base (< 256 bytes) repaired by
+    // appending an unhashed back-signature + PolicyURI so its length grows > 256.
+    let mut base_pub = alice_pub.clone();
+    base_pub
+        .public_subkeys
+        .retain(|sk| sk.fingerprint() != sign_fp);
+    base_pub.public_subkeys.push(SignedPublicSubKey::new(
+        sign_pub.clone(),
+        vec![bare_binding.clone()],
+    ));
+    let base_bytes = base_pub.to_bytes().unwrap();
+    let old_1byte_base = reframe_trailing_signature_old_fixed(&base_bytes, &bare_binding);
+
+    let mut clean_binding = bare_binding.clone();
+    clean_binding
+        .unhashed_subpacket_push(
+            Subpacket::regular(SubpacketData::EmbeddedSignature(Box::new(
+                valid_backsig.clone(),
+            )))
+            .unwrap(),
+        )
+        .unwrap();
+    clean_binding
+        .unhashed_subpacket_push(
+            Subpacket::regular(SubpacketData::PolicyURI(format!(
+                "https://example.org/{}",
+                "a".repeat(120)
+            )))
+            .unwrap(),
+        )
+        .unwrap();
+    assert!(
+        clean_binding.to_bytes().unwrap().len() >= 256,
+        "test setup: repaired binding must cross the 256-byte boundary"
+    );
+    let mut clean_update = alice_pub.clone();
+    clean_update
+        .public_subkeys
+        .retain(|sk| sk.fingerprint() != sign_fp);
+    clean_update.public_subkeys.push(SignedPublicSubKey::new(
+        sign_pub.clone(),
+        vec![clean_binding],
+    ));
+
+    let repaired_bytes = merge_keys(&old_1byte_base, &clean_update.to_bytes().unwrap()).unwrap();
+    // Must re-parse cleanly (without rpgp old-format length_type corruption!).
+    let repaired = parse_pub(&repaired_bytes);
+    let repaired_sk = repaired
+        .public_subkeys
+        .iter()
+        .find(|sk| sk.fingerprint() == sign_fp)
+        .expect("repaired signing subkey present");
+    assert!(
+        matches!(
+            repaired_sk.signatures[0].packet_header(),
+            PacketHeader::New {
+                length: PacketLength::Fixed(_),
+                ..
+            }
+        ),
+        "repaired old-format fixed signature must be normalized to New/Fixed framing"
+    );
+    assert!(
+        repaired_sk.verify_bindings(&repaired.primary_key).is_ok(),
+        "repaired old-format fixed signing subkey must verify cleanly after round-trip parse"
+    );
+
+    // Case 2: Old-format 2-octet fixed-length incoming signature (> 256 bytes
+    // due to disallowed unhashed KeyFlags + oversized PolicyURI) shrinking
+    // below 256 bytes during first-seen sanitization.
+    let mut stuffed_binding = bare_binding;
+    stuffed_binding
+        .unhashed_subpacket_push(
+            Subpacket::regular(SubpacketData::EmbeddedSignature(Box::new(valid_backsig))).unwrap(),
+        )
+        .unwrap();
+    stuffed_binding
+        .unhashed_subpacket_push(Subpacket::regular(SubpacketData::KeyFlags(flags)).unwrap())
+        .unwrap();
+    stuffed_binding
+        .unhashed_subpacket_push(
+            Subpacket::regular(SubpacketData::PolicyURI(format!(
+                "https://attacker.example/{}",
+                "b".repeat(17 * 1024)
+            )))
+            .unwrap(),
+        )
+        .unwrap();
+    assert!(stuffed_binding.to_bytes().unwrap().len() >= 256);
+
+    let mut base_without_sign = alice_pub.clone();
+    base_without_sign
+        .public_subkeys
+        .retain(|sk| sk.fingerprint() != sign_fp);
+    let mut update_with_stuffed = base_without_sign.clone();
+    update_with_stuffed
+        .public_subkeys
+        .push(SignedPublicSubKey::new(
+            sign_pub,
+            vec![stuffed_binding.clone()],
+        ));
+    let old_2byte_update = reframe_trailing_signature_old_fixed(
+        &update_with_stuffed.to_bytes().unwrap(),
+        &stuffed_binding,
+    );
+
+    let sanitized_bytes =
+        merge_keys(&base_without_sign.to_bytes().unwrap(), &old_2byte_update).unwrap();
+    let sanitized = parse_pub(&sanitized_bytes);
+    let sanitized_sk = sanitized
+        .public_subkeys
+        .iter()
+        .find(|sk| sk.fingerprint() == sign_fp)
+        .expect("sanitized signing subkey present");
+    assert!(
+        sanitized_sk.verify_bindings(&sanitized.primary_key).is_ok(),
+        "sanitized old-format 2-byte fixed signature must re-parse and verify cleanly"
+    );
+}

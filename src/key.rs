@@ -800,6 +800,7 @@ fn renew_subkey_binding(
     password: &Password,
     binding: &Signature,
     expiry: pgp::types::ExpirationDuration,
+    backsig_budget: &mut crate::internal::RenewalBacksigBudget,
 ) -> Result<Signature> {
     let mut config = SignatureConfig::from_key(&mut rng(), primary, SignatureType::SubkeyBinding)?;
     config.hashed_subpackets = vec![
@@ -809,30 +810,22 @@ fn renew_subkey_binding(
         Subpacket::regular(SubpacketData::KeyExpirationTime(expiry))?,
     ];
     // The subkey's back signature covers the same two key packets after renewal.
-    // Scan every EmbeddedSignature subpacket (both hashed and unhashed) so an
-    // invalid earlier hashed entry cannot shadow a valid back-signature, while
-    // preserving the original OpenPGP verification error if none verify.
-    let mut first_err = None;
-    let mut valid_backsig = None;
-    for backsig in crate::internal::subkey_binding_embedded_signatures(binding) {
-        match backsig.verify_primary_key_binding(subkey, primary.public_key()) {
-            Ok(()) => {
-                valid_backsig = Some(backsig);
-                break;
-            }
-            Err(err) => {
-                first_err.get_or_insert(err);
-            }
-        }
-    }
-    if let Some(backsig) = valid_backsig {
+    // Scan every EmbeddedSignature subpacket (both hashed and unhashed) under
+    // the shared finite verification budget so an invalid earlier hashed entry
+    // cannot shadow a valid back-signature, duplicate back-signatures are not
+    // re-verified, and attacker-stuffed unhashed entries fail closed once the
+    // budget is exhausted.
+    if let Some(backsig) = crate::internal::select_verified_renewal_backsig(
+        primary.public_key(),
+        subkey,
+        binding,
+        backsig_budget,
+    )? {
         config
             .hashed_subpackets
             .push(Subpacket::regular(SubpacketData::EmbeddedSignature(
                 Box::new(backsig.clone()),
             ))?);
-    } else if let Some(err) = first_err {
-        return Err(err.into());
     }
     if primary.version() <= KeyVersion::V4 {
         config.unhashed_subpackets = vec![Subpacket::regular(SubpacketData::IssuerKeyId(
@@ -924,6 +917,13 @@ pub fn update_subkeys_expiry(
         .map(|fp| fp.to_uppercase().replace(" ", ""))
         .collect();
 
+    // Share one finite embedded back-signature verification budget across all
+    // subkeys renewed in this call so attacker-stuffed unhashed back-signatures
+    // cannot force unbounded cryptographic checks.
+    let mut backsig_budget = crate::internal::RenewalBacksigBudget::new(
+        crate::internal::MAX_RENEWAL_BACKSIG_VERIFY_ATTEMPTS,
+    );
+
     // Update public subkeys
     let mut new_public_subkeys = Vec::new();
     for subkey in &secret_key.public_subkeys {
@@ -950,6 +950,7 @@ pub fn update_subkeys_expiry(
                 &password,
                 existing_binding,
                 expiry_duration,
+                &mut backsig_budget,
             )?;
 
             // Create new subkey with updated signature
@@ -996,6 +997,7 @@ pub fn update_subkeys_expiry(
                 &password,
                 existing_binding,
                 expiry_duration,
+                &mut backsig_budget,
             )?;
 
             // Create new subkey with updated signature
@@ -1091,13 +1093,10 @@ fn rebuild_expiry_subpackets(
         );
     }
 
-    let mut new_unhashed_subpackets: Vec<Subpacket> =
-        existing_config.unhashed_subpackets().cloned().collect();
-    if primary.version() <= KeyVersion::V4
-        && !new_unhashed_subpackets
-            .iter()
-            .any(|s| matches!(s.data, SubpacketData::IssuerKeyId(_)))
-    {
+    // Never copy attacker-modifiable unhashed subpackets verbatim into a
+    // freshly signed renewal signature; emit only the V4 IssuerKeyId hint.
+    let mut new_unhashed_subpackets: Vec<Subpacket> = Vec::new();
+    if primary.version() <= KeyVersion::V4 {
         new_unhashed_subpackets.push(
             Subpacket::regular(SubpacketData::IssuerKeyId(primary.legacy_key_id()))
                 .map_err(|e| Error::Crypto(e.to_string()))?,
@@ -2418,6 +2417,226 @@ mod tests {
             info.user_ids[0].value, "Alice <alice@example.com>",
             "picker must select the UID with a verified self-cert, not \
              the one whose only signature is a forged primary claim"
+        );
+    }
+
+    #[test]
+    fn update_subkeys_expiry_budgets_distinct_bogus_backsigs_and_caches_duplicates() {
+        use pgp::composed::SignedSecretSubKey;
+        use pgp::packet::KeyFlags;
+        use pgp::ser::Serialize as _;
+
+        let alice = crate::create_key_simple("", &["Alice <alice@example.org>"]).unwrap();
+        let mallory = crate::create_key_simple("", &["Mallory <mallory@evil.example>"]).unwrap();
+        let alice_sec = parse_secret_key(&alice.secret_key).unwrap();
+        let mallory_sec = parse_secret_key(&mallory.secret_key).unwrap();
+        let primary = &alice_sec.primary_key;
+
+        let sign_idx = alice_sec
+            .secret_subkeys
+            .iter()
+            .position(|sk| sk.signatures.iter().any(|s| s.key_flags().sign()))
+            .expect("alice has signing subkey");
+        let alice_sign = &alice_sec.secret_subkeys[sign_idx];
+        let sign_fp = fingerprint_to_hex(&alice_sign.key);
+
+        let mallory_sign = mallory_sec
+            .secret_subkeys
+            .iter()
+            .find(|sk| sk.signatures.iter().any(|s| s.key_flags().sign()))
+            .expect("mallory has signing subkey");
+
+        let valid_backsig = alice_sign
+            .key
+            .sign_primary_key_binding(&mut rng(), primary.public_key(), &Password::empty())
+            .unwrap();
+        let bogus_backsig = mallory_sign
+            .key
+            .sign_primary_key_binding(
+                &mut rng(),
+                mallory_sec.primary_key.public_key(),
+                &Password::empty(),
+            )
+            .unwrap();
+
+        let make_bare_signing_binding = || {
+            let mut flags = KeyFlags::default();
+            flags.set_sign(true);
+            let mut cfg =
+                SignatureConfig::from_key(&mut rng(), primary, SignatureType::SubkeyBinding)
+                    .unwrap();
+            cfg.hashed_subpackets = vec![
+                Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap(),
+                Subpacket::regular(SubpacketData::IssuerFingerprint(primary.fingerprint()))
+                    .unwrap(),
+                Subpacket::regular(SubpacketData::KeyFlags(flags)).unwrap(),
+            ];
+            cfg.sign_subkey_binding(
+                primary,
+                primary.public_key(),
+                &Password::empty(),
+                alice_sign.key.public_key(),
+            )
+            .unwrap()
+        };
+
+        let new_expiry = jiff::Timestamp::now()
+            .checked_add(jiff::Span::new().hours(24 * 365))
+            .unwrap();
+
+        // 1. Repeated identical bogus unhashed back-signatures are cached so
+        //    100 copies + 1 valid trailing back-sig succeed with only 2 crypto calls.
+        let mut dup_binding = make_bare_signing_binding();
+        for _ in 0..100 {
+            dup_binding
+                .unhashed_subpacket_push(
+                    Subpacket::regular(SubpacketData::EmbeddedSignature(Box::new(
+                        bogus_backsig.clone(),
+                    )))
+                    .unwrap(),
+                )
+                .unwrap();
+        }
+        dup_binding
+            .unhashed_subpacket_push(
+                Subpacket::regular(SubpacketData::EmbeddedSignature(Box::new(
+                    valid_backsig.clone(),
+                )))
+                .unwrap(),
+            )
+            .unwrap();
+        let mut dup_sec = alice_sec.clone();
+        dup_sec.secret_subkeys[sign_idx].signatures = vec![dup_binding];
+        let dup_bytes = dup_sec.to_bytes().unwrap();
+
+        crate::internal::reset_renewal_backsig_verify_calls();
+        let renewed = update_subkeys_expiry(&dup_bytes, &[sign_fp.as_str()], new_expiry, "")
+            .expect("cached duplicate bogus backsigs must not exhaust renewal budget");
+        let dup_calls = crate::internal::renewal_backsig_verify_calls();
+        assert_eq!(
+            dup_calls, 2,
+            "100 identical bogus backsigs + 1 valid must perform exactly 2 crypto checks, got {dup_calls}"
+        );
+        let renewed_sec = parse_secret_key(&renewed).unwrap();
+        let renewed_binding = &renewed_sec.secret_subkeys[sign_idx].signatures[0];
+        assert!(
+            renewed_binding.embedded_signature().is_some_and(|bs| bs
+                .verify_primary_key_binding(alice_sign.key.public_key(), primary.public_key())
+                .is_ok()),
+            "renewed binding must carry the verified back-signature"
+        );
+
+        // 2. Distinct bogus unhashed back-signatures beyond the finite attempt
+        //    budget fail closed without checking past the ceiling.
+        let max_attempts = crate::internal::MAX_RENEWAL_BACKSIG_VERIFY_ATTEMPTS;
+        let mut distinct_binding = make_bare_signing_binding();
+        for i in 0..(max_attempts + 16) {
+            let mut variant = bogus_backsig.clone();
+            variant
+                .unhashed_subpacket_push(
+                    Subpacket::regular(SubpacketData::PolicyURI(format!(
+                        "https://evil.example/bs/{i}"
+                    )))
+                    .unwrap(),
+                )
+                .unwrap();
+            distinct_binding
+                .unhashed_subpacket_push(
+                    Subpacket::regular(SubpacketData::EmbeddedSignature(Box::new(variant)))
+                        .unwrap(),
+                )
+                .unwrap();
+        }
+        distinct_binding
+            .unhashed_subpacket_push(
+                Subpacket::regular(SubpacketData::EmbeddedSignature(Box::new(
+                    valid_backsig.clone(),
+                )))
+                .unwrap(),
+            )
+            .unwrap();
+        let mut distinct_sec = alice_sec.clone();
+        distinct_sec.secret_subkeys[sign_idx].signatures = vec![distinct_binding];
+        let distinct_bytes = distinct_sec.to_bytes().unwrap();
+
+        crate::internal::reset_renewal_backsig_verify_calls();
+        let err = update_subkeys_expiry(&distinct_bytes, &[sign_fp.as_str()], new_expiry, "");
+        assert!(
+            err.is_err(),
+            "distinct bogus backsigs exceeding renewal budget must fail closed"
+        );
+        let distinct_calls = crate::internal::renewal_backsig_verify_calls();
+        assert_eq!(
+            distinct_calls, max_attempts,
+            "crypto checks must stop strictly at MAX_RENEWAL_BACKSIG_VERIFY_ATTEMPTS"
+        );
+
+        // 3. Budget is shared across multiple subkeys renewed in one call:
+        //    subkey 1 consumes all attempts (31 distinct bogus + 1 valid),
+        //    leaving 0 attempts for a distinct second signing subkey so
+        //    renewal fails closed rather than dropping subkey 2's back-sig.
+        let mut binding_1 = make_bare_signing_binding();
+        for i in 0..(max_attempts - 1) {
+            let mut variant = bogus_backsig.clone();
+            variant
+                .unhashed_subpacket_push(
+                    Subpacket::regular(SubpacketData::PolicyURI(format!(
+                        "https://evil.example/shared/{i}"
+                    )))
+                    .unwrap(),
+                )
+                .unwrap();
+            binding_1
+                .unhashed_subpacket_push(
+                    Subpacket::regular(SubpacketData::EmbeddedSignature(Box::new(variant)))
+                        .unwrap(),
+                )
+                .unwrap();
+        }
+        binding_1
+            .unhashed_subpacket_push(
+                Subpacket::regular(SubpacketData::EmbeddedSignature(Box::new(
+                    valid_backsig.clone(),
+                )))
+                .unwrap(),
+            )
+            .unwrap();
+
+        let mut second_backsig = valid_backsig;
+        second_backsig
+            .unhashed_subpacket_push(
+                Subpacket::regular(SubpacketData::PolicyURI(
+                    "https://example.org/distinct-subkey-2".into(),
+                ))
+                .unwrap(),
+            )
+            .unwrap();
+        let mut binding_2 = make_bare_signing_binding();
+        binding_2
+            .unhashed_subpacket_push(
+                Subpacket::regular(SubpacketData::EmbeddedSignature(Box::new(second_backsig)))
+                    .unwrap(),
+            )
+            .unwrap();
+
+        let mut shared_sec = alice_sec.clone();
+        shared_sec.secret_subkeys[sign_idx].signatures = vec![binding_1];
+        shared_sec.secret_subkeys.push(SignedSecretSubKey::new(
+            alice_sign.key.clone(),
+            vec![binding_2],
+        ));
+        let shared_bytes = shared_sec.to_bytes().unwrap();
+
+        crate::internal::reset_renewal_backsig_verify_calls();
+        let shared_res = update_subkeys_expiry(&shared_bytes, &[sign_fp.as_str()], new_expiry, "");
+        assert!(
+            shared_res.is_err(),
+            "exhausting shared renewal budget on subkey 1 must fail closed on subkey 2"
+        );
+        assert_eq!(
+            crate::internal::renewal_backsig_verify_calls(),
+            max_attempts,
+            "shared budget across all renewed subkeys must not exceed MAX_RENEWAL_BACKSIG_VERIFY_ATTEMPTS"
         );
     }
 }
