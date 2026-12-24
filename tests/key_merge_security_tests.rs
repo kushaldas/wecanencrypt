@@ -255,6 +255,101 @@ fn km1_public_plus_stub_only_tsk_refuses_secret_upgrade() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn v4_unhashed_issuer_cannot_hide_key_or_component_signatures() {
+    use pgp::packet::UserAttribute;
+    use pgp::types::SignedUserAttribute;
+
+    let alice = create_key_simple("", &["alice@example.org"]).unwrap();
+    let secret = parse_sec(&alice.secret_key);
+    let primary = &secret.primary_key;
+    let key = primary.public_key();
+    let uid = &secret.details.users[0].id;
+    let attr = UserAttribute::new_image(Bytes::from_static(b"photo")).unwrap();
+    let config = |typ| {
+        let mut cfg = SignatureConfig::from_key(&mut rand::rng(), primary, typ).unwrap();
+        cfg.hashed_subpackets =
+            vec![
+                Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap(),
+            ];
+        cfg.unhashed_subpackets =
+            vec![Subpacket::regular(SubpacketData::IssuerKeyId(primary.legacy_key_id())).unwrap()];
+        cfg
+    };
+    let copies = |sig: Signature| {
+        let mut changed = sig.clone();
+        changed.unhashed_subpacket_remove(0).unwrap();
+        changed
+            .unhashed_subpacket_push(
+                Subpacket::regular(SubpacketData::IssuerKeyId(
+                    secret.secret_subkeys[0].key.legacy_key_id(),
+                ))
+                .unwrap(),
+            )
+            .unwrap();
+        vec![changed, sig]
+    };
+    let mut update = secret.to_public_key();
+    update.details.direct_signatures = copies(
+        config(SignatureType::Key)
+            .sign_key(primary, &Password::empty(), key)
+            .unwrap(),
+    );
+    update.details.revocation_signatures = copies(
+        config(SignatureType::KeyRevocation)
+            .sign_key(primary, &Password::empty(), key)
+            .unwrap(),
+    );
+    assert!(update.details.revocation_signatures[0]
+        .verify_key(key)
+        .is_err());
+    let mut uid_sigs = Vec::new();
+    let mut attr_sigs = Vec::new();
+    for typ in [SignatureType::CertPositive, SignatureType::CertRevocation] {
+        uid_sigs.extend(copies(
+            config(typ)
+                .sign_certification(primary, key, &Password::empty(), Tag::UserId, uid)
+                .unwrap(),
+        ));
+        attr_sigs.extend(copies(
+            config(typ)
+                .sign_certification(primary, key, &Password::empty(), Tag::UserAttribute, &attr)
+                .unwrap(),
+        ));
+    }
+    update.details.users[0].signatures = uid_sigs;
+    update.details.user_attributes = vec![SignedUserAttribute::new(attr.clone(), attr_sigs)];
+
+    let mut empty = secret.to_public_key();
+    empty.details.users.clear();
+    let mut damaged = update.clone();
+    damaged.details.direct_signatures.truncate(1);
+    damaged.details.revocation_signatures.truncate(1);
+    damaged.details.users[0].signatures.remove(3);
+    damaged.details.users[0].signatures.remove(1);
+    damaged.details.user_attributes[0].signatures.remove(3);
+    damaged.details.user_attributes[0].signatures.remove(1);
+    for base in [empty, damaged] {
+        let merged =
+            parse_pub(&merge_keys(&base.to_bytes().unwrap(), &update.to_bytes().unwrap()).unwrap());
+        assert_eq!(merged.details.revocation_signatures.len(), 1);
+        assert_eq!(merged.details.direct_signatures.len(), 1);
+        merged.details.revocation_signatures[0]
+            .verify_key(key)
+            .unwrap();
+        merged.details.direct_signatures[0].verify_key(key).unwrap();
+        assert_eq!(merged.details.users[0].signatures.len(), 2);
+        for sig in &merged.details.users[0].signatures {
+            sig.verify_certification(key, Tag::UserId, uid).unwrap();
+        }
+        assert_eq!(merged.details.user_attributes[0].signatures.len(), 2);
+        for sig in &merged.details.user_attributes[0].signatures {
+            sig.verify_certification(key, Tag::UserAttribute, &attr)
+                .unwrap();
+        }
+    }
+}
+
+#[test]
 fn km2_public_merge_drops_forged_subkey_uid_direct_and_revocations_but_keeps_third_party_cert() {
     let alice = create_key_simple(PW, &["Alice <alice@example.org>"]).unwrap();
     let mallory = create_key_simple(PW, &["Mallory <mallory@example.org>"]).unwrap();
@@ -967,6 +1062,39 @@ fn promotion_preserves_existing_public_binding_when_backup_reaches_signature_cap
     let older_bindings: Vec<Signature> = (1..=512u32)
         .map(|i| make_enc_binding(now_secs - 10 - i, older_lifetime))
         .collect();
+    // Folding already stored copies must retain even the 513th binding.
+    let mut stored = orig.clone();
+    stored.public_subkeys.insert(
+        0,
+        SignedPublicSubKey::new(enc_sk.key.public_key().clone(), older_bindings.clone()),
+    );
+    let mut no_subkeys = alice_sec.to_public_key();
+    no_subkeys.public_subkeys.clear();
+    let update = no_subkeys.to_bytes().unwrap();
+    let public =
+        parse_pub(&merge_keys(&stored.to_public_key().to_bytes().unwrap(), &update).unwrap());
+    let folded = public
+        .public_subkeys
+        .iter()
+        .find(|sk| sk.fingerprint() == enc_fp)
+        .unwrap();
+    assert_eq!(folded.signatures.len(), 513);
+    assert!(folded.signatures.contains(&newer_binding));
+
+    stored.public_subkeys.remove(0);
+    stored.secret_subkeys.push(SignedSecretSubKey::new(
+        enc_sk.key.clone(),
+        older_bindings.clone(),
+    ));
+    let secret = parse_sec(&merge_keys(&stored.to_bytes().unwrap(), &update).unwrap());
+    let folded = secret
+        .secret_subkeys
+        .iter()
+        .find(|sk| sk.key.fingerprint() == enc_fp)
+        .unwrap();
+    assert_eq!(folded.signatures.len(), 513);
+    assert!(folded.signatures.contains(&newer_binding));
+
     let mut backup_sec_subkeys = alice_sec.secret_subkeys.clone();
     backup_sec_subkeys[enc_idx] = SignedSecretSubKey::new(enc_sk.key.clone(), older_bindings);
     let backup = SignedSecretKey::new(
@@ -1129,6 +1257,7 @@ fn first_seen_signatures_sanitize_unhashed_metadata_preserving_backsig_and_revoc
             sign_sk.key.public_key(),
         )
         .unwrap();
+    let missing_backsig = stuffed_binding.clone();
     // Stuff junk BEFORE the valid unhashed back-signature so Pass-1 priority is exercised.
     stuff_unhashed(&mut stuffed_binding);
     stuffed_binding
@@ -1147,6 +1276,40 @@ fn first_seen_signatures_sanitize_unhashed_metadata_preserving_backsig_and_revoc
         base_subkeys,
     )
     .to_public_key();
+
+    // Exercise both a full stored area and an incoming copy whose optional
+    // metadata precedes the only valid back-signature on a duplicate packet.
+    for count in [0, 32] {
+        let mut stored = base_pub.clone();
+        let mut incomplete = missing_backsig.clone();
+        for i in 0..count {
+            incomplete
+                .unhashed_subpacket_push(
+                    Subpacket::regular(SubpacketData::PolicyURI(format!("stored/{i}"))).unwrap(),
+                )
+                .unwrap();
+        }
+        stored.public_subkeys.push(SignedPublicSubKey::new(
+            sign_sk.key.public_key().clone(),
+            vec![incomplete],
+        ));
+        let mut update = stored.clone();
+        update.public_subkeys.push(SignedPublicSubKey::new(
+            sign_sk.key.public_key().clone(),
+            vec![stuffed_binding.clone()],
+        ));
+        let repaired = parse_pub(
+            &merge_keys(&stored.to_bytes().unwrap(), &update.to_bytes().unwrap()).unwrap(),
+        );
+        let subkey = repaired
+            .public_subkeys
+            .iter()
+            .find(|sk| sk.fingerprint() == sign_fp)
+            .unwrap();
+        assert_eq!(subkey.signatures.len(), 1);
+        assert_sanitized("repaired binding", &subkey.signatures[0]);
+        subkey.verify_bindings(&repaired.primary_key).unwrap();
+    }
 
     // Also build first-seen stuffed revocations (key, subkey, UID) and a first-seen
     // stuffed third-party certification from Carol.
@@ -1244,6 +1407,228 @@ fn first_seen_signatures_sanitize_unhashed_metadata_preserving_backsig_and_revoc
         })
         .expect("first-seen third-party cert must be admitted");
     assert_sanitized("first-seen third-party cert", merged_carol_cert);
+}
+
+#[test]
+fn split_incoming_subkey_preserves_revocation_before_binding_in_public_and_secret_merges() {
+    let alice = create_key_simple(PW, &["Alice <alice@example.org>"]).unwrap();
+    let alice_sec = parse_sec(&alice.secret_key);
+
+    // Pick a subkey to remove from `base` so it arrives as a *new* subkey in `update`.
+    let target_sk = alice_sec.secret_subkeys[0].clone();
+    let target_fp = target_sk.key.fingerprint();
+    let subkey_rev = sign_subkey_revocation(&alice_sec.primary_key, target_sk.key.public_key(), PW);
+
+    let mut base_sec_subkeys = alice_sec.secret_subkeys.clone();
+    base_sec_subkeys.remove(0);
+    let base_sec = SignedSecretKey::new(
+        alice_sec.primary_key.clone(),
+        alice_sec.details.clone(),
+        Vec::new(),
+        base_sec_subkeys,
+    );
+    let base_pub = base_sec.to_public_key();
+
+    // Case 1 (public + public): `update` splits the new subkey across two
+    // `public_subkeys` packets — revocation FIRST, binding SECOND.
+    let mut split_pub_update = base_pub.clone();
+    split_pub_update
+        .public_subkeys
+        .push(SignedPublicSubKey::new(
+            target_sk.key.public_key().clone(),
+            vec![subkey_rev.clone()],
+        ));
+    split_pub_update
+        .public_subkeys
+        .push(SignedPublicSubKey::new(
+            target_sk.key.public_key().clone(),
+            target_sk.signatures.clone(),
+        ));
+    let merged_pub = parse_pub(
+        &merge_keys(
+            &base_pub.to_bytes().unwrap(),
+            &split_pub_update.to_bytes().unwrap(),
+        )
+        .unwrap(),
+    );
+    let pub_sk = merged_pub
+        .public_subkeys
+        .iter()
+        .find(|sk| sk.fingerprint() == target_fp)
+        .expect("split incoming public subkey must be admitted");
+    assert!(
+        pub_sk
+            .signatures
+            .iter()
+            .any(|s| s.typ() == Some(SignatureType::SubkeyRevocation)),
+        "verified SubkeyRevocation on earlier split public subkey packet must not be dropped"
+    );
+
+    // Case 2 (secret + secret): `update` puts the verified `SubkeyRevocation`
+    // in `public_subkeys` and the verified `SubkeyBinding` in `secret_subkeys`.
+    let mut cross_list_update = base_sec.clone();
+    cross_list_update
+        .public_subkeys
+        .push(SignedPublicSubKey::new(
+            target_sk.key.public_key().clone(),
+            vec![subkey_rev.clone()],
+        ));
+    cross_list_update.secret_subkeys.push(target_sk.clone());
+    let merged_cross = parse_sec(
+        &merge_keys(
+            &base_sec.to_bytes().unwrap(),
+            &cross_list_update.to_bytes().unwrap(),
+        )
+        .unwrap(),
+    );
+    let sec_sk = merged_cross
+        .secret_subkeys
+        .iter()
+        .find(|sk| sk.key.fingerprint() == target_fp)
+        .expect("cross-list secret subkey must be admitted");
+    assert!(
+        sec_sk
+            .signatures
+            .iter()
+            .any(|s| s.typ() == Some(SignatureType::SubkeyRevocation)),
+        "verified SubkeyRevocation in public_subkeys must survive when binding is in secret_subkeys"
+    );
+
+    // Case 3 (secret + secret): `update` has duplicate `secret_subkeys` for the
+    // new subkey — GNU dummy stub + revocation FIRST, real secret + binding SECOND.
+    let mut dup_sec_update = base_sec.clone();
+    dup_sec_update.secret_subkeys.push(SignedSecretSubKey::new(
+        make_stub_subkey(&target_sk.key),
+        vec![subkey_rev],
+    ));
+    dup_sec_update.secret_subkeys.push(target_sk);
+    let merged_dup_sec = parse_sec(
+        &merge_keys(
+            &base_sec.to_bytes().unwrap(),
+            &dup_sec_update.to_bytes().unwrap(),
+        )
+        .unwrap(),
+    );
+    let upgraded_sk = merged_dup_sec
+        .secret_subkeys
+        .iter()
+        .find(|sk| sk.key.fingerprint() == target_fp)
+        .expect("duplicate incoming secret subkey must be admitted");
+    assert!(
+        upgraded_sk
+            .signatures
+            .iter()
+            .any(|s| s.typ() == Some(SignatureType::SubkeyRevocation)),
+        "verified SubkeyRevocation on earlier stub secret subkey packet must not be dropped"
+    );
+    assert!(
+        upgraded_sk
+            .key
+            .unlock(&Password::from(PW), |_, _| Ok(()))
+            .is_ok(),
+        "real secret subkey material from second duplicate packet must win over earlier stub"
+    );
+}
+
+#[test]
+fn canonicalization_deduplicates_within_component_signatures_and_repairs_duplicate_uid_issuer() {
+    let alice = create_key_simple("", &["alice@example.org"]).unwrap();
+    let secret = parse_sec(&alice.secret_key);
+    let primary = &secret.primary_key;
+    let key = primary.public_key();
+    let uid = &secret.details.users[0].id;
+
+    // Build a V4 self-certification whose issuer lives only in the unhashed area.
+    let mut cfg =
+        SignatureConfig::from_key(&mut rand::rng(), primary, SignatureType::CertPositive).unwrap();
+    cfg.hashed_subpackets =
+        vec![Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap()];
+    cfg.unhashed_subpackets =
+        vec![Subpacket::regular(SubpacketData::IssuerKeyId(primary.legacy_key_id())).unwrap()];
+    let mut valid_cert = cfg
+        .sign_certification(primary, key, &Password::empty(), Tag::UserId, uid)
+        .unwrap();
+    valid_cert
+        .unhashed_subpacket_push(
+            Subpacket::regular(SubpacketData::PolicyURI("https://example.org/p".into())).unwrap(),
+        )
+        .unwrap();
+
+    let mut damaged_cert = valid_cert.clone();
+    damaged_cert.unhashed_subpacket_remove(1).unwrap();
+    damaged_cert.unhashed_subpacket_remove(0).unwrap();
+    damaged_cert
+        .unhashed_subpacket_push(
+            Subpacket::regular(SubpacketData::IssuerKeyId(
+                secret.secret_subkeys[0].key.legacy_key_id(),
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+    assert!(damaged_cert
+        .verify_certification(key, Tag::UserId, uid)
+        .is_err());
+
+    // Build a stored base with:
+    // 1. Two duplicate copies of the same signature inside `public_subkeys[0].signatures`
+    //    (second copy carries an extra PolicyURI).
+    // 2. Two duplicate UID packets — first has the damaged V4 self-cert, second
+    //    has the valid copy with PolicyURI.
+    let mut orig = secret.to_public_key();
+    let mut sub_sig_annotated = orig.public_subkeys[0].signatures[0].clone();
+    sub_sig_annotated
+        .unhashed_subpacket_push(
+            Subpacket::regular(SubpacketData::PolicyURI("https://example.org/sub".into())).unwrap(),
+        )
+        .unwrap();
+    orig.public_subkeys[0].signatures.push(sub_sig_annotated);
+
+    orig.details.users = vec![
+        SignedUser::new(uid.clone(), vec![damaged_cert]),
+        SignedUser::new(uid.clone(), vec![valid_cert]),
+    ];
+
+    // Merge with an empty-details, no-subkeys update so only canonicalization of
+    // `orig` acts on the stored packets (matching `rpgpie::util::canonicalize`).
+    let mut empty_update = secret.to_public_key();
+    empty_update.details.users.clear();
+    empty_update.public_subkeys.clear();
+
+    let merged = parse_pub(
+        &merge_keys(&orig.to_bytes().unwrap(), &empty_update.to_bytes().unwrap()).unwrap(),
+    );
+
+    assert_eq!(
+        merged.public_subkeys[0].signatures.len(),
+        1,
+        "within-subkey duplicate signatures in orig must be deduplicated"
+    );
+    assert!(
+        merged.public_subkeys[0].signatures[0]
+            .config()
+            .unwrap()
+            .unhashed_subpackets
+            .iter()
+            .any(|sp| matches!(&sp.data, SubpacketData::PolicyURI(u) if u == "https://example.org/sub")),
+        "unhashed metadata from within-subkey duplicate signature must be merged"
+    );
+
+    assert_eq!(merged.details.users.len(), 1);
+    assert_eq!(merged.details.users[0].signatures.len(), 1);
+    merged.details.users[0].signatures[0]
+        .verify_certification(key, Tag::UserId, uid)
+        .expect("folding duplicate stored UIDs must repair damaged V4 unhashed issuer");
+    assert!(
+        merged.details.users[0].signatures[0]
+            .config()
+            .unwrap()
+            .unhashed_subpackets
+            .iter()
+            .any(
+                |sp| matches!(&sp.data, SubpacketData::PolicyURI(u) if u == "https://example.org/p")
+            ),
+        "unhashed metadata from second stored UID copy must survive canonicalization"
+    );
 }
 
 #[cfg(feature = "pqc")]

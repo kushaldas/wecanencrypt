@@ -256,5 +256,6 @@ merging for WKD and DANE.
 - [ADR 0006](0006-rfc9980-software-key-suites.md): RFC 9980 Software Key Suites
 - [ADR 0007](0007-v6-direct-key-signatures.md): Verify V6 Direct-Key Signatures Before Using Keys
 - [ADR 0008](0008-preserve-revocations-during-key-merges.md): Preserve Revocations During Key Merges
+- [ADR 0010](0010-canonical-key-merge-and-rpgpie-alignment.md): Canonical Key-Merge Pipeline, V4 Unhashed-Issuer Resilience, and Alignment with `rpgpie`
 - RFC 4880 §5.2.3.26 / RFC 9580 §5.2.3.34: Embedded Primary Key Binding Signatures
 - RFC 9980 §7.2: Hash Algorithm Requirements for Post-Quantum Bindings

@@ -240,24 +240,65 @@ fn has_usable_secret_material(params: &SecretParams) -> bool {
 /// Merges new verified information (self-signatures, third-party
 /// certifications on verified User IDs, verified subkeys, and revocations)
 /// from `update_data` into `key_data`. Follows the same overall approach as
-/// Sequoia's `Cert::merge_public_and_secret` and rpgpie's `Tsk::merge`,
-/// hardened per ADR 0008 and ADR 0009:
+/// Sequoia's `Cert::merge_public_and_secret` and `rpgpie`'s
+/// `Certificate::merge` / `Tsk::merge`, hardened per ADR 0002, ADR 0008,
+/// ADR 0009, and ADR 0010:
 ///
-/// - Rejects primary key version mismatches, fingerprint mismatches, and
-///   differing primary public key parameters.
-/// - Cryptographically verifies all incoming direct-key signatures, primary
-///   and component revocations, new User IDs / User Attributes, and new
-///   public or secret subkeys (including RFC 9980 hash rules and signing
-///   subkey back-signatures) before admission — in all four dispatch branches.
-/// - Refuses to promote a public key to secret when an incoming TSK carries
-///   no usable secret material (e.g., stub-only or empty-encrypted packets).
-/// - Upgrades GNU dummy secret stubs when real secret material arrives for
-///   the same key.
-/// - Sanitizes and allowlists merged unhashed subpackets via append-only
-///   insertion so forged unhashed subpackets cannot shadow valid
-///   back-signatures or spoof issuers.
-/// - Enforces per-certificate and per-component bounds while always admitting
-///   cryptographically verified revocations.
+/// # Merge Pipeline
+///
+/// 1. **Single-pass parse & primary identity check:** Parses both inputs into
+///    `Public` or `Secret` without parsing secret keys twice. Rejects OpenPGP
+///    key version mismatches ([`Error::KeyVersionMismatch`]), primary
+///    fingerprint mismatches ([`Error::InvalidInput`]), and differing primary
+///    public-key parameters ([`Error::InvalidInput`]).
+/// 2. **Dispatch across all 4 `(orig, update)` combinations:**
+///    - `(Public, Public)` merges via [`merge_public_key`] and returns public
+///      bytes.
+///    - `(Secret, Public)` and `(Secret, Secret)` merge via
+///      [`merge_secret_key`], upgrading GNU dummy stubs when real secret
+///      material arrives and preserving existing secret packets otherwise.
+///    - `(Public, Secret)` keeps `orig`'s canonicalized details and public
+///      subkeys as the base, routes all of `update`'s components through
+///      [`merge_secret_key`] (identical verification trust boundary), and
+///      refuses the public-to-secret upgrade if no usable secret material
+///      survives on either the primary key or any verified secret subkey.
+/// 3. **Uncapped canonicalization of `orig`:** Collapses duplicate UIDs, User
+///    Attributes, public subkeys, and secret subkeys (folding any public
+///    subkey already in `secret_subkeys` into the secret entry) and
+///    deduplicates within-component duplicate signatures (matching
+///    `rpgpie::util::canonicalize`) without dropping already-stored bindings
+///    past the incoming signature cap.
+/// 4. **Key details & V4 unhashed-issuer resilience:** Deduplicates incoming
+///    components and signatures by full signed content (`same_signed_content`,
+///    per ADR 0008) before verification. Verifies primary self-signatures and
+///    revocations ignoring tampered *unhashed* issuer subpackets (never
+///    altering hashed subpackets), repairing damaged stored copies and
+///    preventing a mutated unhashed `IssuerKeyId` from hiding a valid V4
+///    signature. Preserves third-party certifications on verified UIDs / User
+///    Attributes.
+/// 5. **Unified incoming subkey grouping & admission:** Groups incoming
+///    `public_subkeys` and `secret_subkeys` by fingerprint before verifying
+///    bindings and revocations so split updates (e.g. a verified
+///    `SubkeyRevocation` on one packet and a verified `SubkeyBinding` on
+///    another) never lose the revocation. Enforces version parity
+///    (RFC 9580 §10.1.1), RFC 9980 §7.2 hash rules, and signing-subkey
+///    back-signatures (type 0x19). Promotes public subkeys to secret while
+///    preserving all stored `prior_sigs` before capping incoming additions.
+/// 6. **Two-pass append-only unhashed sanitization & merging:** Strips
+///    disallowed or bogus unhashed subpackets and uses two-pass priority
+///    (essential verified `EmbeddedSignature` and valid missing issuer first,
+///    evicting trailing optional metadata when needed to stay within the
+///    32-subpacket cap; allowlisted benign metadata up to 16 KiB second).
+/// 7. **Resource bounds with uncapped revocations:** Caps incoming UIDs, User
+///    Attributes, subkeys, self-signatures, third-party certifications, and
+///    unhashed subpackets while always admitting verified `KeyRevocation`,
+///    `SubkeyRevocation`, and `CertRevocation` signatures.
+///
+/// # Note on Bare Revocation Certificates
+///
+/// Unlike `rpgpie`'s `CertificateInfo::Revocation`, `merge_keys` merges two
+/// transferable OpenPGP keys (TPK/TSK) and does not parse standalone bare
+/// revocation signature packets (such as `gpg --gen-revoke` output).
 ///
 /// # Security Note on Passphrase-Locked Secret Upgrades
 ///
@@ -392,17 +433,81 @@ enum SecretMergeSource {
     Public(Box<SignedPublicKey>),
 }
 
-/// Merge a public update in place. Callers must first verify that both
-/// primary keys match.
+/// Merge a public update in place.
+///
+/// Guards that both primary keys share identical cryptographic material
+/// (version, algorithm, creation timestamp, public parameters, and
+/// fingerprint) before modifying `orig`, mirroring `rpgpie`'s
+/// `Certificate::merge_cert` guard while also defending against V4 SHA-1
+/// fingerprint collisions.
+///
+/// Pipeline:
+/// 1. Canonicalize `orig` (uncapped): collapse duplicate UIDs, User
+///    Attributes, and subkeys, and deduplicate within-component duplicate
+///    signatures while merging safe unhashed metadata.
+/// 2. Merge key details (`direct_signatures`, `revocation_signatures`,
+///    `users`, `user_attributes`) via [`merge_details`], cryptographically
+///    verifying incoming self-signatures/revocations (resilient to tampered
+///    V4 unhashed issuers) and preserving third-party certifications on
+///    verified components.
+/// 3. Merge `public_subkeys` via [`merge_public_subkeys`], grouping duplicate
+///    incoming subkey packets and signatures before verifying bindings,
+///    back-signatures, RFC 9980 hash constraints, and revocations.
 pub(crate) fn merge_public_key(orig: &mut SignedPublicKey, update: SignedPublicKey) {
+    if !key_material_matches(&orig.primary_key, &update.primary_key) {
+        log::warn!(
+            "refusing to merge public key {} into {}: primary key material mismatch",
+            fingerprint_to_hex(&update.primary_key),
+            fingerprint_to_hex(&orig.primary_key),
+        );
+        return;
+    }
     canonicalize_public_key(orig);
     let primary = orig.primary_key.clone();
     merge_details(&mut orig.details, update.details, &primary);
     merge_public_subkeys(&mut orig.public_subkeys, update.public_subkeys, &primary);
 }
 
+/// Aggregated incoming view of a single subkey fingerprint across both
+/// `public_subkeys` and `secret_subkeys` in an update certificate.
+///
+/// Grouping all incoming packets for a fingerprint before admission ensures
+/// that a split update — e.g. a verified `SubkeyRevocation` attached to one
+/// packet (or in `public_subkeys`) and a verified `SubkeyBinding` attached to
+/// another packet (or in `secret_subkeys`) — is evaluated as a single logical
+/// subkey so verified revocations are never dropped before the binding arrives.
+struct GroupedIncomingSubkey {
+    public_key: PublicSubkey,
+    secret_key: Option<pgp::packet::SecretSubkey>,
+    signatures: Vec<Signature>,
+}
+
 /// Merge an update into an existing secret key in place, preserving and
 /// upgrading usable secret key material while verifying all incoming packets.
+///
+/// Pipeline (extending `rpgpie`'s `Tsk::merge` to all secret/public
+/// combinations with merge-time cryptographic verification per ADR 0002,
+/// ADR 0008, ADR 0009, and ADR 0010):
+/// 1. Canonicalize `orig` (uncapped): collapse duplicate components, fold
+///    any `public_subkeys` entry already present in `secret_subkeys` into the
+///    secret entry, prefer usable secret material over GNU dummy stubs, and
+///    deduplicate within-component duplicate signatures.
+/// 2. Upgrade `orig.primary_key` if it is a GNU dummy stub (or empty encrypted
+///    payload) and the incoming secret primary carries usable secret material
+///    for identical public key parameters.
+/// 3. Merge `details` via [`merge_details`].
+/// 4. Group all incoming `public_subkeys` and `secret_subkeys` by fingerprint
+///    into [`GroupedIncomingSubkey`], rejecting version or public-parameter
+///    mismatches and preferring usable secret material over stubs.
+/// 5. For each grouped subkey, verify incoming signatures once per distinct
+///    signed payload via [`filter_verified_subkey_signatures`] and either:
+///    - merge into the matching `orig.secret_subkeys` entry (upgrading a stub
+///      if real secret material arrived),
+///    - promote from `orig.public_subkeys` to `orig.secret_subkeys` (retaining
+///      all stored `prior_sigs` before capping new incoming bindings),
+///    - merge into the matching `orig.public_subkeys` entry, or
+///    - admit as a new subkey only if at least one verified `SubkeyBinding`
+///      survives filtering and the subkey count cap is not exceeded.
 fn merge_secret_key(orig: &mut SignedSecretKey, source: SecretMergeSource) {
     canonicalize_secret_key(orig);
     let primary_pub = orig.primary_key.public_key().clone();
@@ -437,11 +542,11 @@ fn merge_secret_key(orig: &mut SignedSecretKey, source: SecretMergeSource) {
 
     merge_details(&mut orig.details, src_details, &primary_pub);
 
-    // Signatures from src's public subkey view may describe a subkey for
-    // which we already hold the secret packet in `secret_subkeys`. Filter all
-    // incoming signatures cryptographically, route into `secret_subkeys` or
-    // `public_subkeys` if already known, or admit as a new public subkey only
-    // if it carries a verified binding and respects version parity and caps.
+    // Group incoming public and secret subkey packets by fingerprint before
+    // filtering signatures so split revocation + binding packets are always
+    // evaluated together and usable secret material wins over GNU dummy stubs.
+    let mut grouped: Vec<GroupedIncomingSubkey> = Vec::new();
+
     for sk_update in src_pub_subkeys {
         if sk_update.key.version() != primary_pub.version() {
             log::warn!(
@@ -452,86 +557,29 @@ fn merge_secret_key(orig: &mut SignedSecretKey, source: SecretMergeSource) {
             continue;
         }
         let upd_fp = sk_update.fingerprint();
-        let verified_sigs =
-            filter_verified_subkey_signatures(&primary_pub, &sk_update.key, sk_update.signatures);
-        if verified_sigs.is_empty() {
-            log::warn!(
-                "dropping public subkey {} with no verified binding or revocation",
-                hex::encode_upper(upd_fp.as_bytes())
-            );
-            continue;
-        }
-
-        if let Some(existing_sec) = orig
-            .secret_subkeys
+        if let Some(entry) = grouped
             .iter_mut()
-            .find(|sk| sk.key.fingerprint() == upd_fp)
+            .find(|e| e.public_key.fingerprint() == upd_fp)
         {
-            if !key_material_matches(existing_sec.key.public_key(), &sk_update.key) {
+            if !key_material_matches(&entry.public_key, &sk_update.key) {
                 log::warn!(
                     "dropping public subkey update {} with mismatched public parameters",
                     hex::encode_upper(upd_fp.as_bytes())
                 );
                 continue;
             }
-            merge_subkey_signatures(
-                &mut existing_sec.signatures,
-                verified_sigs,
-                &primary_pub,
-                existing_sec.key.public_key(),
-            );
-        } else if let Some(existing_pub) = orig
-            .public_subkeys
-            .iter_mut()
-            .find(|sk| sk.fingerprint() == upd_fp)
-        {
-            if !key_material_matches(&existing_pub.key, &sk_update.key) {
-                log::warn!(
-                    "dropping public subkey update {} with mismatched public parameters",
-                    hex::encode_upper(upd_fp.as_bytes())
-                );
-                continue;
-            }
-            merge_subkey_signatures(
-                &mut existing_pub.signatures,
-                verified_sigs,
-                &primary_pub,
-                &existing_pub.key,
-            );
+            entry.signatures.extend(sk_update.signatures);
         } else {
-            if !has_subkey_binding(&verified_sigs) {
-                log::warn!(
-                    "dropping new public subkey {} without a verified binding signature",
-                    hex::encode_upper(upd_fp.as_bytes())
-                );
-                continue;
-            }
-            if orig.public_subkeys.len() + orig.secret_subkeys.len() >= MAX_SUBKEYS_PER_KEY {
-                log::warn!(
-                    "dropping new public subkey {}: reached max subkeys ({})",
-                    hex::encode_upper(upd_fp.as_bytes()),
-                    MAX_SUBKEYS_PER_KEY
-                );
-                continue;
-            }
-            let mut bounded_sigs = Vec::new();
-            merge_subkey_signatures(
-                &mut bounded_sigs,
-                verified_sigs,
-                &primary_pub,
-                &sk_update.key,
-            );
-            orig.public_subkeys
-                .push(SignedPublicSubKey::new(sk_update.key, bounded_sigs));
+            grouped.push(GroupedIncomingSubkey {
+                public_key: sk_update.key,
+                secret_key: None,
+                signatures: sk_update.signatures,
+            });
         }
     }
 
-    // If the source also carried secret subkey material, verify its
-    // signatures individually rather than all-or-nothing, upgrade GNU dummy
-    // stubs when real secret material arrives, and admit new secret subkeys
-    // only when they carry at least one verified SubkeyBinding.
     if let Some(src_sec) = src_sec_subkeys {
-        for mut sk_update in src_sec {
+        for sk_update in src_sec {
             let upd_fp = sk_update.key.fingerprint();
             if sk_update.key.version() != primary_pub.version() {
                 log::warn!(
@@ -542,15 +590,50 @@ fn merge_secret_key(orig: &mut SignedSecretKey, source: SecretMergeSource) {
                 continue;
             }
             let subkey_pub = sk_update.key.public_key().clone();
-            let verified_sigs =
-                filter_verified_subkey_signatures(&primary_pub, &subkey_pub, sk_update.signatures);
+            if let Some(entry) = grouped
+                .iter_mut()
+                .find(|e| e.public_key.fingerprint() == upd_fp)
+            {
+                if !key_material_matches(&entry.public_key, &subkey_pub) {
+                    log::warn!(
+                        "dropping secret subkey update {} with mismatched public parameters",
+                        hex::encode_upper(upd_fp.as_bytes())
+                    );
+                    continue;
+                }
+                let should_take_secret = match &entry.secret_key {
+                    None => true,
+                    Some(existing_sec) => {
+                        !has_usable_secret_material(existing_sec.secret_params())
+                            && has_usable_secret_material(sk_update.key.secret_params())
+                    }
+                };
+                if should_take_secret {
+                    entry.secret_key = Some(sk_update.key);
+                }
+                entry.signatures.extend(sk_update.signatures);
+            } else {
+                grouped.push(GroupedIncomingSubkey {
+                    public_key: subkey_pub,
+                    secret_key: Some(sk_update.key),
+                    signatures: sk_update.signatures,
+                });
+            }
+        }
+    }
 
+    for entry in grouped {
+        let upd_fp = entry.public_key.fingerprint();
+        let verified_sigs =
+            filter_verified_subkey_signatures(&primary_pub, &entry.public_key, entry.signatures);
+
+        if let Some(incoming_sec_key) = entry.secret_key {
             if let Some(existing) = orig
                 .secret_subkeys
                 .iter_mut()
                 .find(|sk| sk.key.fingerprint() == upd_fp)
             {
-                if !key_material_matches(existing.key.public_key(), &subkey_pub) {
+                if !key_material_matches(existing.key.public_key(), &entry.public_key) {
                     log::warn!(
                         "dropping secret subkey update {} with mismatched public parameters",
                         hex::encode_upper(upd_fp.as_bytes())
@@ -558,9 +641,9 @@ fn merge_secret_key(orig: &mut SignedSecretKey, source: SecretMergeSource) {
                     continue;
                 }
                 if !has_usable_secret_material(existing.key.secret_params())
-                    && has_usable_secret_material(sk_update.key.secret_params())
+                    && has_usable_secret_material(incoming_sec_key.secret_params())
                 {
-                    existing.key = sk_update.key;
+                    existing.key = incoming_sec_key;
                 }
                 if !verified_sigs.is_empty() {
                     merge_subkey_signatures(
@@ -578,7 +661,7 @@ fn merge_secret_key(orig: &mut SignedSecretKey, source: SecretMergeSource) {
                     .iter()
                     .find(|sk| sk.fingerprint() == upd_fp);
                 if let Some(existing_pub) = prior_pub {
-                    if !key_material_matches(&existing_pub.key, &subkey_pub) {
+                    if !key_material_matches(&existing_pub.key, &entry.public_key) {
                         log::warn!(
                             "dropping secret subkey promotion {} with mismatched public parameters",
                             hex::encode_upper(upd_fp.as_bytes())
@@ -599,7 +682,7 @@ fn merge_secret_key(orig: &mut SignedSecretKey, source: SecretMergeSource) {
                     || (prior_pub.is_some()
                         && has_subkey_binding(&filter_verified_subkey_signatures(
                             &primary_pub,
-                            &subkey_pub,
+                            &entry.public_key,
                             prior_sigs.clone(),
                         )));
                 if !has_verified_binding {
@@ -630,51 +713,125 @@ fn merge_secret_key(orig: &mut SignedSecretKey, source: SecretMergeSource) {
                     &mut combined_sigs,
                     verified_sigs,
                     &primary_pub,
-                    &subkey_pub,
+                    &entry.public_key,
                 );
-                sk_update.signatures = combined_sigs;
                 orig.public_subkeys.retain(|sk| sk.fingerprint() != upd_fp);
-                orig.secret_subkeys.push(sk_update);
+                orig.secret_subkeys
+                    .push(pgp::composed::SignedSecretSubKey::new(
+                        incoming_sec_key,
+                        combined_sigs,
+                    ));
+            }
+        } else {
+            // Public-only incoming subkey: route signatures into an existing
+            // secret or public subkey, or admit as a new public subkey if it
+            // carries a verified binding and respects the subkey cap.
+            if verified_sigs.is_empty() {
+                log::warn!(
+                    "dropping public subkey {} with no verified binding or revocation",
+                    hex::encode_upper(upd_fp.as_bytes())
+                );
+                continue;
+            }
+
+            if let Some(existing_sec) = orig
+                .secret_subkeys
+                .iter_mut()
+                .find(|sk| sk.key.fingerprint() == upd_fp)
+            {
+                if !key_material_matches(existing_sec.key.public_key(), &entry.public_key) {
+                    log::warn!(
+                        "dropping public subkey update {} with mismatched public parameters",
+                        hex::encode_upper(upd_fp.as_bytes())
+                    );
+                    continue;
+                }
+                merge_subkey_signatures(
+                    &mut existing_sec.signatures,
+                    verified_sigs,
+                    &primary_pub,
+                    existing_sec.key.public_key(),
+                );
+            } else if let Some(existing_pub) = orig
+                .public_subkeys
+                .iter_mut()
+                .find(|sk| sk.fingerprint() == upd_fp)
+            {
+                if !key_material_matches(&existing_pub.key, &entry.public_key) {
+                    log::warn!(
+                        "dropping public subkey update {} with mismatched public parameters",
+                        hex::encode_upper(upd_fp.as_bytes())
+                    );
+                    continue;
+                }
+                merge_subkey_signatures(
+                    &mut existing_pub.signatures,
+                    verified_sigs,
+                    &primary_pub,
+                    &existing_pub.key,
+                );
+            } else {
+                if !has_subkey_binding(&verified_sigs) {
+                    log::warn!(
+                        "dropping new public subkey {} without a verified binding signature",
+                        hex::encode_upper(upd_fp.as_bytes())
+                    );
+                    continue;
+                }
+                if orig.public_subkeys.len() + orig.secret_subkeys.len() >= MAX_SUBKEYS_PER_KEY {
+                    log::warn!(
+                        "dropping new public subkey {}: reached max subkeys ({})",
+                        hex::encode_upper(upd_fp.as_bytes()),
+                        MAX_SUBKEYS_PER_KEY
+                    );
+                    continue;
+                }
+                let mut bounded_sigs = Vec::new();
+                merge_subkey_signatures(
+                    &mut bounded_sigs,
+                    verified_sigs,
+                    &primary_pub,
+                    &entry.public_key,
+                );
+                orig.public_subkeys
+                    .push(SignedPublicSubKey::new(entry.public_key, bounded_sigs));
             }
         }
     }
 }
 
-/// Collapse duplicate UIDs, user attributes, and public subkeys within `key`.
+/// Collapse duplicate UIDs, user attributes, public subkeys, and
+/// within-component duplicate signatures in `key` without applying incoming
+/// signature caps (already-stored signatures are never dropped).
 fn canonicalize_public_key(key: &mut SignedPublicKey) {
     let primary = key.primary_key.clone();
-    canonicalize_details(&mut key.details);
+    canonicalize_details(&mut key.details, &primary);
     canonicalize_public_subkeys(&mut key.public_subkeys, &primary);
 }
 
-/// Collapse duplicate UIDs, user attributes, public subkeys, and secret
-/// subkeys within `key`, and fold any public subkey entry whose fingerprint
-/// is already in `secret_subkeys` into the secret subkey entry.
+/// Collapse duplicate UIDs, user attributes, public subkeys, secret subkeys,
+/// and within-component duplicate signatures in `key`, folding any public
+/// subkey entry whose fingerprint is already in `secret_subkeys` into the
+/// secret subkey entry. Never applies incoming signature caps to already-stored
+/// signatures.
 fn canonicalize_secret_key(key: &mut SignedSecretKey) {
     let primary = key.primary_key.public_key().clone();
-    canonicalize_details(&mut key.details);
+    canonicalize_details(&mut key.details, &primary);
 
     // Collapse duplicate secret subkeys by fingerprint, preferring usable
-    // secret material over GNU dummy stubs.
-    let mut dedup_sec = Vec::with_capacity(key.secret_subkeys.len());
+    // secret material over GNU dummy stubs and keeping all stored signatures.
+    let mut dedup_sec: Vec<pgp::composed::SignedSecretSubKey> =
+        Vec::with_capacity(key.secret_subkeys.len());
     for sk in std::mem::take(&mut key.secret_subkeys) {
         let fp = sk.key.fingerprint();
-        if let Some(existing) = dedup_sec
-            .iter_mut()
-            .find(|e: &&mut pgp::composed::SignedSecretSubKey| e.key.fingerprint() == fp)
-        {
+        if let Some(existing) = dedup_sec.iter_mut().find(|e| e.key.fingerprint() == fp) {
             if key_material_matches(existing.key.public_key(), sk.key.public_key()) {
                 if !has_usable_secret_material(existing.key.secret_params())
                     && has_usable_secret_material(sk.key.secret_params())
                 {
                     existing.key = sk.key;
                 }
-                merge_subkey_signatures(
-                    &mut existing.signatures,
-                    sk.signatures,
-                    &primary,
-                    existing.key.public_key(),
-                );
+                existing.signatures.extend(sk.signatures);
             }
         } else {
             dedup_sec.push(sk);
@@ -683,7 +840,8 @@ fn canonicalize_secret_key(key: &mut SignedSecretKey) {
     key.secret_subkeys = dedup_sec;
 
     // Collapse duplicate public subkeys, folding any entry that already
-    // exists in `secret_subkeys` into that secret subkey.
+    // exists in `secret_subkeys` into that secret subkey without capping
+    // already-stored bindings.
     let mut dedup_pub: Vec<SignedPublicSubKey> = Vec::with_capacity(key.public_subkeys.len());
     for sk in std::mem::take(&mut key.public_subkeys) {
         let fp = sk.fingerprint();
@@ -693,41 +851,126 @@ fn canonicalize_secret_key(key: &mut SignedSecretKey) {
             .find(|e| e.key.fingerprint() == fp)
         {
             if key_material_matches(existing_sec.key.public_key(), &sk.key) {
-                merge_subkey_signatures(
-                    &mut existing_sec.signatures,
-                    sk.signatures,
-                    &primary,
-                    existing_sec.key.public_key(),
-                );
+                existing_sec.signatures.extend(sk.signatures);
             }
         } else if let Some(existing_pub) = dedup_pub.iter_mut().find(|e| e.fingerprint() == fp) {
             if key_material_matches(&existing_pub.key, &sk.key) {
-                merge_subkey_signatures(
-                    &mut existing_pub.signatures,
-                    sk.signatures,
-                    &primary,
-                    &existing_pub.key,
-                );
+                existing_pub.signatures.extend(sk.signatures);
             }
         } else {
             dedup_pub.push(sk);
         }
     }
     key.public_subkeys = dedup_pub;
+
+    // Deduplicate within-component duplicate signatures (matching
+    // `rpgpie::util::canonicalize`), uncapped so stored bindings survive.
+    for sk in &mut key.secret_subkeys {
+        let subkey_pub = sk.key.public_key().clone();
+        dedup_subkey_signatures(&mut sk.signatures, &primary, &subkey_pub);
+    }
+    for sk in &mut key.public_subkeys {
+        dedup_subkey_signatures(&mut sk.signatures, &primary, &sk.key);
+    }
 }
 
-fn canonicalize_details(details: &mut SignedKeyDetails) {
+/// Deduplicate identical-signed-content signatures already present inside a
+/// key-level signature vector (`direct_signatures` or `revocation_signatures`)
+/// without applying incoming caps.
+fn dedup_key_signatures(sigs: &mut Vec<Signature>, primary: &PublicKey) {
+    let mut dedup: Vec<Signature> = Vec::with_capacity(sigs.len());
+    for sig in std::mem::take(sigs) {
+        if let Some(existing) = dedup.iter_mut().find(|e| same_signed_content(e, &sig)) {
+            let needs_merge = has_new_unhashed_subpackets(existing, &sig)
+                || (has_non_matching_unhashed_issuer(existing, primary)
+                    && !has_non_matching_unhashed_issuer(&sig, primary));
+            if needs_merge {
+                let ctx = if verify_key_self_sig(existing, primary) {
+                    UnhashedMergeContext::PrimarySelf(primary)
+                } else {
+                    UnhashedMergeContext::ThirdParty
+                };
+                merge_unhashed(existing, &sig, ctx);
+            }
+        } else {
+            dedup.push(sig);
+        }
+    }
+    *sigs = dedup;
+}
+
+/// Deduplicate identical-signed-content signatures already present inside a
+/// UID or User Attribute signature vector without applying incoming caps and
+/// without running cryptographic verification when no duplicates exist.
+fn dedup_component_signatures<C>(
+    sigs: &mut Vec<Signature>,
+    primary: &PublicKey,
+    tag: Tag,
+    component: &C,
+) where
+    C: Serialize + std::fmt::Debug,
+{
+    let mut dedup: Vec<Signature> = Vec::with_capacity(sigs.len());
+    for sig in std::mem::take(sigs) {
+        if let Some(existing) = dedup.iter_mut().find(|e| same_signed_content(e, &sig)) {
+            let needs_merge = has_new_unhashed_subpackets(existing, &sig)
+                || (has_non_matching_unhashed_issuer(existing, primary)
+                    && !has_non_matching_unhashed_issuer(&sig, primary));
+            if needs_merge {
+                let ctx = if verify_component_certification(existing, primary, tag, component) {
+                    UnhashedMergeContext::PrimarySelf(primary)
+                } else {
+                    UnhashedMergeContext::ThirdParty
+                };
+                merge_unhashed(existing, &sig, ctx);
+            }
+        } else {
+            dedup.push(sig);
+        }
+    }
+    *sigs = dedup;
+}
+
+/// Deduplicate identical-signed-content signatures already present on a subkey
+/// without applying incoming caps, merging safe unhashed subpackets (such as
+/// a valid back-signature on a duplicate copy) in `Subkey` context.
+fn dedup_subkey_signatures(
+    sigs: &mut Vec<Signature>,
+    primary: &PublicKey,
+    subkey_pub: &PublicSubkey,
+) {
+    let ctx = UnhashedMergeContext::Subkey {
+        primary,
+        subkey: subkey_pub,
+    };
+    let mut dedup: Vec<Signature> = Vec::with_capacity(sigs.len());
+    for sig in std::mem::take(sigs) {
+        if let Some(existing) = dedup.iter_mut().find(|e| same_signed_content(e, &sig)) {
+            merge_unhashed(existing, &sig, ctx);
+        } else {
+            dedup.push(sig);
+        }
+    }
+    *sigs = dedup;
+}
+
+/// Canonicalize `details` in place: deduplicate key-level signatures, fold
+/// duplicate UID and User Attribute packets, and deduplicate within-component
+/// duplicate signatures (uncapped, matching `rpgpie::util::canonicalize`).
+fn canonicalize_details(details: &mut SignedKeyDetails, primary: &PublicKey) {
+    dedup_key_signatures(&mut details.direct_signatures, primary);
+    dedup_key_signatures(&mut details.revocation_signatures, primary);
+
     let mut dedup_users: Vec<SignedUser> = Vec::with_capacity(details.users.len());
     for user in std::mem::take(&mut details.users) {
         if let Some(existing) = dedup_users.iter_mut().find(|u| u.id.id() == user.id.id()) {
-            merge_signatures_with_context(
-                &mut existing.signatures,
-                user.signatures,
-                UnhashedMergeContext::ThirdParty,
-            );
+            existing.signatures.extend(user.signatures);
         } else {
             dedup_users.push(user);
         }
+    }
+    for user in &mut dedup_users {
+        dedup_component_signatures(&mut user.signatures, primary, Tag::UserId, &user.id);
     }
     details.users = dedup_users;
 
@@ -735,34 +978,39 @@ fn canonicalize_details(details: &mut SignedKeyDetails) {
         Vec::with_capacity(details.user_attributes.len());
     for attr in std::mem::take(&mut details.user_attributes) {
         if let Some(existing) = dedup_attrs.iter_mut().find(|a| a.attr == attr.attr) {
-            merge_signatures_with_context(
-                &mut existing.signatures,
-                attr.signatures,
-                UnhashedMergeContext::ThirdParty,
-            );
+            existing.signatures.extend(attr.signatures);
         } else {
             dedup_attrs.push(attr);
         }
     }
+    for attr in &mut dedup_attrs {
+        dedup_component_signatures(
+            &mut attr.signatures,
+            primary,
+            Tag::UserAttribute,
+            &attr.attr,
+        );
+    }
     details.user_attributes = dedup_attrs;
 }
 
+/// Canonicalize already-stored `public_subkeys`: fold duplicate entries by
+/// fingerprint and deduplicate within-subkey duplicate signatures without
+/// enforcing the incoming binding cap.
 fn canonicalize_public_subkeys(public_subkeys: &mut Vec<SignedPublicSubKey>, primary: &PublicKey) {
     let mut dedup: Vec<SignedPublicSubKey> = Vec::with_capacity(public_subkeys.len());
     for sk in std::mem::take(public_subkeys) {
         let fp = sk.fingerprint();
         if let Some(existing) = dedup.iter_mut().find(|e| e.fingerprint() == fp) {
             if key_material_matches(&existing.key, &sk.key) {
-                merge_subkey_signatures(
-                    &mut existing.signatures,
-                    sk.signatures,
-                    primary,
-                    &existing.key,
-                );
+                existing.signatures.extend(sk.signatures);
             }
         } else {
             dedup.push(sk);
         }
+    }
+    for sk in &mut dedup {
+        dedup_subkey_signatures(&mut sk.signatures, primary, &sk.key);
     }
     *public_subkeys = dedup;
 }
@@ -799,6 +1047,71 @@ std::thread_local! {
     static VERIFY_CERT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// True when `sig` carries at least one *unhashed* `IssuerFingerprint` or
+/// `IssuerKeyId` subpacket that does not match `primary`.
+///
+/// On V4 signatures with no hashed issuer subpacket (standard for older V4
+/// keys), an attacker can mutate an unhashed issuer subpacket on an otherwise
+/// valid self-signature or revocation. Because rPGP's `verify_key` and
+/// `verify_certification` run `match_identity()` across both hashed and
+/// unhashed subpackets, a mismatched unhashed issuer makes verification fail
+/// even when the cryptographic signature over the hashed payload is valid.
+fn has_non_matching_unhashed_issuer(sig: &Signature, primary: &PublicKey) -> bool {
+    let Some(config) = sig.config() else {
+        return false;
+    };
+    let primary_fp = primary.fingerprint();
+    let primary_kid = primary.legacy_key_id();
+    config.unhashed_subpackets.iter().any(|sp| match &sp.data {
+        SubpacketData::IssuerFingerprint(fp) => *fp != primary_fp,
+        SubpacketData::IssuerKeyId(kid) => *kid != primary_kid,
+        _ => false,
+    })
+}
+
+/// Remove any *unhashed* `IssuerFingerprint` or `IssuerKeyId` subpackets from
+/// `sig` that do not match `primary`. Hashed subpackets are never touched.
+fn strip_non_matching_unhashed_issuers(sig: &mut Signature, primary: &PublicKey) {
+    let primary_fp = primary.fingerprint();
+    let primary_kid = primary.legacy_key_id();
+    let remove_indices: Vec<usize> = sig
+        .config()
+        .map(|c| {
+            c.unhashed_subpackets
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, sp)| match &sp.data {
+                    SubpacketData::IssuerFingerprint(fp) if *fp != primary_fp => Some(idx),
+                    SubpacketData::IssuerKeyId(kid) if *kid != primary_kid => Some(idx),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    for idx in remove_indices.into_iter().rev() {
+        let _ = sig.unhashed_subpacket_remove(idx);
+    }
+}
+
+/// Verify a direct-key signature (0x1F) or key revocation (0x20) against
+/// `primary`, ignoring any tampered *unhashed* issuer subpackets.
+///
+/// Hashed issuer subpackets remain intact and the full cryptographic signature
+/// over the primary key and hashed area is still verified against `primary`.
+fn verify_key_self_sig(sig: &Signature, primary: &PublicKey) -> bool {
+    if !has_non_matching_unhashed_issuer(sig, primary) {
+        return sig.verify_key(primary).is_ok();
+    }
+    let mut cleaned = sig.clone();
+    strip_non_matching_unhashed_issuers(&mut cleaned, primary);
+    cleaned.verify_key(primary).is_ok()
+}
+
+/// Verify a User ID / User Attribute certification or revocation against
+/// `primary`, ignoring any tampered *unhashed* issuer subpackets so a forged
+/// unhashed `IssuerKeyId` on a V4 self-signature cannot hide a valid
+/// self-certification or revocation.
 fn verify_component_certification<C>(
     sig: &Signature,
     primary: &PublicKey,
@@ -810,7 +1123,14 @@ where
 {
     #[cfg(test)]
     VERIFY_CERT_CALLS.with(|c| c.set(c.get() + 1));
-    sig.verify_certification(primary, tag, component).is_ok()
+    if !has_non_matching_unhashed_issuer(sig, primary) {
+        return sig.verify_certification(primary, tag, component).is_ok();
+    }
+    let mut cleaned = sig.clone();
+    strip_non_matching_unhashed_issuers(&mut cleaned, primary);
+    cleaned
+        .verify_certification(primary, tag, component)
+        .is_ok()
 }
 
 /// Group incoming signatures sharing identical signed content so each distinct
@@ -944,7 +1264,12 @@ fn merge_into_existing_component<C>(
             let needs_merge = has_new_unhashed_subpackets(existing, &rep)
                 || extras
                     .iter()
-                    .any(|extra| has_new_unhashed_subpackets(existing, extra));
+                    .any(|extra| has_new_unhashed_subpackets(existing, extra))
+                || (has_non_matching_unhashed_issuer(existing, primary)
+                    && (!has_non_matching_unhashed_issuer(&rep, primary)
+                        || extras
+                            .iter()
+                            .any(|extra| !has_non_matching_unhashed_issuer(extra, primary))));
             if needs_merge {
                 let ctx = if verify_component_certification(existing, primary, tag, component) {
                     UnhashedMergeContext::PrimarySelf(primary)
@@ -1036,8 +1361,9 @@ fn merge_details(dst: &mut SignedKeyDetails, src: SignedKeyDetails, primary: &Pu
     let primary_ctx = UnhashedMergeContext::PrimarySelf(primary);
 
     // Direct-key signatures (0x1F): deduplicate incoming packets before
-    // verifying, merge safe unhashed metadata on already-present matches, and
-    // admit only verified self-signatures up to the cap.
+    // verifying, merge safe unhashed metadata (and repair bogus unhashed
+    // issuers) on already-present matches, and admit only verified
+    // self-signatures up to the cap.
     let mut direct_count = dst.direct_signatures.len();
     for (mut rep, extras) in group_by_signed_content(src.direct_signatures) {
         if rep.typ() != Some(SignatureType::Key) {
@@ -1048,7 +1374,9 @@ fn merge_details(dst: &mut SignedKeyDetails, src: SignedKeyDetails, primary: &Pu
             .iter_mut()
             .find(|s| same_signed_content(s, &rep))
         {
-            if has_new_unhashed_subpackets(existing, &rep) {
+            let needs_repair = has_non_matching_unhashed_issuer(existing, primary)
+                && verify_key_self_sig(existing, primary);
+            if needs_repair || has_new_unhashed_subpackets(existing, &rep) {
                 merge_unhashed(existing, &rep, primary_ctx);
             }
             for extra in extras {
@@ -1057,7 +1385,7 @@ fn merge_details(dst: &mut SignedKeyDetails, src: SignedKeyDetails, primary: &Pu
                 }
             }
         } else if direct_count < MAX_SELF_SIGNATURES_PER_COMPONENT
-            && rep.verify_key(primary).is_ok()
+            && verify_key_self_sig(&rep, primary)
         {
             sanitize_incoming_unhashed(&mut rep, primary_ctx);
             for extra in extras {
@@ -1069,7 +1397,8 @@ fn merge_details(dst: &mut SignedKeyDetails, src: SignedKeyDetails, primary: &Pu
     }
 
     // Primary-key revocations (0x20): deduplicate incoming packets, admit only
-    // verified self-revocations, uncapped so valid revocations are never dropped.
+    // verified self-revocations (resilient to tampered V4 unhashed issuers),
+    // uncapped so valid revocations are never dropped.
     for (mut rep, extras) in group_by_signed_content(src.revocation_signatures) {
         if rep.typ() != Some(SignatureType::KeyRevocation) {
             continue;
@@ -1079,7 +1408,9 @@ fn merge_details(dst: &mut SignedKeyDetails, src: SignedKeyDetails, primary: &Pu
             .iter_mut()
             .find(|s| same_signed_content(s, &rep))
         {
-            if has_new_unhashed_subpackets(existing, &rep) {
+            let needs_repair = has_non_matching_unhashed_issuer(existing, primary)
+                && verify_key_self_sig(existing, primary);
+            if needs_repair || has_new_unhashed_subpackets(existing, &rep) {
                 merge_unhashed(existing, &rep, primary_ctx);
             }
             for extra in extras {
@@ -1087,7 +1418,7 @@ fn merge_details(dst: &mut SignedKeyDetails, src: SignedKeyDetails, primary: &Pu
                     merge_unhashed(existing, &extra, primary_ctx);
                 }
             }
-        } else if rep.verify_key(primary).is_ok() {
+        } else if verify_key_self_sig(&rep, primary) {
             sanitize_incoming_unhashed(&mut rep, primary_ctx);
             for extra in extras {
                 merge_unhashed(&mut rep, &extra, primary_ctx);
@@ -1243,12 +1574,21 @@ fn strip_invalid_unhashed_embedded_sigs(
     }
 }
 
-/// Sanitize and filter incoming subkey signatures against `primary`.
+/// Group incoming subkey signatures by identical signed content, sanitize and
+/// combine safe unhashed subpackets across duplicates, and filter against
+/// `primary`.
+///
+/// Grouping before checking `subkey_binding_has_valid_backsig` ensures that:
+/// - Each distinct signed payload is cryptographically verified at most once.
+/// - If one incoming copy of a signing-subkey binding carries optional
+///   metadata and another duplicate copy carries the valid unhashed
+///   back-signature, both are combined before back-signature enforcement.
 ///
 /// Keeps only:
-/// - `SubkeyBinding` (0x18) signatures that pass `binding_hash_allowed`,
-///   cryptographically verify against `primary`, and (if the signing flag is
-///   set) carry a verified primary-key binding back-signature (0x19).
+/// - `SubkeyBinding` (0x18) signatures that pass `binding_hash_allowed`
+///   (RFC 9980 §7.2), cryptographically verify against `primary`, and (if the
+///   signing flag is set) carry a verified primary-key binding back-signature
+///   (0x19).
 /// - `SubkeyRevocation` (0x28) signatures that cryptographically verify
 ///   against `primary`.
 fn filter_verified_subkey_signatures(
@@ -1256,24 +1596,31 @@ fn filter_verified_subkey_signatures(
     subkey_pub: &PublicSubkey,
     signatures: Vec<Signature>,
 ) -> Vec<Signature> {
+    let ctx = UnhashedMergeContext::Subkey {
+        primary,
+        subkey: subkey_pub,
+    };
     let mut verified = Vec::new();
-    for mut sig in signatures {
-        match sig.typ() {
+    for (mut rep, extras) in group_by_signed_content(signatures) {
+        match rep.typ() {
             Some(SignatureType::SubkeyBinding) => {
-                if !binding_hash_allowed(&sig, subkey_pub) {
+                if !binding_hash_allowed(&rep, subkey_pub) {
                     log::warn!(
                         "dropping subkey {} binding with disallowed hash {:?}",
                         fingerprint_to_hex(subkey_pub),
-                        sig.hash_alg()
+                        rep.hash_alg()
                     );
                     continue;
                 }
-                if sig.verify_subkey_binding(primary, subkey_pub).is_err() {
+                if rep.verify_subkey_binding(primary, subkey_pub).is_err() {
                     continue;
                 }
-                strip_invalid_unhashed_embedded_sigs(&mut sig, primary, subkey_pub);
-                if sig.key_flags().sign()
-                    && !subkey_binding_has_valid_backsig(primary, subkey_pub, &sig)
+                sanitize_incoming_unhashed(&mut rep, ctx);
+                for extra in extras {
+                    merge_unhashed(&mut rep, &extra, ctx);
+                }
+                if rep.key_flags().sign()
+                    && !subkey_binding_has_valid_backsig(primary, subkey_pub, &rep)
                 {
                     log::warn!(
                         "dropping signing subkey {} binding without valid back-signature",
@@ -1281,12 +1628,16 @@ fn filter_verified_subkey_signatures(
                     );
                     continue;
                 }
-                verified.push(sig);
+                verified.push(rep);
             }
             Some(SignatureType::SubkeyRevocation)
-                if sig.verify_subkey_binding(primary, subkey_pub).is_ok() =>
+                if rep.verify_subkey_binding(primary, subkey_pub).is_ok() =>
             {
-                verified.push(sig);
+                sanitize_incoming_unhashed(&mut rep, ctx);
+                for extra in extras {
+                    merge_unhashed(&mut rep, &extra, ctx);
+                }
+                verified.push(rep);
             }
             _ => {}
         }
@@ -1294,15 +1645,17 @@ fn filter_verified_subkey_signatures(
     verified
 }
 
-/// Merge `src` public subkeys into `dst`: match by fingerprint, verify
-/// incoming signatures, merge signatures on matches, and append new subkeys
-/// only when they carry a verified `SubkeyBinding` (and respect version
-/// parity and caps).
+/// Merge `src` public subkeys into `dst`: first collapse duplicate incoming
+/// subkey packets by fingerprint (so split revocation + binding packets are
+/// evaluated together), verify incoming signatures once per distinct signed
+/// payload, merge signatures on matches, and append new subkeys only when they
+/// carry a verified `SubkeyBinding` (respecting version parity and caps).
 fn merge_public_subkeys(
     dst: &mut Vec<SignedPublicSubKey>,
     src: Vec<SignedPublicSubKey>,
     primary: &PublicKey,
 ) {
+    let mut grouped_src: Vec<SignedPublicSubKey> = Vec::new();
     for sk_update in src {
         if sk_update.key.version() != primary.version() {
             log::warn!(
@@ -1312,6 +1665,22 @@ fn merge_public_subkeys(
             );
             continue;
         }
+        let upd_fp = sk_update.fingerprint();
+        if let Some(existing) = grouped_src.iter_mut().find(|sk| sk.fingerprint() == upd_fp) {
+            if !key_material_matches(&existing.key, &sk_update.key) {
+                log::warn!(
+                    "dropping public subkey update {} with mismatched public parameters",
+                    hex::encode_upper(upd_fp.as_bytes())
+                );
+                continue;
+            }
+            existing.signatures.extend(sk_update.signatures);
+        } else {
+            grouped_src.push(sk_update);
+        }
+    }
+
+    for sk_update in grouped_src {
         let upd_fp = sk_update.fingerprint();
         let verified_sigs =
             filter_verified_subkey_signatures(primary, &sk_update.key, sk_update.signatures);
@@ -1587,26 +1956,65 @@ fn sanitize_incoming_unhashed(sig: &mut Signature, ctx: UnhashedMergeContext<'_>
     }
 }
 
-/// Merge safe, allowlisted unhashed subpackets from `source` into `target`
-/// using append-only insertion (`unhashed_subpacket_push`).
-///
-/// Security properties:
-/// - Never inserts at attacker-chosen indices (prevents shadowing earlier
-///   subpackets and avoids silent `Index > len` insertion failures).
-/// - Admits `EmbeddedSignature` only on `SubkeyBinding` signatures after
-///   cryptographically verifying `verify_primary_key_binding`, and strips any
-///   invalid unhashed `EmbeddedSignature` already on `target`.
-/// - Prevents spoofing additional `IssuerFingerprint` / `IssuerKeyId`
-///   subpackets onto signatures that already declare an issuer, and requires
-///   self-signature issuer subpackets to match `primary`.
-/// - Rejects security-critical subpackets (e.g. `KeyFlags`, `KeyExpirationTime`,
-///   `SignatureCreationTime`, `IsPrimary`, `RevocationKey`) from being injected
-///   into the unhashed area.
-/// - Enforces per-signature count and per-subpacket byte caps.
-fn merge_unhashed(target: &mut Signature, source: &Signature, ctx: UnhashedMergeContext<'_>) {
-    let mut to_push = Vec::new();
-    let mut strip_bad_embedded = false;
+/// True when an unhashed subpacket is essential to signature verification or
+/// issuer identification (`EmbeddedSignature`, `IssuerFingerprint`,
+/// `IssuerKeyId`) and therefore must not be evicted to make room for optional
+/// metadata.
+fn is_essential_unhashed_subpacket(sp: &pgp::packet::Subpacket) -> bool {
+    matches!(
+        sp.data,
+        SubpacketData::EmbeddedSignature(_)
+            | SubpacketData::IssuerFingerprint(_)
+            | SubpacketData::IssuerKeyId(_)
+    )
+}
 
+/// Merge safe, allowlisted unhashed subpackets from `source` into `target`
+/// using two-pass priority and append-only insertion (`unhashed_subpacket_push`).
+///
+/// Security and correctness properties:
+/// - Never inserts at attacker-chosen indices (prevents shadowing earlier
+///   subpackets and avoids silent `Index > len` insertion failures that exist
+///   in positional `unhashed_subpacket_insert`).
+/// - Strips any invalid unhashed `EmbeddedSignature` on `SubkeyBinding` and
+///   any non-matching unhashed `IssuerFingerprint` / `IssuerKeyId` on verified
+///   primary self-signatures/subkey signatures before merging, so a damaged
+///   stored copy can be repaired by a valid incoming copy.
+/// - **Pass 1 (essential subpackets):** admits verified `EmbeddedSignature`
+///   back-signatures on `SubkeyBinding` (exempt from the 16-KiB optional
+///   metadata size limit so large PQC back-signatures survive) and valid
+///   `IssuerFingerprint` / `IssuerKeyId` when absent from `target`. If
+///   `target`'s unhashed area is already at [`MAX_UNHASHED_SUBPACKETS_PER_SIG`],
+///   trailing non-essential subpackets on `target` are evicted so optional
+///   metadata can never block a required back-signature or valid issuer.
+/// - **Pass 2 (optional metadata):** admits allowlisted benign metadata
+///   (`PolicyURI`, `PreferredKeyServer`, `Notation`, `SignersUserID`, each
+///   `<= 16 KiB`) only while total unhashed subpackets remain below
+///   [`MAX_UNHASHED_SUBPACKETS_PER_SIG`].
+/// - Rejects security-critical subpackets (e.g. `KeyFlags`,
+///   `KeyExpirationTime`, `SignatureCreationTime`, `IsPrimary`,
+///   `RevocationKey`) from being injected into the unhashed area.
+fn merge_unhashed(target: &mut Signature, source: &Signature, ctx: UnhashedMergeContext<'_>) {
+    let target_is_binding = target.typ() == Some(SignatureType::SubkeyBinding);
+
+    // Repair damaged unhashed issuer or embedded back-signature subpackets on
+    // `target` before computing existing issuer presence or slot budget.
+    match ctx {
+        UnhashedMergeContext::PrimarySelf(primary) => {
+            strip_non_matching_unhashed_issuers(target, primary);
+        }
+        UnhashedMergeContext::Subkey { primary, subkey } => {
+            strip_non_matching_unhashed_issuers(target, primary);
+            if target_is_binding {
+                strip_invalid_unhashed_embedded_sigs(target, primary, subkey);
+            }
+        }
+        UnhashedMergeContext::ThirdParty => {}
+    }
+
+    // Pass 1: collect essential subpackets from `source` (verified
+    // back-signatures and valid missing issuer subpackets).
+    let mut essential_to_push = Vec::new();
     if let (Some(c1), Some(c2)) = (target.config(), source.config()) {
         let mut has_issuer_fp = c1
             .hashed_subpackets()
@@ -1617,87 +2025,117 @@ fn merge_unhashed(target: &mut Signature, source: &Signature, ctx: UnhashedMerge
             .chain(c1.unhashed_subpackets())
             .any(|sp| matches!(sp.data, SubpacketData::IssuerKeyId(_)));
 
+        for sub in &c2.unhashed_subpackets {
+            if c1.unhashed_subpackets.contains(sub) || essential_to_push.contains(sub) {
+                continue;
+            }
+            let is_essential = match &sub.data {
+                SubpacketData::EmbeddedSignature(backsig) => match ctx {
+                    UnhashedMergeContext::Subkey { primary, subkey } if target_is_binding => {
+                        backsig.verify_primary_key_binding(subkey, primary).is_ok()
+                    }
+                    _ => false,
+                },
+                SubpacketData::IssuerFingerprint(fp)
+                    if !has_issuer_fp && sub.write_len() <= MAX_UNHASHED_SUBPACKET_BYTES =>
+                {
+                    let ok = match ctx {
+                        UnhashedMergeContext::PrimarySelf(primary)
+                        | UnhashedMergeContext::Subkey { primary, .. } => {
+                            *fp == primary.fingerprint()
+                        }
+                        UnhashedMergeContext::ThirdParty => true,
+                    };
+                    if ok {
+                        has_issuer_fp = true;
+                    }
+                    ok
+                }
+                SubpacketData::IssuerKeyId(kid)
+                    if !has_issuer_kid && sub.write_len() <= MAX_UNHASHED_SUBPACKET_BYTES =>
+                {
+                    let ok = match ctx {
+                        UnhashedMergeContext::PrimarySelf(primary)
+                        | UnhashedMergeContext::Subkey { primary, .. } => {
+                            *kid == primary.legacy_key_id()
+                        }
+                        UnhashedMergeContext::ThirdParty => true,
+                    };
+                    if ok {
+                        has_issuer_kid = true;
+                    }
+                    ok
+                }
+                _ => false,
+            };
+
+            if is_essential {
+                essential_to_push.push(sub.clone());
+            }
+        }
+    }
+
+    for sp in essential_to_push {
+        // Evict trailing non-essential unhashed subpackets on `target` if the
+        // unhashed area is already full, so essential back-signatures or valid
+        // issuers always fit within `MAX_UNHASHED_SUBPACKETS_PER_SIG`.
+        while target
+            .config()
+            .map(|c| c.unhashed_subpackets.len())
+            .unwrap_or(0)
+            >= MAX_UNHASHED_SUBPACKETS_PER_SIG
+        {
+            let evict_idx = target.config().and_then(|c| {
+                c.unhashed_subpackets
+                    .iter()
+                    .rposition(|existing_sp| !is_essential_unhashed_subpacket(existing_sp))
+            });
+            match evict_idx {
+                Some(idx) => {
+                    let _ = target.unhashed_subpacket_remove(idx);
+                }
+                None => break,
+            }
+        }
+        if target
+            .config()
+            .map(|c| c.unhashed_subpackets.len())
+            .unwrap_or(0)
+            < MAX_UNHASHED_SUBPACKETS_PER_SIG
+        {
+            let _ = target.unhashed_subpacket_push(sp);
+        }
+    }
+
+    // Pass 2: append optional allowlisted metadata up to the remaining budget.
+    let mut optional_to_push = Vec::new();
+    if let (Some(c1), Some(c2)) = (target.config(), source.config()) {
         let mut planned_count = c1.unhashed_subpackets.len();
-        let target_is_binding = target.typ() == Some(SignatureType::SubkeyBinding);
 
         for sub in &c2.unhashed_subpackets {
             if planned_count >= MAX_UNHASHED_SUBPACKETS_PER_SIG {
                 break;
             }
-            if c1.unhashed_subpackets.contains(sub) || to_push.contains(sub) {
+            if c1.unhashed_subpackets.contains(sub)
+                || optional_to_push.contains(sub)
+                || sub.write_len() > MAX_UNHASHED_SUBPACKET_BYTES
+            {
                 continue;
             }
-            let is_embedded = matches!(sub.data, SubpacketData::EmbeddedSignature(_));
-            if !is_embedded && sub.write_len() > MAX_UNHASHED_SUBPACKET_BYTES {
-                continue;
-            }
-
-            let allowed = match &sub.data {
-                SubpacketData::EmbeddedSignature(backsig) => match ctx {
-                    UnhashedMergeContext::Subkey { primary, subkey } if target_is_binding => {
-                        let ok = backsig.verify_primary_key_binding(subkey, primary).is_ok();
-                        if ok {
-                            strip_bad_embedded = true;
-                        }
-                        ok
-                    }
-                    _ => false,
-                },
-                SubpacketData::IssuerFingerprint(fp) => {
-                    if has_issuer_fp {
-                        false
-                    } else {
-                        let ok = match ctx {
-                            UnhashedMergeContext::PrimarySelf(primary)
-                            | UnhashedMergeContext::Subkey { primary, .. } => {
-                                *fp == primary.fingerprint()
-                            }
-                            UnhashedMergeContext::ThirdParty => true,
-                        };
-                        if ok {
-                            has_issuer_fp = true;
-                        }
-                        ok
-                    }
-                }
-                SubpacketData::IssuerKeyId(kid) => {
-                    if has_issuer_kid {
-                        false
-                    } else {
-                        let ok = match ctx {
-                            UnhashedMergeContext::PrimarySelf(primary)
-                            | UnhashedMergeContext::Subkey { primary, .. } => {
-                                *kid == primary.legacy_key_id()
-                            }
-                            UnhashedMergeContext::ThirdParty => true,
-                        };
-                        if ok {
-                            has_issuer_kid = true;
-                        }
-                        ok
-                    }
-                }
+            if matches!(
+                sub.data,
                 SubpacketData::PolicyURI(_)
-                | SubpacketData::PreferredKeyServer(_)
-                | SubpacketData::Notation(_)
-                | SubpacketData::SignersUserID(_) => true,
-                _ => false,
-            };
-
-            if allowed {
-                to_push.push(sub.clone());
+                    | SubpacketData::PreferredKeyServer(_)
+                    | SubpacketData::Notation(_)
+                    | SubpacketData::SignersUserID(_)
+            ) {
+                optional_to_push.push(sub.clone());
                 planned_count += 1;
             }
         }
     }
 
-    if strip_bad_embedded {
-        if let UnhashedMergeContext::Subkey { primary, subkey } = ctx {
-            strip_invalid_unhashed_embedded_sigs(target, primary, subkey);
-        }
-    }
-
-    for sp in to_push {
+    for sp in optional_to_push {
         let _ = target.unhashed_subpacket_push(sp);
     }
 }
@@ -1819,6 +2257,22 @@ mod tests {
         assert!(
             add_calls <= 62,
             "expected at most 1 new verification + 1 existing-count pass (<= 62), got {add_calls}"
+        );
+    }
+
+    #[test]
+    fn merge_public_key_ignores_mismatched_primary_key() {
+        let alice = crate::create_key_simple("", &["alice@example.org"]).unwrap();
+        let bob = crate::create_key_simple("", &["bob@example.org"]).unwrap();
+
+        let alice_pub = crate::internal::parse_public_key(alice.public_key.as_bytes()).unwrap();
+        let bob_pub = crate::internal::parse_public_key(bob.public_key.as_bytes()).unwrap();
+
+        let mut merged = alice_pub.clone();
+        merge_public_key(&mut merged, bob_pub);
+        assert_eq!(
+            merged, alice_pub,
+            "merge_public_key must ignore an update with a different primary key"
         );
     }
 }
