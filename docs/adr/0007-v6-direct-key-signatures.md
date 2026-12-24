@@ -35,7 +35,8 @@ permissions, in that order.
 Card primary renewal uses the same live verified direct-key template and
 whole-second wait. It rejects a V6 certificate without a verified direct-key
 self-signature before contacting the card, since renewing user ID certificates
-cannot establish V6 primary expiry.
+cannot establish V6 primary expiry. The renewed certificate retains every
+published direct-key signature, including historical and future-dated entries.
 
 Require a verified direct-key signature for V6 software message operations,
 including operations using a subkey. Keep parsing available for inspection.

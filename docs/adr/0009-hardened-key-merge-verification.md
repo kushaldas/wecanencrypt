@@ -207,9 +207,10 @@ Incoming components and signatures are bounded to prevent certificate
 flooding:
 
 For duplicate UID and subkey signatures, the merge builds one membership
-index for each stored unhashed area and filters repeated extras before
-mutation. An oversized stored signature therefore does not trigger a new
-index build for every duplicate copy in an update.
+index for each stored unhashed area and batches metadata from every copy
+into one sanitized merge. An oversized stored signature therefore does not
+trigger a new index build for every duplicate copy, including copies with
+disallowed unhashed metadata.
 
 - Max UIDs per key: `256`
 - Max User Attributes per key: `64` (grouped in O(N) via serialized-content

@@ -2532,18 +2532,6 @@ fn merge_into_existing_component<C>(
                         .any(|extra| unhashed_subpackets_differ(existing, extra)))
                     && has_conflicting_third_party_unhashed_issuer(existing, primary));
             if needs_merge {
-                // Decide which extras can add information using the one
-                // membership index built for this stored signature. Repeated
-                // copies of already-present metadata must not each rebuild
-                // an index over an oversized stored unhashed area.
-                let extras_to_merge: Vec<_> = extras
-                    .into_iter()
-                    .filter(|extra| {
-                        has_new(extra)
-                            || (has_non_matching_unhashed_issuer(existing, primary)
-                                && !has_non_matching_unhashed_issuer(extra, primary))
-                    })
-                    .collect();
                 let existing = &mut target[pos];
                 // Revocation repairs remain independent of the non-revocation
                 // budget; non-revocation classification is bounded by `budget`.
@@ -2569,10 +2557,12 @@ fn merge_into_existing_component<C>(
                     None
                 };
                 if let Some(ctx) = ctx {
-                    merge_unhashed(existing, &rep, ctx, budget);
-                    for extra in extras_to_merge {
-                        merge_unhashed(existing, &extra, ctx, budget);
-                    }
+                    merge_unhashed_sources(
+                        existing,
+                        std::iter::once(&rep).chain(extras.iter()),
+                        ctx,
+                        budget,
+                    );
                 }
             }
         } else {
@@ -3352,13 +3342,13 @@ fn merge_into_existing_subkey(
                     && (unhashed_subpackets_differ(existing, &rep)
                         || has_multiple_unhashed_embedded_sigs(existing)));
             if needs_merge {
-                let extras_to_merge: Vec<_> =
-                    extras.into_iter().filter(|extra| has_new(extra)).collect();
                 let existing = &mut target[pos];
-                merge_unhashed(existing, &rep, ctx, budget);
-                for extra in extras_to_merge {
-                    merge_unhashed(existing, &extra, ctx, budget);
-                }
+                merge_unhashed_sources(
+                    existing,
+                    std::iter::once(&rep).chain(extras.iter()),
+                    ctx,
+                    budget,
+                );
             }
         } else {
             unseen_groups.push((rep, extras));
@@ -4004,6 +3994,22 @@ fn merge_unhashed(
     ctx: UnhashedMergeContext<'_>,
     budget: &mut MergeVerifyBudget,
 ) {
+    merge_unhashed_sources(target, std::iter::once(source), ctx, budget);
+}
+
+/// Merge every duplicate's metadata in one pass so unadmittable extras cannot
+/// rebuild indexes over an oversized stored signature one copy at a time.
+fn merge_unhashed_sources<'a>(
+    target: &mut Signature,
+    sources: impl Iterator<Item = &'a Signature>,
+    ctx: UnhashedMergeContext<'_>,
+    budget: &mut MergeVerifyBudget,
+) {
+    let source_subpackets: Vec<&Subpacket> = sources
+        .filter_map(Signature::config)
+        .flat_map(|config| config.unhashed_subpackets.iter())
+        .collect();
+
     // Normalize non-fixed packet framing (e.g., old-format indeterminate length)
     // before mutating `target` so duplicate repair and cleanup never silently
     // fail on `rpgp`'s fixed-length requirement.
@@ -4035,7 +4041,7 @@ fn merge_unhashed(
     // Pass 1: collect essential subpackets from `source` (verified & sanitized
     // back-signatures and valid missing issuer subpackets).
     let mut essential_to_push: Vec<Subpacket> = Vec::new();
-    if let (Some(c1), Some(c2)) = (target.config(), source.config()) {
+    if let Some(c1) = target.config() {
         let hashed_issuer_fps: Vec<pgp::types::Fingerprint> = c1
             .hashed_subpackets()
             .filter_map(|sp| match &sp.data {
@@ -4104,7 +4110,7 @@ fn merge_unhashed(
 
         let existing_unhashed = SubpacketSet::from_slice(&c1.unhashed_subpackets);
 
-        for sub in &c2.unhashed_subpackets {
+        for &sub in &source_subpackets {
             if planned_essential_count >= MAX_UNHASHED_SUBPACKETS_PER_SIG {
                 break;
             }
@@ -4304,12 +4310,12 @@ fn merge_unhashed(
     // Pass 2: append optional allowlisted metadata up to both the remaining
     // count cap and the remaining version-specific cumulative byte budget.
     let mut optional_to_push = Vec::new();
-    if let (Some(c1), Some(c2)) = (target.config(), source.config()) {
+    if let Some(c1) = target.config() {
         let existing_unhashed = SubpacketSet::from_slice(&c1.unhashed_subpackets);
         let mut planned_count = c1.unhashed_subpackets.len();
         let mut planned_bytes = c1.unhashed_subpackets.write_len();
 
-        for sub in &c2.unhashed_subpackets {
+        for &sub in &source_subpackets {
             if planned_count >= MAX_UNHASHED_SUBPACKETS_PER_SIG {
                 break;
             }
@@ -4360,7 +4366,7 @@ mod tests {
                 )
                 .unwrap();
         }
-        let mut duplicate = original;
+        let mut duplicate = original.clone();
         duplicate.unhashed_subpacket_push(policy).unwrap();
         let mut target = vec![stored.clone()];
         let mut budget = MergeVerifyBudget::new();
@@ -4373,7 +4379,62 @@ mod tests {
             &key.details.users[0].id,
             &mut budget,
         );
+        assert_eq!(target, vec![stored.clone()]);
+        assert!(SUBPACKET_INDEX_BUILDS.with(|c| c.get()) <= 3);
+
+        // A new but forbidden unhashed KeyFlags subpacket must not make each
+        // duplicate rebuild indexes over the oversized stored signature.
+        let mut forbidden = original;
+        forbidden
+            .unhashed_subpacket_push(
+                Subpacket::regular(SubpacketData::KeyFlags(pgp::packet::KeyFlags::default()))
+                    .unwrap(),
+            )
+            .unwrap();
+        let mut target = vec![stored.clone()];
+        SUBPACKET_INDEX_BUILDS.with(|c| c.set(0));
+        merge_into_existing_component(
+            &mut target,
+            vec![forbidden; 256],
+            &key.primary_key,
+            Tag::UserId,
+            &key.details.users[0].id,
+            &mut budget,
+        );
         assert_eq!(target, vec![stored]);
+        assert!(SUBPACKET_INDEX_BUILDS.with(|c| c.get()) <= 3);
+
+        let subkey = key
+            .public_subkeys
+            .iter()
+            .find(|sk| sk.signatures.iter().any(|sig| !sig.key_flags().sign()))
+            .unwrap();
+        let original_binding = subkey.signatures[0].clone();
+        let mut stored_binding = original_binding.clone();
+        for i in 0..128 {
+            stored_binding
+                .unhashed_subpacket_push(
+                    Subpacket::regular(SubpacketData::PolicyURI(format!("stored/{i}"))).unwrap(),
+                )
+                .unwrap();
+        }
+        let mut forbidden_binding = original_binding;
+        forbidden_binding
+            .unhashed_subpacket_push(
+                Subpacket::regular(SubpacketData::KeyFlags(pgp::packet::KeyFlags::default()))
+                    .unwrap(),
+            )
+            .unwrap();
+        let mut target = vec![stored_binding.clone()];
+        SUBPACKET_INDEX_BUILDS.with(|c| c.set(0));
+        assert!(!merge_into_existing_subkey(
+            &mut target,
+            vec![forbidden_binding; 256],
+            &key.primary_key,
+            &subkey.key,
+            &mut budget,
+        ));
+        assert_eq!(target, vec![stored_binding]);
         assert!(SUBPACKET_INDEX_BUILDS.with(|c| c.get()) <= 3);
     }
 

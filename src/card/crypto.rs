@@ -1317,6 +1317,18 @@ fn card_primary_renewal_template<'a>(
     Ok(template)
 }
 
+fn direct_signatures_with_renewal(
+    renewal: Option<Signature>,
+    existing: &[Signature],
+) -> Vec<Signature> {
+    let mut signatures = Vec::with_capacity(existing.len() + usize::from(renewal.is_some()));
+    if let Some(signature) = renewal {
+        signatures.push(signature);
+    }
+    signatures.extend(existing.iter().cloned());
+    signatures
+}
+
 pub fn update_primary_expiry_on_card(
     certdata: &[u8],
     expirytime: u64,
@@ -1344,10 +1356,9 @@ pub fn update_primary_expiry_on_card(
 
     let password = pgp::types::Password::from(""); // Not used for card signing
 
-    // Update verified direct key signatures (sigclass 0x1f), preserving
-    // revocations and historical/unverified entries untouched.
-    let mut new_direct_signatures: Vec<pgp::packet::Signature> = Vec::new();
-    if let Some(existing_sig) = template {
+    // Add the renewal while preserving every published direct-key signature,
+    // including historical and future-dated self-signatures.
+    let renewal_direct_signature = if let Some(existing_sig) = template {
         let existing_config = existing_sig.config().ok_or_else(|| {
             Error::Crypto("Cannot read existing direct signature config".to_string())
         })?;
@@ -1365,13 +1376,14 @@ pub fn update_primary_expiry_on_card(
         let sig = config
             .sign_key(&card_signer, &password, &public_key.primary_key)
             .map_err(|e| Error::Crypto(e.to_string()))?;
-        new_direct_signatures.push(sig);
-    }
-    for existing_sig in &public_key.details.direct_signatures {
-        if existing_sig.typ() != Some(SignatureType::Key) {
-            new_direct_signatures.push(existing_sig.clone());
-        }
-    }
+        Some(sig)
+    } else {
+        None
+    };
+    let new_direct_signatures = direct_signatures_with_renewal(
+        renewal_direct_signature,
+        &public_key.details.direct_signatures,
+    );
 
     // Update the most recent cryptographically verified self-certification for
     // each user ID while preserving third-party certifications and revocations.
@@ -2260,6 +2272,9 @@ mod tests {
             )
             .unwrap();
         public.details.direct_signatures.push(future);
+        let history = public.details.direct_signatures.clone();
+        let renewed = direct_signatures_with_renewal(Some(live.clone()), &history);
+        assert_eq!(&renewed[1..], history);
         let mut at = now;
         let selected = card_primary_renewal_template(&public, &mut at)
             .unwrap()
