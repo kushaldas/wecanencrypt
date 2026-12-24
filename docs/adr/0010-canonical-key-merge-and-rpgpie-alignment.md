@@ -201,21 +201,40 @@ verifications.
    `PreferredKeyServer`, `Notation`, `SignersUserID`, each `<= 16 KiB`) only
    while `target.unhashed_subpackets.len() < 32`.
 
-#### 4. Unified Incoming Subkey Grouping
+#### 4. Unified Incoming Subkey Grouping & O(N) Indexed Verification Budgets
 
 Both `merge_public_subkeys` and `merge_secret_key` group incoming subkey
-packets by fingerprint before filtering signatures:
+packets by fingerprint in O(N) (`HashMap<Fingerprint, usize>`) before filtering
+signatures:
 
 - In `merge_secret_key`, incoming `public_subkeys` and `secret_subkeys` are
   merged into a single `GroupedIncomingSubkey` list per fingerprint, preferring
   usable secret key material over GNU dummy stubs and rejecting public-parameter
   mismatches.
-- `filter_verified_subkey_signatures` groups incoming signatures by
-  `same_signed_content`, sanitizes and merges unhashed subpackets across
-  duplicates, and only then enforces `subkey_binding_has_valid_backsig`.
+- Signature grouping (`group_by_signed_content`) and lookup against stored
+  signatures use `SignedContentIndex`, keyed by a SHA-256 digest of every
+  field compared by `same_signed_content` (confirmed with exact
+  `same_signed_content` equality on bucket hits). This eliminates quadratic
+  `O(N^2)` signature-comparison amplification across all components.
+- For already-existing subkeys (`merge_into_existing_subkey`), incoming groups
+  matching a stored signature skip outer `verify_subkey_binding` calls (0 outer
+  verifications on unchanged repeats) while still merging safe unhashed
+  metadata and cryptographically verifying any incoming `EmbeddedSignature`
+  back-signatures.
+- For genuinely unseen incoming non-revocation signatures (direct-key
+  signatures, UID/User Attribute certifications, and subkey bindings),
+  verification attempts are bounded per component by
+  `MAX_NON_REVOCATION_VERIFY_ATTEMPTS_PER_COMPONENT` (1,024), and new
+  component count caps (`MAX_UIDS_PER_KEY`, `MAX_USER_ATTRIBUTES_PER_KEY`,
+  `MAX_SUBKEYS_PER_KEY`) are checked *before* verifying signatures on
+  unadmittable new components. Verified revocations (`KeyRevocation`,
+  `SubkeyRevocation`, `CertRevocation`) bypass both the admission caps and the
+  non-revocation verification budget.
 - As a result, a split update carrying a `SubkeyRevocation` on one subkey
   packet and a `SubkeyBinding` on another (or across `public_subkeys` and
-  `secret_subkeys`) retains both the binding and the revocation.
+  `secret_subkeys`) retains both the binding and the revocation, and flooding
+  thousands of distinct forged non-revocation signatures cannot cause quadratic
+  comparisons or unbounded public-key verification work.
 
 #### 5. Primary Key Guard in `merge_public_key`
 

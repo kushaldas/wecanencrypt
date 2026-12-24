@@ -1631,6 +1631,84 @@ fn canonicalization_deduplicates_within_component_signatures_and_repairs_duplica
     );
 }
 
+#[test]
+fn km5_forged_signature_flood_does_not_suppress_revocations_across_components() {
+    let alice = create_key_simple(PW, &["Alice <alice@example.org>"]).unwrap();
+    let alice_sec = parse_sec(&alice.secret_key);
+    let orig = alice_sec.to_public_key();
+    let primary = &alice_sec.primary_key;
+    let base_ts = Timestamp::now().as_secs();
+
+    let template_cert = orig.details.users[0].signatures[0].clone();
+    let template_binding = orig.public_subkeys[0].signatures[0].clone();
+
+    let make_forged_variant = |template: &Signature, i: u32| {
+        let mut cfg = template.config().unwrap().clone();
+        cfg.hashed_subpackets = vec![
+            Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::from_secs(
+                base_ts.saturating_sub(200 + i),
+            )))
+            .unwrap(),
+            Subpacket::regular(SubpacketData::IssuerFingerprint(primary.fingerprint())).unwrap(),
+        ];
+        let mut prefix = template.signed_hash_value().unwrap();
+        prefix[0] ^= (i & 0xff) as u8;
+        prefix[1] ^= ((i >> 8) & 0xff) as u8;
+        Signature::from_config(cfg, prefix, template.signature().unwrap().clone()).unwrap()
+    };
+
+    let mut flooded = orig.clone();
+    for i in 1..=2_000u32 {
+        flooded.details.users[0]
+            .signatures
+            .push(make_forged_variant(&template_cert, i));
+        flooded.public_subkeys[0]
+            .signatures
+            .push(make_forged_variant(&template_binding, i));
+    }
+
+    let key_rev = parse_sec(&revoke_key(&alice.secret_key, PW).unwrap())
+        .details
+        .revocation_signatures
+        .remove(0);
+    let uid_rev =
+        parse_sec(&revoke_uid(&alice.secret_key, "Alice <alice@example.org>", PW).unwrap())
+            .details
+            .users[0]
+            .signatures
+            .iter()
+            .find(|s| s.typ() == Some(SignatureType::CertRevocation))
+            .unwrap()
+            .clone();
+    let sub_rev = sign_subkey_revocation(primary, &orig.public_subkeys[0].key, PW);
+
+    flooded.details.revocation_signatures.push(key_rev);
+    flooded.details.users[0].signatures.push(uid_rev);
+    flooded.public_subkeys[0].signatures.push(sub_rev);
+
+    let merged =
+        parse_pub(&merge_keys(&orig.to_bytes().unwrap(), &flooded.to_bytes().unwrap()).unwrap());
+    assert_eq!(merged.details.revocation_signatures.len(), 1);
+    assert!(merged.details.users[0]
+        .signatures
+        .iter()
+        .any(|s| s.typ() == Some(SignatureType::CertRevocation)));
+    assert!(merged.public_subkeys[0]
+        .signatures
+        .iter()
+        .any(|s| s.typ() == Some(SignatureType::SubkeyRevocation)));
+    assert_eq!(
+        merged.details.users[0].signatures.len(),
+        orig.details.users[0].signatures.len() + 1,
+        "no forged UID certifications may be admitted"
+    );
+    assert_eq!(
+        merged.public_subkeys[0].signatures.len(),
+        orig.public_subkeys[0].signatures.len() + 1,
+        "no forged subkey bindings may be admitted"
+    );
+}
+
 #[cfg(feature = "pqc")]
 #[test]
 fn km4_pqc_binding_with_sha1_is_rejected_during_secret_merge() {
