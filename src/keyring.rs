@@ -300,7 +300,8 @@ fn has_usable_secret_material(params: &SecretParams) -> bool {
 ///    subkey already in `secret_subkeys` into the secret entry) and
 ///    deduplicates within-component duplicate signatures (matching
 ///    `rpgpie::util::canonicalize`) without dropping already-stored bindings
-///    past the incoming signature cap.
+///    past the incoming signature cap. Uses a separate verification budget so
+///    stored duplicates cannot consume the budget for incoming updates.
 /// 4. **Key details & V4 unhashed-issuer resilience:** Deduplicates incoming
 ///    components and signatures by full signed content (`same_signed_content`,
 ///    per ADR 0008) before verification. Verifies primary self-signatures and
@@ -423,26 +424,19 @@ pub fn merge_keys(key_data: &[u8], update_data: &[u8]) -> Result<Zeroizing<Vec<u
             merge_secret_key(&mut orig_sec, SecretMergeSource::Public(update_pub));
             secret_key_to_bytes(&orig_sec)
         }
-        (ParsedKey::Public(mut orig_pub), ParsedKey::Secret(update_sec)) => {
-            // Upgrade: keep `orig_pub`'s verified/existing components as the
-            // base and route ALL of `update_sec`'s details, public subkeys,
-            // and secret subkeys through `merge_secret_key_with_budget` so
-            // every incoming secret subkey undergoes full binding and
-            // back-signature verification (same trust boundary as secret +
-            // secret) under a single shared merge-wide verification budget.
-            let mut budget = MergeVerifyBudget::new();
-            canonicalize_public_key(&mut orig_pub, &mut budget);
+        (ParsedKey::Public(orig_pub), ParsedKey::Secret(update_sec)) => {
+            // Upgrade: keep `orig_pub`'s existing components as the base and
+            // route ALL of `update_sec`'s details, public subkeys, and secret
+            // subkeys through `merge_secret_key` (which canonicalizes `orig`
+            // under its own bounded budget and verifies all incoming data
+            // under a separate merge-wide budget, identical to secret + secret).
             let mut merged = SignedSecretKey::new(
                 update_sec.primary_key.clone(),
                 orig_pub.details,
                 orig_pub.public_subkeys,
                 Vec::new(),
             );
-            merge_secret_key_with_budget(
-                &mut merged,
-                SecretMergeSource::Secret(update_sec),
-                &mut budget,
-            );
+            merge_secret_key(&mut merged, SecretMergeSource::Secret(update_sec));
 
             // Do not flip a public certificate to secret if the incoming TSK
             // carried no usable secret material at all (e.g., stub-only or
@@ -510,8 +504,9 @@ pub(crate) fn merge_public_key(orig: &mut SignedPublicKey, update: SignedPublicK
         );
         return;
     }
+    let mut canonical_budget = MergeVerifyBudget::new();
+    canonicalize_public_key(orig, &mut canonical_budget);
     let mut budget = MergeVerifyBudget::new();
-    canonicalize_public_key(orig, &mut budget);
     let primary = orig.primary_key.clone();
     merge_details(&mut orig.details, update.details, &primary, &mut budget);
     merge_public_subkeys(
@@ -563,19 +558,13 @@ struct GroupedIncomingSubkey {
 ///    - admit as a new subkey only if at least one verified `SubkeyBinding`
 ///      survives filtering and the subkey count cap is not exceeded.
 fn merge_secret_key(orig: &mut SignedSecretKey, source: SecretMergeSource) {
+    // Give stored-data canonicalization its own bounded verification budget so
+    // duplicate signatures already present in `orig` can never starve incoming
+    // update verification, while remaining bounded against malformed stored keys.
+    let mut canonical_budget = MergeVerifyBudget::new();
+    canonicalize_secret_key(orig, &mut canonical_budget);
     let mut budget = MergeVerifyBudget::new();
-    merge_secret_key_with_budget(orig, source, &mut budget);
-}
-
-/// Core implementation of [`merge_secret_key`] sharing a caller-supplied
-/// [`MergeVerifyBudget`] (used directly by the `(Public, Secret)` upgrade path
-/// so canonicalization and merging stay under one merge-wide CPU ceiling).
-fn merge_secret_key_with_budget(
-    orig: &mut SignedSecretKey,
-    source: SecretMergeSource,
-    budget: &mut MergeVerifyBudget,
-) {
-    canonicalize_secret_key(orig, budget);
+    let budget = &mut budget;
     let primary_pub = orig.primary_key.public_key().clone();
 
     let (src_primary, src_details, src_pub_subkeys, src_sec_subkeys) = match source {
@@ -955,6 +944,9 @@ fn canonicalize_secret_key(key: &mut SignedSecretKey, budget: &mut MergeVerifyBu
 /// Deduplicate identical-signed-content signatures already present inside a
 /// key-level signature vector (`direct_signatures` or `revocation_signatures`)
 /// in O(N) time without applying incoming caps.
+///
+/// Caches each retained signature's self-signature classification so repeated
+/// duplicates of the same stored signature verify at most once.
 fn dedup_key_signatures(
     sigs: &mut Vec<Signature>,
     primary: &PublicKey,
@@ -962,6 +954,7 @@ fn dedup_key_signatures(
 ) {
     budget.begin_component();
     let mut dedup: Vec<Signature> = Vec::with_capacity(sigs.len());
+    let mut verified_self: Vec<Option<bool>> = Vec::with_capacity(sigs.len());
     let mut index = SignedContentIndex::with_capacity(sigs.len());
     for sig in std::mem::take(sigs) {
         let digest = signed_content_digest(&sig);
@@ -971,11 +964,20 @@ fn dedup_key_signatures(
                 || (has_non_matching_unhashed_issuer(existing, primary)
                     && !has_non_matching_unhashed_issuer(&sig, primary));
             if needs_merge {
-                let is_revocation = existing.typ() == Some(SignatureType::KeyRevocation);
-                let is_primary_self = if is_revocation {
-                    verify_key_self_sig(existing, primary)
-                } else {
-                    budget.try_consume_non_revocation() && verify_key_self_sig(existing, primary)
+                // Reuse any cached classification for this signed content;
+                // merging unhashed subpackets never alters cryptographic validity.
+                let is_primary_self = match verified_self[pos] {
+                    Some(v) => v,
+                    None => {
+                        let is_revocation = existing.typ() == Some(SignatureType::KeyRevocation);
+                        if is_revocation || budget.try_consume_non_revocation() {
+                            let ok = verify_key_self_sig(existing, primary);
+                            verified_self[pos] = Some(ok);
+                            ok
+                        } else {
+                            false
+                        }
+                    }
                 };
                 let ctx = if is_primary_self {
                     UnhashedMergeContext::PrimarySelf(primary)
@@ -987,6 +989,7 @@ fn dedup_key_signatures(
         } else {
             let pos = dedup.len();
             dedup.push(sig);
+            verified_self.push(None);
             index.insert_digest(digest, pos);
         }
     }
@@ -997,6 +1000,9 @@ fn dedup_key_signatures(
 /// UID or User Attribute signature vector in O(N) time without applying
 /// incoming caps and without running cryptographic verification when no
 /// duplicates exist.
+///
+/// Caches each retained signature's self-certification classification so
+/// repeated duplicates of the same stored signature verify at most once.
 fn dedup_component_signatures<C>(
     sigs: &mut Vec<Signature>,
     primary: &PublicKey,
@@ -1008,6 +1014,7 @@ fn dedup_component_signatures<C>(
 {
     budget.begin_component();
     let mut dedup: Vec<Signature> = Vec::with_capacity(sigs.len());
+    let mut verified_self: Vec<Option<bool>> = Vec::with_capacity(sigs.len());
     let mut index = SignedContentIndex::with_capacity(sigs.len());
     for sig in std::mem::take(sigs) {
         let digest = signed_content_digest(&sig);
@@ -1017,13 +1024,24 @@ fn dedup_component_signatures<C>(
                 || (has_non_matching_unhashed_issuer(existing, primary)
                     && !has_non_matching_unhashed_issuer(&sig, primary));
             if needs_merge {
-                let is_revocation = existing.typ() == Some(SignatureType::CertRevocation);
-                let is_primary_self = if is_revocation {
-                    verify_component_certification(existing, primary, tag, component)
-                } else {
-                    !has_hashed_non_primary_issuer(existing, primary)
-                        && budget.try_consume_non_revocation()
-                        && verify_component_certification(existing, primary, tag, component)
+                // Reuse any cached classification for this signed content;
+                // merging unhashed subpackets never alters cryptographic validity.
+                let is_primary_self = match verified_self[pos] {
+                    Some(v) => v,
+                    None => {
+                        let is_revocation = existing.typ() == Some(SignatureType::CertRevocation);
+                        if !is_revocation && has_hashed_non_primary_issuer(existing, primary) {
+                            verified_self[pos] = Some(false);
+                            false
+                        } else if is_revocation || budget.try_consume_non_revocation() {
+                            let ok =
+                                verify_component_certification(existing, primary, tag, component);
+                            verified_self[pos] = Some(ok);
+                            ok
+                        } else {
+                            false
+                        }
+                    }
                 };
                 let ctx = if is_primary_self {
                     UnhashedMergeContext::PrimarySelf(primary)
@@ -1035,6 +1053,7 @@ fn dedup_component_signatures<C>(
         } else {
             let pos = dedup.len();
             dedup.push(sig);
+            verified_self.push(None);
             index.insert_digest(digest, pos);
         }
     }
@@ -4296,6 +4315,143 @@ mod tests {
         assert_eq!(
             full_slot_calls, MAX_UNHASHED_SUBPACKETS_PER_SIG,
             "incoming forged back-signatures must not be verified when target already holds 32 essential subpackets, got {full_slot_calls}"
+        );
+    }
+
+    #[test]
+    fn stored_duplicate_signatures_cannot_exhaust_incoming_verification_budget() {
+        use pgp::types::Timestamp;
+
+        let generated = crate::create_key_simple(
+            "",
+            &[
+                "Alice <u0@example.org>",
+                "Alice <u1@example.org>",
+                "Alice <u2@example.org>",
+                "Alice <u3@example.org>",
+                "Alice <u4@example.org>",
+                "Alice <work@example.org>",
+            ],
+        )
+        .unwrap();
+        let secret = crate::internal::parse_secret_key(&generated.secret_key).unwrap();
+        let primary = &secret.primary_key;
+        let update_pub = secret.to_public_key();
+        let base_ts = Timestamp::now().as_secs();
+
+        // Part 1: Repeated duplicates of the SAME stored signature with distinct
+        // unhashed metadata must verify that stored signature at most once.
+        let mut orig_single = update_pub.clone();
+        orig_single.details.users.truncate(1);
+        let template_sig = orig_single.details.users[0].signatures[0].clone();
+        for i in 0..50u32 {
+            let mut dup = template_sig.clone();
+            dup.unhashed_subpacket_push(
+                Subpacket::regular(SubpacketData::PolicyURI(format!(
+                    "https://example.org/repeat/{i}"
+                )))
+                .unwrap(),
+            )
+            .unwrap();
+            orig_single.details.users[0].signatures.push(dup);
+        }
+        let mut empty_update = orig_single.clone();
+        empty_update.details.users.clear();
+        empty_update.public_subkeys.clear();
+
+        VERIFY_CERT_CALLS.with(|c| c.set(0));
+        merge_public_key(&mut orig_single, empty_update);
+        assert_eq!(
+            VERIFY_CERT_CALLS.with(|c| c.get()),
+            1,
+            "canonicalizing 50 duplicates of one stored signature must verify it at most once"
+        );
+
+        // Part 2: Populate 5 stored UIDs each with `MAX_NON_REVOCATION_VERIFY_ATTEMPTS_PER_COMPONENT`
+        // (1,024) *distinct* duplicated signature pairs (5,120 distinct pairs total,
+        // exceeding `MAX_NON_REVOCATION_VERIFY_ATTEMPTS_PER_MERGE` = 4,096).
+        // Canonicalization must stay bounded by its own `canonical_budget` (<= 4,096)
+        // AND leave a fresh incoming budget so the 6th UID (`Alice <work@example.org>`)
+        // in `update` is still verified and admitted on both public and secret merges.
+        let make_distinct_pair = |template: &Signature, salt: u32| {
+            let mut cfg = template.config().unwrap().clone();
+            cfg.hashed_subpackets = vec![
+                Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::from_secs(
+                    base_ts.saturating_sub(1_000 + salt),
+                )))
+                .unwrap(),
+                Subpacket::regular(SubpacketData::IssuerFingerprint(primary.fingerprint()))
+                    .unwrap(),
+            ];
+            let mut prefix = template.signed_hash_value().unwrap();
+            prefix[0] ^= (salt & 0xff) as u8;
+            prefix[1] ^= ((salt >> 8) & 0xff) as u8;
+            let first =
+                Signature::from_config(cfg, prefix, template.signature().unwrap().clone()).unwrap();
+            let mut second = first.clone();
+            second
+                .unhashed_subpacket_push(
+                    Subpacket::regular(SubpacketData::PolicyURI(format!(
+                        "https://example.org/stored/{salt}"
+                    )))
+                    .unwrap(),
+                )
+                .unwrap();
+            (first, second)
+        };
+
+        let mut orig_pub = update_pub.clone();
+        orig_pub.details.users.truncate(5);
+        for (uid_idx, user) in orig_pub.details.users.iter_mut().enumerate() {
+            let tmpl = user.signatures[0].clone();
+            for j in 0..MAX_NON_REVOCATION_VERIFY_ATTEMPTS_PER_COMPONENT as u32 {
+                let salt = (uid_idx as u32) * 2_000 + j + 1;
+                let (a, b) = make_distinct_pair(&tmpl, salt);
+                user.signatures.push(a);
+                user.signatures.push(b);
+            }
+        }
+
+        // Public + public merge
+        let mut orig_pub_clone = orig_pub.clone();
+        VERIFY_CERT_CALLS.with(|c| c.set(0));
+        merge_public_key(&mut orig_pub_clone, update_pub.clone());
+        let pub_calls = VERIFY_CERT_CALLS.with(|c| c.get());
+        assert!(
+            pub_calls <= MAX_NON_REVOCATION_VERIFY_ATTEMPTS_PER_MERGE + 1,
+            "stored canonicalization must remain bounded at {} (+1 incoming UID), got {pub_calls}",
+            MAX_NON_REVOCATION_VERIFY_ATTEMPTS_PER_MERGE
+        );
+        assert!(
+            orig_pub_clone
+                .details
+                .users
+                .iter()
+                .any(|user| user.id.id() == b"Alice <work@example.org>"),
+            "stored duplicates must not prevent admission of a verified incoming UID in merge_public_key"
+        );
+
+        // Secret + public merge
+        let mut orig_sec = secret.clone();
+        orig_sec.details = orig_pub.details;
+        VERIFY_CERT_CALLS.with(|c| c.set(0));
+        merge_secret_key(
+            &mut orig_sec,
+            SecretMergeSource::Public(Box::new(update_pub)),
+        );
+        let sec_calls = VERIFY_CERT_CALLS.with(|c| c.get());
+        assert!(
+            sec_calls <= MAX_NON_REVOCATION_VERIFY_ATTEMPTS_PER_MERGE + 1,
+            "secret-key canonicalization must remain bounded at {} (+1 incoming UID), got {sec_calls}",
+            MAX_NON_REVOCATION_VERIFY_ATTEMPTS_PER_MERGE
+        );
+        assert!(
+            orig_sec
+                .details
+                .users
+                .iter()
+                .any(|user| user.id.id() == b"Alice <work@example.org>"),
+            "stored duplicates must not prevent admission of a verified incoming UID in merge_secret_key"
         );
     }
 }

@@ -182,7 +182,10 @@ or `MAX_THIRD_PARTY_CERTS_PER_COMPONENT`. Already-stored bindings (even beyond
 512) are never dropped, while within-component duplicate signatures are unified
 just like `rpgpie::util::canonicalize`. When `orig` contains no duplicate
 signatures, `dedup_component_signatures` performs zero cryptographic
-verifications.
+verifications; when duplicates exist, each retained signature's self-signature
+classification is cached per signed content and canonicalization uses its own
+bounded `MergeVerifyBudget` separate from incoming update verification so
+stored duplicates can never starve admission of valid incoming components.
 
 #### 3. Two-Pass Priority, Inner Back-Signature Sanitization, and Cumulative Byte Limits in `merge_unhashed`
 
