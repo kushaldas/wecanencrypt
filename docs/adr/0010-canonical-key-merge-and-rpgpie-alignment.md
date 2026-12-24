@@ -196,10 +196,15 @@ for V4 signatures so `rpgp` V4 serialization never overflows its 16-bit length
 field; 512 KiB for V6):
 
 1. Clean invalid unhashed back-signatures (on `SubkeyBinding`, using the shared
-   back-signature cache/budget and leaving already-stored back-signatures
-   untouched if budget is exhausted), sanitize any bloated stored
-   back-signatures, and strip non-matching unhashed issuers (on `PrimarySelf` /
-   `Subkey`) from `target`.
+   back-signature cache/budget and leaving already-stored uncached
+   back-signatures untouched if budget is exhausted), sanitize any bloated
+   stored back-signatures, and strip non-matching unhashed issuers (on
+   `PrimarySelf` / `Subkey`) or conflicting third-party unhashed issuers from
+   `target` using O(N) tail-pop rebuilds (never quadratic interior vector
+   removals). When classification of an already-stored signature cannot run
+   because the non-revocation budget is exhausted, the stored signature is
+   preserved completely untouched rather than being misclassified as
+   `ThirdParty`.
 2. **Pass 1:** Collect essential subpackets from `source` (verified
    `EmbeddedSignature` on `SubkeyBinding`, deduplicated by `same_signed_content`
    with its own unauthenticated unhashed area sanitized and bounded so only raw

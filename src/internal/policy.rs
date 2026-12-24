@@ -114,26 +114,39 @@ pub(crate) fn subkey_binding_embedded_signatures(
 
 /// Return the first embedded primary-key binding back-signature (type 0x19)
 /// on `binding` (scanning both hashed and unhashed subpacket areas) that
-/// cryptographically verifies from `subkey_key` over `primary`.
+/// cryptographically verifies from `subkey_key` over `primary`, decrementing
+/// `remaining_attempts` before each cryptographic verification and failing
+/// closed (`None`) once the budget reaches zero.
 ///
 /// Unlike `rpgp`'s `Signature::embedded_signature()`, which returns only the
 /// first `EmbeddedSignature` subpacket regardless of validity, this helper
-/// inspects every entry so an invalid earlier `EmbeddedSignature` (including
-/// one inside the hashed subpacket area that unhashed sanitization cannot
-/// remove) cannot shadow a valid back-signature.
-pub(crate) fn verified_subkey_backsig<'a, K>(
+/// inspects entries across both areas so an invalid earlier `EmbeddedSignature`
+/// (including one inside the hashed subpacket area that unhashed sanitization
+/// cannot remove) cannot shadow a valid back-signature, while bounding
+/// worst-case CPU work against untrusted keyserver responses that prepend many
+/// invalid unhashed back-signatures.
+pub(crate) fn verified_subkey_backsig_budgeted<'a, K>(
     primary: &pgp::packet::PublicKey,
     subkey_key: &K,
     binding: &'a Signature,
+    remaining_attempts: &mut usize,
 ) -> Option<&'a Signature>
 where
     K: VerifyingKey + Serialize,
 {
-    subkey_binding_embedded_signatures(binding).find(|backsig| {
-        backsig
+    for backsig in subkey_binding_embedded_signatures(binding) {
+        if *remaining_attempts == 0 {
+            return None;
+        }
+        *remaining_attempts -= 1;
+        if backsig
             .verify_primary_key_binding(subkey_key, primary)
             .is_ok()
-    })
+        {
+            return Some(backsig);
+        }
+    }
+    None
 }
 
 /// Share binding policy between key selection, metadata and renewal.

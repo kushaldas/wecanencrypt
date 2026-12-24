@@ -146,8 +146,11 @@ All incoming components and signatures in `merge_public_key` and
     `binding_hash_allowed` (RFC 9980 §7.2), `verify_subkey_binding`, and —
     when `key_flags().sign()` is set — carry at least one cryptographically
     verified primary-key binding back-signature (`0x19`) checked across all
-    hashed and unhashed `EmbeddedSignature` subpackets. Each
-    `SubkeyRevocation` (0x28) must satisfy `verify_subkey_binding`.
+    hashed and unhashed `EmbeddedSignature` subpackets (continuing cache
+    lookups for cached-valid back-signatures even after verification budget
+    exhaustion, and enforcing a shared per-lookup verification budget on
+    untrusted VKS keyserver responses). Each `SubkeyRevocation` (0x28) must
+    satisfy `verify_subkey_binding`.
   - A *new* public or secret subkey is admitted only if at least one verified
     `SubkeyBinding` survives filtering (a revocation-only subkey is not
     admitted as new). A single forged extra signature alongside a valid
