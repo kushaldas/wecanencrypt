@@ -204,10 +204,14 @@ field; 512 KiB for V6):
    `EmbeddedSignature` on `SubkeyBinding`, deduplicated by `same_signed_content`
    with its own unauthenticated unhashed area sanitized and bounded so only raw
    cryptographic signature material for PQC is exempt from the 16-KiB limit;
-   plus valid missing `IssuerFingerprint` / `IssuerKeyId`). If pushing an
-   essential subpacket would exceed either `MAX_UNHASHED_SUBPACKETS_PER_SIG`
-   (32) or the version-specific cumulative byte cap, evict trailing
-   non-essential subpackets from `target` first.
+   plus valid `IssuerFingerprint` / `IssuerKeyId` hints — at most 1 per missing
+   kind when an authenticated signer is known, or up to 8 distinct non-primary
+   hints per kind on unhashed-only legacy V4 third-party certifications so an
+   earlier duplicate with a wrong non-primary issuer cannot hide the genuine
+   signer from `rpgp`'s `match_identity()`). If pushing an essential subpacket
+   would exceed either `MAX_UNHASHED_SUBPACKETS_PER_SIG` (32) or the
+   version-specific cumulative byte cap, evict trailing non-essential
+   subpackets from `target` first.
 3. **Pass 2:** Append allowlisted optional metadata (`PolicyURI`,
    `PreferredKeyServer`, `Notation`, `SignersUserID`, each `<= 16 KiB`) only
    while both `target.unhashed_subpackets.len() < 32` and cumulative serialized
@@ -246,12 +250,17 @@ immediately when `MAX_USER_ATTRIBUTES_PER_KEY` is already reached):
   stripping) are bounded by both
   `MAX_NON_REVOCATION_VERIFY_ATTEMPTS_PER_COMPONENT` (1,024) and a shared
   merge-wide `MAX_NON_REVOCATION_VERIFY_ATTEMPTS_PER_MERGE` (4,096) ceiling so
-  arbitrarily many rejected forged components cannot bypass CPU bounds. New
-  component count caps (`MAX_UIDS_PER_KEY`, `MAX_USER_ATTRIBUTES_PER_KEY`,
-  `MAX_SUBKEYS_PER_KEY`) are checked *before* verifying signatures on
-  unadmittable new components. Verified revocations (`KeyRevocation`,
-  `SubkeyRevocation`, `CertRevocation`) remain completely independent of both
-  admission caps and non-revocation verification budgets.
+  arbitrarily many rejected forged components cannot bypass CPU bounds.
+  Incoming primary-claiming certifications are verified ahead of legacy V4
+  unhashed-only third-party certifications, and already-stored non-primary
+  certifications are partitioned in O(M) without verification so self-signature
+  updates (such as expiry renewals) on heavily cross-signed legacy keys do not
+  exhaust the verification budget. New component count caps
+  (`MAX_UIDS_PER_KEY`, `MAX_USER_ATTRIBUTES_PER_KEY`, `MAX_SUBKEYS_PER_KEY`)
+  are checked *before* verifying signatures on unadmittable new components.
+  Verified revocations (`KeyRevocation`, `SubkeyRevocation`, `CertRevocation`)
+  remain completely independent of both admission caps and non-revocation
+  verification budgets.
 - As a result, a split update carrying a `SubkeyRevocation` on one subkey
   packet and a `SubkeyBinding` on another (or across `public_subkeys` and
   `secret_subkeys`) retains both the binding and the revocation, and flooding

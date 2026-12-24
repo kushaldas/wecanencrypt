@@ -30,7 +30,7 @@ use pgp::types::{
 };
 use wecanencrypt::{
     certify_key, create_key_simple, get_pub_key, merge_keys, parse_key_bytes, revoke_key,
-    revoke_uid, update_subkeys_expiry, CertificationType,
+    revoke_uid, update_primary_expiry, update_subkeys_expiry, CertificationType,
 };
 
 const PW: &str = "merge-security-test-pw";
@@ -667,7 +667,7 @@ fn km3_unhashed_backsig_shadowing_defeated_in_both_merge_orders() {
             sk.verify_bindings(sec.primary_key.public_key()).is_ok(),
             "KM-3 ({label}): verify_bindings must succeed without bogus backsig shadowing"
         );
-        // Subkey renewal calls `binding.embedded_signature()?.verify_primary_key_binding(...)`.
+        // Subkey renewal scans all EmbeddedSignature subpackets and re-verifies the back-signature.
         assert!(
             update_subkeys_expiry(&merged, &[&sign_fp_hex], future, PW).is_ok(),
             "KM-3 ({label}): subkey renewal must not be broken by bogus unhashed backsig"
@@ -930,6 +930,102 @@ fn km5_verified_uid_revocation_survives_third_party_cert_cap() {
         merged_wot.details.users[0].signatures.len(),
         1 + 1_200,
         "heavily cross-signed keys with >1,000 third-party certs (hashed + legacy V4) must preserve all 1,200"
+    );
+
+    // Part 1b (expiry renewal on a heavily cross-signed legacy V4 key):
+    // Build a key whose UID holds 1 self-certification + 1,200 legacy V4
+    // third-party certifications carrying issuers ONLY in the unhashed area.
+    // Merging a valid expiry renewal must NOT drop the renewal due to stored
+    // certification recounting exhausting the 1,024-attempt budget — both when
+    // the renewal arrives in a follow-up merge AND when all 1,200 legacy certs
+    // and the renewal arrive in a single update.
+    let mut legacy_only_wot = alice_pub.clone();
+    for i in 0..1_200u32 {
+        let mut cfg = SignatureConfig::from_key(
+            &mut rand::rng(),
+            &carol_sec.primary_key,
+            SignatureType::CertPositive,
+        )
+        .unwrap();
+        cfg.hashed_subpackets =
+            vec![
+                Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::from_secs(
+                    base_ts.saturating_sub(10_000 + i),
+                )))
+                .unwrap(),
+            ];
+        cfg.unhashed_subpackets = vec![Subpacket::regular(SubpacketData::IssuerKeyId(
+            carol_sec.primary_key.legacy_key_id(),
+        ))
+        .unwrap()];
+        let cert = cfg
+            .sign_certification_third_party(
+                &carol_sec.primary_key,
+                &Password::empty(),
+                &alice_pub.primary_key,
+                Tag::UserId,
+                uid,
+            )
+            .unwrap();
+        legacy_only_wot.details.users[0].signatures.push(cert);
+    }
+
+    let renewed_expiry = jiff::Timestamp::now()
+        .checked_add(jiff::Span::new().hours(24 * 365))
+        .unwrap();
+    let renewed_sec_bytes = update_primary_expiry(&alice.secret_key, renewed_expiry, "").unwrap();
+    let renewed_pub_armored = get_pub_key(&renewed_sec_bytes).unwrap();
+    let renewed_pub = parse_pub(renewed_pub_armored.as_bytes());
+    let renewal_sig = renewed_pub.details.users[0]
+        .signatures
+        .iter()
+        .find(|s| s.key_expiration_time().is_some())
+        .expect("renewed key carries an expiring UID self-certification")
+        .clone();
+
+    // Case 1: follow-up merge of the renewal into the stored 1,200-cert legacy key.
+    let renewed_followup_bytes = merge_keys(
+        &legacy_only_wot.to_bytes().unwrap(),
+        renewed_pub_armored.as_bytes(),
+    )
+    .unwrap();
+    let renewed_followup = parse_pub(&renewed_followup_bytes);
+    assert_eq!(
+        renewed_followup.details.users[0].signatures.len(),
+        1 + 1_200 + 1,
+        "follow-up expiry renewal must be admitted without dropping any of the 1,200 legacy V4 certs"
+    );
+    assert!(
+        parse_key_bytes(&renewed_followup_bytes, true)
+            .unwrap()
+            .expiration_time
+            .is_some(),
+        "merged key must reflect the newly admitted expiry renewal"
+    );
+
+    // Case 2: single merge carrying 1,200 legacy V4 unhashed-only certs followed
+    // by the valid expiry renewal at the end of the UID's signature list.
+    let mut combined_update = legacy_only_wot;
+    combined_update.details.users[0]
+        .signatures
+        .push(renewal_sig);
+    let renewed_single_bytes = merge_keys(
+        alice.public_key.as_bytes(),
+        &combined_update.to_bytes().unwrap(),
+    )
+    .unwrap();
+    let renewed_single = parse_pub(&renewed_single_bytes);
+    assert_eq!(
+        renewed_single.details.users[0].signatures.len(),
+        1 + 1_200 + 1,
+        "single-merge update with 1,200 legacy V4 certs + trailing renewal must preserve both"
+    );
+    assert!(
+        parse_key_bytes(&renewed_single_bytes, true)
+            .unwrap()
+            .expiration_time
+            .is_some(),
+        "single-merge key must reflect the trailing expiry renewal"
     );
 
     // Part 2 (flood cap + uncapped revocation): build an update carrying 4,200
@@ -2628,6 +2724,61 @@ fn multiple_hashed_embedded_backsigs_survive_merge_and_subkey_renewal() {
         .verify_primary_key_binding(&sign_pub, primary.public_key())
         .expect("renewed binding's back-signature must verify cleanly");
 
+    // Also check mixed hashed + unhashed placement: invalid hashed
+    // EmbeddedSignature followed by a valid unhashed back-signature must
+    // survive merge and subkey renewal cleanly.
+    let mut mixed_cfg =
+        SignatureConfig::from_key(&mut rand::rng(), primary, SignatureType::SubkeyBinding).unwrap();
+    mixed_cfg.hashed_subpackets = vec![
+        Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap(),
+        Subpacket::regular(SubpacketData::IssuerFingerprint(primary.fingerprint())).unwrap(),
+        Subpacket::regular(SubpacketData::KeyFlags(flags.clone())).unwrap(),
+        Subpacket::regular(SubpacketData::EmbeddedSignature(Box::new(
+            bogus_backsig.clone(),
+        )))
+        .unwrap(),
+    ];
+    let mut mixed_binding = mixed_cfg
+        .sign_subkey_binding(primary, primary.public_key(), &Password::empty(), &sign_pub)
+        .unwrap();
+    let valid_backsig_2 = alice_sign
+        .key
+        .sign_primary_key_binding(&mut rand::rng(), primary.public_key(), &Password::empty())
+        .unwrap();
+    mixed_binding
+        .unhashed_subpacket_push(
+            Subpacket::regular(SubpacketData::EmbeddedSignature(Box::new(valid_backsig_2)))
+                .unwrap(),
+        )
+        .unwrap();
+    let mut mixed_update = base_sec.clone();
+    mixed_update.secret_subkeys.push(SignedSecretSubKey::new(
+        alice_sign.key.clone(),
+        vec![mixed_binding],
+    ));
+    let merged_mixed_bytes = merge_keys(
+        &base_sec.to_bytes().unwrap(),
+        &mixed_update.to_bytes().unwrap(),
+    )
+    .unwrap();
+    let merged_mixed_sec = parse_sec(&merged_mixed_bytes);
+    assert!(
+        merged_mixed_sec
+            .secret_subkeys
+            .iter()
+            .any(|sk| sk.key.fingerprint() == sign_fp),
+        "merge_keys must admit a signing subkey with an invalid hashed entry + valid unhashed back-signature"
+    );
+    update_subkeys_expiry(
+        &merged_mixed_bytes,
+        &[sign_fp_hex.as_str()],
+        new_expiry,
+        "",
+    )
+    .expect(
+        "update_subkeys_expiry must select the valid unhashed back-signature after an invalid hashed entry",
+    );
+
     // Negative check: renewal must still fail when the binding's ONLY hashed
     // EmbeddedSignature is invalid.
     let mut bad_cfg =
@@ -2655,5 +2806,484 @@ fn multiple_hashed_embedded_backsigs_survive_merge_and_subkey_renewal() {
         )
         .is_err(),
         "update_subkeys_expiry must still reject a signing binding whose only back-signature is invalid"
+    );
+}
+
+#[test]
+fn legacy_v4_unhashed_only_third_party_cert_survives_conflicting_primary_duplicate_both_orders() {
+    let alice = create_key_simple("", &["Alice <alice@example.org>"]).unwrap();
+    let carol = create_key_simple("", &["Carol <carol@example.org>"]).unwrap();
+
+    let alice_pub = parse_pub(alice.public_key.as_bytes());
+    let carol_sec = parse_sec(&carol.secret_key);
+    let uid = &alice_pub.details.users[0].id;
+    let base_ts = Timestamp::now().as_secs();
+
+    // Build a legacy V4 third-party certification from Carol with NO hashed
+    // issuer subpackets at all (unhashed issuer only).
+    let make_legacy_carol_cert =
+        |ts_offset: u32, clean_issuer_subpacket: Subpacket| {
+            let mut cfg = SignatureConfig::from_key(
+                &mut rand::rng(),
+                &carol_sec.primary_key,
+                SignatureType::CertPositive,
+            )
+            .unwrap();
+            cfg.hashed_subpackets = vec![Subpacket::regular(SubpacketData::SignatureCreationTime(
+                Timestamp::from_secs(base_ts.saturating_sub(ts_offset)),
+            ))
+            .unwrap()];
+            let bare = cfg
+                .sign_certification_third_party(
+                    &carol_sec.primary_key,
+                    &Password::empty(),
+                    &alice_pub.primary_key,
+                    Tag::UserId,
+                    uid,
+                )
+                .unwrap();
+
+            let mut damaged_primary = bare.clone();
+            damaged_primary
+                .unhashed_subpacket_push(
+                    Subpacket::regular(SubpacketData::IssuerKeyId(
+                        alice_pub.primary_key.legacy_key_id(),
+                    ))
+                    .unwrap(),
+                )
+                .unwrap();
+            damaged_primary
+                .unhashed_subpacket_push(
+                    Subpacket::regular(SubpacketData::IssuerFingerprint(
+                        alice_pub.primary_key.fingerprint(),
+                    ))
+                    .unwrap(),
+                )
+                .unwrap();
+
+            let mut clean = bare;
+            clean
+                .unhashed_subpacket_push(clean_issuer_subpacket)
+                .unwrap();
+            (damaged_primary, clean)
+        };
+
+    let (damaged_kid, clean_kid) = make_legacy_carol_cert(
+        10,
+        Subpacket::regular(SubpacketData::IssuerKeyId(
+            carol_sec.primary_key.legacy_key_id(),
+        ))
+        .unwrap(),
+    );
+    let (damaged_fp, clean_fp) = make_legacy_carol_cert(
+        20,
+        Subpacket::regular(SubpacketData::IssuerFingerprint(
+            carol_sec.primary_key.fingerprint(),
+        ))
+        .unwrap(),
+    );
+
+    // Helper generating 1,050 distinct forged primary-issuer certifications to
+    // exhaust the 1,024-attempt per-component non-revocation budget first.
+    let template_self = &alice_pub.details.users[0].signatures[0];
+    let forged_budget_drain: Vec<Signature> = (0..1_050u32)
+        .map(|salt| {
+            let mut cfg = template_self.config().unwrap().clone();
+            cfg.hashed_subpackets = vec![
+                Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::from_secs(
+                    base_ts.saturating_sub(5_000 + salt),
+                )))
+                .unwrap(),
+                Subpacket::regular(SubpacketData::IssuerFingerprint(
+                    alice_pub.primary_key.fingerprint(),
+                ))
+                .unwrap(),
+            ];
+            let mut prefix = template_self.signed_hash_value().unwrap();
+            prefix[0] ^= (salt & 0xff) as u8;
+            prefix[1] ^= ((salt >> 8) & 0xff) as u8;
+            Signature::from_config(cfg, prefix, template_self.signature().unwrap().clone()).unwrap()
+        })
+        .collect();
+
+    // Forged certification whose HASHED issuer claims Alice, followed by a
+    // duplicate attaching Carol's unhashed issuer: must ALWAYS be rejected
+    // (both under normal budget and under exhausted budget).
+    let forged_hashed_primary = forged_budget_drain[0].clone();
+    let mut forged_hashed_primary_with_carol = forged_hashed_primary.clone();
+    forged_hashed_primary_with_carol
+        .unhashed_subpacket_push(
+            Subpacket::regular(SubpacketData::IssuerKeyId(
+                carol_sec.primary_key.legacy_key_id(),
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+
+    for (label, exhaust_budget, first_kid, second_kid, first_fp, second_fp) in [
+        (
+            "normal-damaged-first",
+            false,
+            damaged_kid.clone(),
+            clean_kid.clone(),
+            damaged_fp.clone(),
+            clean_fp.clone(),
+        ),
+        (
+            "normal-clean-first",
+            false,
+            clean_kid.clone(),
+            damaged_kid.clone(),
+            clean_fp.clone(),
+            damaged_fp.clone(),
+        ),
+        (
+            "exhausted-budget-damaged-first",
+            true,
+            damaged_kid.clone(),
+            clean_kid.clone(),
+            damaged_fp.clone(),
+            clean_fp.clone(),
+        ),
+        (
+            "exhausted-budget-clean-first",
+            true,
+            clean_kid,
+            damaged_kid,
+            clean_fp,
+            damaged_fp,
+        ),
+    ] {
+        let mut update = alice_pub.clone();
+        if exhaust_budget {
+            update.details.users[0]
+                .signatures
+                .extend(forged_budget_drain.iter().cloned());
+        }
+        update.details.users[0].signatures.push(first_kid);
+        update.details.users[0].signatures.push(second_kid);
+        update.details.users[0].signatures.push(first_fp);
+        update.details.users[0].signatures.push(second_fp);
+        update.details.users[0]
+            .signatures
+            .push(forged_hashed_primary.clone());
+        update.details.users[0]
+            .signatures
+            .push(forged_hashed_primary_with_carol.clone());
+
+        let merged = parse_pub(
+            &merge_keys(alice.public_key.as_bytes(), &update.to_bytes().unwrap()).unwrap(),
+        );
+        assert_eq!(
+            merged.details.users[0].signatures.len(),
+            3,
+            "{label}: must admit Alice's self-cert + both of Carol's legacy V4 certs and reject the forged hashed-primary cert"
+        );
+
+        let verified_carol_certs: Vec<&Signature> = merged.details.users[0]
+            .signatures
+            .iter()
+            .filter(|s| {
+                s.verify_third_party_certification(
+                    &alice_pub.primary_key,
+                    carol_sec.primary_key.public_key(),
+                    Tag::UserId,
+                    uid,
+                )
+                .is_ok()
+            })
+            .collect();
+        assert_eq!(
+            verified_carol_certs.len(),
+            2,
+            "{label}: both legacy V4 Carol certs (IssuerKeyId and IssuerFingerprint) must verify against Carol"
+        );
+        for cert in verified_carol_certs {
+            let unhashed = &cert.config().unwrap().unhashed_subpackets;
+            assert!(
+                !unhashed.iter().any(|sp| matches!(
+                    &sp.data,
+                    SubpacketData::IssuerKeyId(kid) if *kid == alice_pub.primary_key.legacy_key_id()
+                )),
+                "{label}: conflicting unhashed primary IssuerKeyId must be stripped"
+            );
+            assert!(
+                !unhashed.iter().any(|sp| matches!(
+                    &sp.data,
+                    SubpacketData::IssuerFingerprint(fp) if *fp == alice_pub.primary_key.fingerprint()
+                )),
+                "{label}: conflicting unhashed primary IssuerFingerprint must be stripped"
+            );
+        }
+    }
+}
+
+#[test]
+fn legacy_v4_unhashed_only_third_party_cert_preserves_bounded_distinct_issuer_hints_both_orders() {
+    let alice = create_key_simple("", &["Alice <alice@example.org>"]).unwrap();
+    let bob = create_key_simple("", &["Bob <bob@example.org>"]).unwrap();
+    let carol = create_key_simple("", &["Carol <carol@example.org>"]).unwrap();
+
+    let alice_pub = parse_pub(alice.public_key.as_bytes());
+    let bob_pub = parse_pub(bob.public_key.as_bytes());
+    let carol_sec = parse_sec(&carol.secret_key);
+    let uid = &alice_pub.details.users[0].id;
+    let base_ts = Timestamp::now().as_secs();
+
+    // Build two legacy V4 third-party certifications from Carol with NO hashed
+    // issuer subpackets: one using unhashed IssuerKeyId, one using unhashed
+    // IssuerFingerprint.
+    let make_bare_legacy_carol =
+        |ts_offset: u32| {
+            let mut cfg = SignatureConfig::from_key(
+                &mut rand::rng(),
+                &carol_sec.primary_key,
+                SignatureType::CertPositive,
+            )
+            .unwrap();
+            cfg.hashed_subpackets = vec![Subpacket::regular(SubpacketData::SignatureCreationTime(
+                Timestamp::from_secs(base_ts.saturating_sub(ts_offset)),
+            ))
+            .unwrap()];
+            cfg.sign_certification_third_party(
+                &carol_sec.primary_key,
+                &Password::empty(),
+                &alice_pub.primary_key,
+                Tag::UserId,
+                uid,
+            )
+            .unwrap()
+        };
+
+    let bare_for_kid = make_bare_legacy_carol(10);
+    let mut wrong_bob_kid = bare_for_kid.clone();
+    wrong_bob_kid
+        .unhashed_subpacket_push(
+            Subpacket::regular(SubpacketData::IssuerKeyId(
+                bob_pub.primary_key.legacy_key_id(),
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+    let mut clean_carol_kid = bare_for_kid.clone();
+    clean_carol_kid
+        .unhashed_subpacket_push(
+            Subpacket::regular(SubpacketData::IssuerKeyId(
+                carol_sec.primary_key.legacy_key_id(),
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+
+    let bare_for_fp = make_bare_legacy_carol(20);
+    let mut wrong_bob_fp = bare_for_fp.clone();
+    wrong_bob_fp
+        .unhashed_subpacket_push(
+            Subpacket::regular(SubpacketData::IssuerFingerprint(
+                bob_pub.primary_key.fingerprint(),
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+    let mut clean_carol_fp = bare_for_fp.clone();
+    clean_carol_fp
+        .unhashed_subpacket_push(
+            Subpacket::regular(SubpacketData::IssuerFingerprint(
+                carol_sec.primary_key.fingerprint(),
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+
+    // Case 1: Duplicate copies within one incoming update in BOTH orders.
+    for (label, kid_pair, fp_pair) in [
+        (
+            "same-update-wrong-first",
+            [wrong_bob_kid.clone(), clean_carol_kid.clone()],
+            [wrong_bob_fp.clone(), clean_carol_fp.clone()],
+        ),
+        (
+            "same-update-clean-first",
+            [clean_carol_kid.clone(), wrong_bob_kid.clone()],
+            [clean_carol_fp.clone(), wrong_bob_fp.clone()],
+        ),
+    ] {
+        let mut update = alice_pub.clone();
+        update.details.users[0].signatures.extend(kid_pair);
+        update.details.users[0].signatures.extend(fp_pair);
+
+        let merged = parse_pub(
+            &merge_keys(alice.public_key.as_bytes(), &update.to_bytes().unwrap()).unwrap(),
+        );
+        let verified_count = merged.details.users[0]
+            .signatures
+            .iter()
+            .filter(|s| {
+                s.verify_third_party_certification(
+                    &alice_pub.primary_key,
+                    carol_sec.primary_key.public_key(),
+                    Tag::UserId,
+                    uid,
+                )
+                .is_ok()
+            })
+            .count();
+        assert_eq!(
+            verified_count, 2,
+            "{label}: both IssuerKeyId and IssuerFingerprint legacy certs must verify against Carol"
+        );
+    }
+
+    // Case 2: Separate merges across `orig` and `update` in BOTH orders.
+    for (label, orig_sigs, upd_sigs) in [
+        (
+            "cross-merge-wrong-stored-clean-incoming",
+            vec![wrong_bob_kid.clone(), wrong_bob_fp.clone()],
+            vec![clean_carol_kid.clone(), clean_carol_fp.clone()],
+        ),
+        (
+            "cross-merge-clean-stored-wrong-incoming",
+            vec![clean_carol_kid.clone(), clean_carol_fp.clone()],
+            vec![wrong_bob_kid, wrong_bob_fp],
+        ),
+    ] {
+        let mut orig = alice_pub.clone();
+        orig.details.users[0].signatures.extend(orig_sigs);
+        let mut update = alice_pub.clone();
+        update.details.users[0].signatures.extend(upd_sigs);
+
+        let merged =
+            parse_pub(&merge_keys(&orig.to_bytes().unwrap(), &update.to_bytes().unwrap()).unwrap());
+        let verified_count = merged.details.users[0]
+            .signatures
+            .iter()
+            .filter(|s| {
+                s.verify_third_party_certification(
+                    &alice_pub.primary_key,
+                    carol_sec.primary_key.public_key(),
+                    Tag::UserId,
+                    uid,
+                )
+                .is_ok()
+            })
+            .count();
+        assert_eq!(
+            verified_count, 2,
+            "{label}: cross-merge must preserve Carol's issuer hints and pass match_identity"
+        );
+    }
+
+    // Case 3: Single incoming signature carrying BOTH Bob's and Carol's
+    // unhashed hints (first-seen sanitization path) must retain Carol's hint
+    // while bounding excessive distinct hints to <= 8 per kind.
+    let mut single_both_kid = bare_for_kid;
+    single_both_kid
+        .unhashed_subpacket_push(
+            Subpacket::regular(SubpacketData::IssuerKeyId(
+                bob_pub.primary_key.legacy_key_id(),
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+    single_both_kid
+        .unhashed_subpacket_push(
+            Subpacket::regular(SubpacketData::IssuerKeyId(
+                carol_sec.primary_key.legacy_key_id(),
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+
+    let mut single_both_fp = bare_for_fp;
+    single_both_fp
+        .unhashed_subpacket_push(
+            Subpacket::regular(SubpacketData::IssuerFingerprint(
+                bob_pub.primary_key.fingerprint(),
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+    single_both_fp
+        .unhashed_subpacket_push(
+            Subpacket::regular(SubpacketData::IssuerFingerprint(
+                carol_sec.primary_key.fingerprint(),
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+
+    // Also attach a single incoming legacy cert stuffed with 12 distinct
+    // non-primary IssuerKeyIds + 12 distinct non-primary IssuerFingerprints.
+    let mut stuffed = make_bare_legacy_carol(30);
+    for i in 1..=12u8 {
+        let mut kid_bytes = [0x42u8; 8];
+        kid_bytes[7] = i;
+        let kid = pgp::types::KeyId::new(kid_bytes);
+        let mut fp_bytes = [0x55u8; 20];
+        fp_bytes[19] = i;
+        let fp = pgp::types::Fingerprint::V4(fp_bytes);
+        stuffed
+            .unhashed_subpacket_push(Subpacket::regular(SubpacketData::IssuerKeyId(kid)).unwrap())
+            .unwrap();
+        stuffed
+            .unhashed_subpacket_push(
+                Subpacket::regular(SubpacketData::IssuerFingerprint(fp)).unwrap(),
+            )
+            .unwrap();
+    }
+
+    let mut sanitize_update = alice_pub.clone();
+    sanitize_update.details.users[0]
+        .signatures
+        .push(single_both_kid);
+    sanitize_update.details.users[0]
+        .signatures
+        .push(single_both_fp);
+    sanitize_update.details.users[0].signatures.push(stuffed);
+
+    let merged_sanitized = parse_pub(
+        &merge_keys(
+            alice.public_key.as_bytes(),
+            &sanitize_update.to_bytes().unwrap(),
+        )
+        .unwrap(),
+    );
+    let verified_sanitized = merged_sanitized.details.users[0]
+        .signatures
+        .iter()
+        .filter(|s| {
+            s.verify_third_party_certification(
+                &alice_pub.primary_key,
+                carol_sec.primary_key.public_key(),
+                Tag::UserId,
+                uid,
+            )
+            .is_ok()
+        })
+        .count();
+    assert_eq!(
+        verified_sanitized, 2,
+        "first-seen sanitization must retain Carol's unhashed IssuerKeyId and IssuerFingerprint after Bob's wrong hint"
+    );
+    let merged_stuffed = merged_sanitized.details.users[0]
+        .signatures
+        .last()
+        .expect("stuffed legacy cert admitted");
+    let stuffed_unhashed = &merged_stuffed.config().unwrap().unhashed_subpackets;
+    let kept_kids = stuffed_unhashed
+        .iter()
+        .filter(|sp| matches!(sp.data, SubpacketData::IssuerKeyId(_)))
+        .count();
+    let kept_fps = stuffed_unhashed
+        .iter()
+        .filter(|sp| matches!(sp.data, SubpacketData::IssuerFingerprint(_)))
+        .count();
+    assert_eq!(
+        kept_kids, 8,
+        "distinct unhashed third-party IssuerKeyId hints must be bounded at 8, got {kept_kids}"
+    );
+    assert_eq!(
+        kept_fps, 8,
+        "distinct unhashed third-party IssuerFingerprint hints must be bounded at 8, got {kept_fps}"
     );
 }

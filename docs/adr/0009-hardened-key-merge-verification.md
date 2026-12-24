@@ -133,7 +133,11 @@ All incoming components and signatures in `merge_public_key` and
     forged certifications claiming the primary as issuer or carrying no
     issuer metadata are dropped.
   - Third-party certifications (types `0x10..=0x13` with a non-primary
-    issuer) are preserved on verified UIDs / User Attributes.
+    issuer) are preserved on verified UIDs / User Attributes. When a
+    duplicate-signature group has no hashed primary issuer, issuer hints are
+    inspected across all copies in the group so a damaged earlier duplicate
+    carrying the primary's unhashed issuer cannot cause order-dependent
+    rejection of a valid legacy V4 third-party certification.
 - **Public and secret subkeys:**
   - Must match the primary key's `KeyVersion` (RFC 9580 §10.1.1) and, when
     updating an existing subkey fingerprint, must match its public parameters.
@@ -166,9 +170,16 @@ Both duplicate-signature merging (`merge_unhashed`, using append-only
   SLH-DSA from the 16-KiB per-subpacket metadata cap). Any invalid unhashed
   `EmbeddedSignature` on either `orig` or `update` is stripped so both merge
   orders recover the valid back-signature.
-- **Issuer spoofing protection:** `IssuerFingerprint` and `IssuerKeyId` are
-  only kept/added if the signature does not already carry one (hashed or
-  unhashed), and on verified self-signatures must match `primary`.
+- **Issuer spoofing protection:** On verified self-signatures, subkey
+  signatures, back-signatures, and third-party certifications with a hashed
+  issuer, `IssuerFingerprint` and `IssuerKeyId` are only kept/added when
+  absent (at most one per kind) and consistent with the authenticated signer.
+  On legacy V4 third-party certifications carrying *no* hashed issuer subpackets,
+  conflicting primary issuers are stripped while up to 8 distinct non-primary
+  unhashed issuer hints per kind (`IssuerFingerprint` and `IssuerKeyId`) are
+  retained across sanitization and duplicate merging so a wrong non-primary
+  hint on an earlier duplicate cannot break `rpgp`'s `match_identity()` for
+  the genuine signer.
 - **Allowlist & cumulative byte limits:** Only benign unhashed metadata
   (`PolicyURI`, `PreferredKeyServer`, `Notation`, `SignersUserID`, plus
   validated issuer and back-signature subpackets above) is retained;
@@ -197,8 +208,13 @@ flooding:
   signatures are preserved)
 - Max non-revocation verification attempts: `1,024` per component and `4,096`
   shared across an entire merge (covering direct-key signatures, UID/User
-  Attribute certifications, stored-certification recounts, subkey bindings, and
-  embedded back-signatures even across rejected components)
+  Attribute certifications, stored candidate-self recounts, subkey bindings,
+  and embedded back-signatures even across rejected components). Stored
+  certifications that clearly identify a non-primary signer (hashed or
+  unhashed-only legacy V4) are partitioned in O(M) without verification so
+  self-signature updates (such as expiry renewals) on heavily cross-signed
+  keys (>1,000 legacy third-party certifications) never exhaust the
+  verification budget just to recount third-party certifications.
 - Max unhashed subpackets per signature: `32` (max `16 KiB` per optional
   subpacket; cumulative max `65,535` bytes for V4 and `512 KiB` for V6)
 
