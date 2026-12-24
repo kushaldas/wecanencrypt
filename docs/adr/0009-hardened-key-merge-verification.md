@@ -173,6 +173,12 @@ Both duplicate-signature merging (`merge_unhashed`, using append-only
   SLH-DSA from the 16-KiB per-subpacket metadata cap). Any invalid unhashed
   `EmbeddedSignature` on either `orig` or `update` is stripped so both merge
   orders recover the valid back-signature.
+  Software and card subkey expiry renewal use the same inner sanitizer before
+  moving a verified back-signature into the new binding's hashed area. Their
+  shared verification budget caches by signed content, so unauthenticated
+  inner metadata variants do not consume additional verification attempts.
+  The sanitizer also respects the remaining V4 hashed-area space after
+  preserving the renewal's other hashed metadata.
 - **Issuer spoofing protection:** On verified self-signatures, subkey
   signatures, back-signatures, and third-party certifications with a hashed
   issuer, `IssuerFingerprint` and `IssuerKeyId` are only kept/added when
@@ -199,6 +205,11 @@ Both duplicate-signature merging (`merge_unhashed`, using append-only
 
 Incoming components and signatures are bounded to prevent certificate
 flooding:
+
+For duplicate UID and subkey signatures, the merge builds one membership
+index for each stored unhashed area and filters repeated extras before
+mutation. An oversized stored signature therefore does not trigger a new
+index build for every duplicate copy in an update.
 
 - Max UIDs per key: `256`
 - Max User Attributes per key: `64` (grouped in O(N) via serialized-content

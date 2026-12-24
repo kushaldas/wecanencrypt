@@ -16,10 +16,11 @@ use super::get_card_backend;
 use super::types::CardError;
 use crate::error::{Error, Result};
 use crate::internal::{
-    can_primary_certify, can_primary_sign, most_recent_verified_binding_sig, parse_public_key,
-    select_verified_renewal_backsig, subkey_binding_can_encrypt, subkey_binding_can_sign,
-    validate_primary_key_signing_usage, verified_usable_subkey_binding, RenewalBacksigBudget,
-    SigningKeyUsage, MAX_RENEWAL_BACKSIG_VERIFY_ATTEMPTS,
+    authoritative_direct_signature, can_primary_certify, can_primary_sign,
+    most_recent_verified_binding_sig, parse_public_key, select_verified_renewal_backsig,
+    subkey_binding_can_encrypt, subkey_binding_can_sign, validate_primary_key_signing_usage,
+    verified_usable_subkey_binding, RenewalBacksigBudget, SigningKeyUsage,
+    MAX_RENEWAL_BACKSIG_VERIFY_ATTEMPTS,
 };
 use pgp::composed::{
     CleartextSignedMessage, DetachedSignature, Esk, Message, MessageBuilder, PlainSessionKey,
@@ -1035,10 +1036,10 @@ fn get_primary_key_for_card_signing<'a>(
 /// 2. **User ID self-certifications (signature type 0x13)** - These are
 ///    self-signatures on each user ID that also contain key expiration.
 ///
-/// Both signature types must be updated for GPG to correctly recognize the
-/// new expiration date. The function preserves all other subpackets from
-/// the original signatures (preferred algorithms, features, key flags, etc.)
-/// and only updates the signature creation time and key expiration time.
+/// A V6 key requires a verified direct-key signature. Renewal selects the
+/// currently live verified direct-key signature when one exists and advances
+/// the timestamp if it shares a second with that signature. Hashed key
+/// metadata is preserved; unauthenticated unhashed metadata is rebuilt.
 ///
 /// # Arguments
 ///
@@ -1057,6 +1058,7 @@ fn get_primary_key_for_card_signing<'a>(
 /// - The primary key fingerprint doesn't match the card's signature slot
 /// - PIN verification fails
 /// - The key has no self-certification signatures
+/// - A V6 key has no verified direct-key self-signature
 ///
 /// # Example
 ///
@@ -1159,6 +1161,8 @@ fn build_card_primary_renewal_subpackets(
 /// - Scans ALL `EmbeddedSignature` subpackets across both hashed and unhashed
 ///   areas via [`select_verified_renewal_backsig`] under the shared finite
 ///   `backsig_budget`, failing closed on exhaustion or invalid back-signatures.
+/// - Bounds the verified back-signature's own unauthenticated unhashed area
+///   before embedding it into the renewed signature's hashed area.
 /// - Emits only the V4 `IssuerKeyId` hint in unhashed subpackets (never
 ///   cloning attacker-modifiable unhashed metadata verbatim).
 fn build_card_subkey_renewal_subpackets(
@@ -1169,6 +1173,8 @@ fn build_card_subkey_renewal_subpackets(
     expiry_duration: pgp::types::ExpirationDuration,
     backsig_budget: &mut RenewalBacksigBudget,
 ) -> Result<(Vec<Subpacket>, Vec<Subpacket>)> {
+    use pgp::ser::Serialize as _;
+
     let existing_config = existing_binding.config().ok_or_else(|| {
         Error::Crypto("Cannot read existing binding signature config".to_string())
     })?;
@@ -1233,8 +1239,20 @@ fn build_card_subkey_renewal_subpackets(
     if let Some(backsig) =
         select_verified_renewal_backsig(primary, subkey, existing_binding, backsig_budget)?
     {
+        let hashed_bytes: usize = new_hashed_subpackets.iter().map(|sp| sp.write_len()).sum();
+        let max_hashed_bytes = if primary.version() <= KeyVersion::V4 {
+            u16::MAX as usize
+        } else {
+            u32::MAX as usize
+        };
+        let sanitized = crate::keyring::sanitize_renewal_backsig(
+            backsig,
+            subkey,
+            max_hashed_bytes.saturating_sub(hashed_bytes),
+        )
+        .ok_or_else(|| Error::Crypto("Cannot sanitize renewal back-signature".into()))?;
         new_hashed_subpackets.push(
-            Subpacket::regular(SubpacketData::EmbeddedSignature(Box::new(backsig.clone())))
+            Subpacket::regular(SubpacketData::EmbeddedSignature(Box::new(sanitized)))
                 .map_err(|e| Error::Crypto(e.to_string()))?,
         );
     }
@@ -1267,6 +1285,38 @@ fn most_recent_verified_uid_self_cert<'a>(
         .max_by_key(|sig| sig.created().map(|t| t.as_secs()).unwrap_or(0))
 }
 
+fn card_primary_renewal_template<'a>(
+    public_key: &'a SignedPublicKey,
+    now: &mut Timestamp,
+) -> Result<Option<&'a Signature>> {
+    let mut template =
+        authoritative_direct_signature(&public_key.primary_key, &public_key.details, *now);
+    if public_key.primary_key.version() != KeyVersion::V6 {
+        return Ok(template);
+    }
+    let Some(existing) = template else {
+        return Err(Error::InvalidInput(
+            "V6 certificate lacks a verified direct-key self-signature".into(),
+        ));
+    };
+    if existing.created() == Some(*now) {
+        let next = std::time::SystemTime::from(*now) + std::time::Duration::from_secs(1);
+        if let Ok(delay) = next.duration_since(std::time::SystemTime::now()) {
+            std::thread::sleep(delay.min(std::time::Duration::from_secs(1)));
+        }
+        let previous = *now;
+        *now = Timestamp::now();
+        if *now <= previous {
+            return Err(Error::InvalidInput(
+                "Clock did not advance for V6 renewal".into(),
+            ));
+        }
+        template =
+            authoritative_direct_signature(&public_key.primary_key, &public_key.details, *now);
+    }
+    Ok(template)
+}
+
 pub fn update_primary_expiry_on_card(
     certdata: &[u8],
     expirytime: u64,
@@ -1276,11 +1326,12 @@ pub fn update_primary_expiry_on_card(
     use pgp::types::{ExpirationDuration, KeyDetails, Tag};
 
     let public_key = parse_public_key(certdata)?;
-    let card_signer = get_primary_key_for_card_signing(&public_key, pin, ident)?;
 
     // Calculate the expiry duration from key creation
     let key_creation = public_key.primary_key.created_at();
-    let now_ts = Timestamp::now();
+    let mut now_ts = Timestamp::now();
+    let template = card_primary_renewal_template(&public_key, &mut now_ts)?;
+    let card_signer = get_primary_key_for_card_signing(&public_key, pin, ident)?;
 
     // Calculate seconds from key creation to (now + expirytime)
     let creation_secs: u64 = key_creation.as_secs() as u64;
@@ -1296,15 +1347,7 @@ pub fn update_primary_expiry_on_card(
     // Update verified direct key signatures (sigclass 0x1f), preserving
     // revocations and historical/unverified entries untouched.
     let mut new_direct_signatures: Vec<pgp::packet::Signature> = Vec::new();
-    let latest_verified_direct = public_key
-        .details
-        .direct_signatures
-        .iter()
-        .filter(|sig| sig.typ() == Some(SignatureType::Key))
-        .filter(|sig| sig.verify_key(&public_key.primary_key).is_ok())
-        .max_by_key(|sig| sig.created().map(|t| t.as_secs()).unwrap_or(0));
-
-    if let Some(existing_sig) = latest_verified_direct {
+    if let Some(existing_sig) = template {
         let existing_config = existing_sig.config().ok_or_else(|| {
             Error::Crypto("Cannot read existing direct signature config".to_string())
         })?;
@@ -2183,6 +2226,61 @@ mod tests {
     use crate::{create_key_simple, create_key_v6_simple, get_pub_key, CipherSuite};
 
     #[test]
+    fn card_primary_renewal_requires_v6_direct_signature_and_prefers_live_template() {
+        use pgp::ser::Serialize as _;
+
+        let generated = create_key_v6_simple(
+            "",
+            &["Alice <alice@example.org>"],
+            CipherSuite::Cv25519Modern,
+        )
+        .unwrap();
+        let secret = crate::internal::parse_secret_key(&generated.secret_key).unwrap();
+        let mut public = secret.to_public_key();
+        let live = public.details.direct_signatures[0].clone();
+        let now = Timestamp::from_secs(Timestamp::now().as_secs() + 2);
+
+        let mut cfg =
+            SignatureConfig::from_key(&mut rng(), &secret.primary_key, SignatureType::Key).unwrap();
+        cfg.hashed_subpackets = vec![
+            Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::from_secs(
+                now.as_secs() + 3_600,
+            )))
+            .unwrap(),
+            Subpacket::regular(SubpacketData::IssuerFingerprint(
+                secret.primary_key.fingerprint(),
+            ))
+            .unwrap(),
+        ];
+        let future = cfg
+            .sign_key(
+                &secret.primary_key,
+                &Password::empty(),
+                secret.primary_key.public_key(),
+            )
+            .unwrap();
+        public.details.direct_signatures.push(future);
+        let mut at = now;
+        let selected = card_primary_renewal_template(&public, &mut at)
+            .unwrap()
+            .unwrap();
+        assert_eq!(selected, &live);
+
+        // A same-second V6 renewal must use a later whole-second timestamp.
+        let previous = live.created().unwrap();
+        let mut same_second = previous;
+        card_primary_renewal_template(&public, &mut same_second).unwrap();
+        assert!(same_second > previous);
+
+        public.details.direct_signatures.clear();
+        let mut at = now;
+        assert!(card_primary_renewal_template(&public, &mut at).is_err());
+        let bytes = public.to_bytes().unwrap();
+        let err = update_primary_expiry_on_card(&bytes, 86_400, b"", None).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput(_)));
+    }
+
+    #[test]
     fn x25519_unwrap_known_answer_and_invalid_inputs() {
         // Independently generated with Python cryptography's HKDF-SHA256 and
         // aes_key_wrap, using the existing OpenPGP X25519 info string.
@@ -2267,6 +2365,7 @@ mod tests {
     #[test]
     fn card_subkey_renewal_budgets_backsigs_and_drops_stuffed_unhashed() {
         use pgp::packet::KeyFlags;
+        use pgp::ser::Serialize as _;
         use pgp::types::ExpirationDuration;
 
         let alice = create_key_simple("", &["Alice <alice@example.org>"]).unwrap();
@@ -2298,6 +2397,21 @@ mod tests {
                 &Password::empty(),
             )
             .unwrap();
+        let distinct_bogus = |i: usize| {
+            let mut cfg = bogus_backsig.config().unwrap().clone();
+            cfg.hashed_subpackets.push(
+                Subpacket::regular(SubpacketData::PolicyURI(format!(
+                    "https://evil.example/signed/{i}"
+                )))
+                .unwrap(),
+            );
+            Signature::from_config(
+                cfg,
+                bogus_backsig.signed_hash_value().unwrap(),
+                bogus_backsig.signature().unwrap().clone(),
+            )
+            .unwrap()
+        };
 
         let mut flags = KeyFlags::default();
         flags.set_sign(true);
@@ -2370,6 +2484,63 @@ mod tests {
             "attacker-stuffed unhashed PolicyURI must not be cloned into renewed card binding"
         );
 
+        // A direct card renewal must shrink the inner unhashed area before
+        // embedding it into the newly signed hashed area.
+        let mut oversized_backsig = valid_backsig.clone();
+        oversized_backsig
+            .unhashed_subpacket_push(
+                Subpacket::regular(SubpacketData::PolicyURI("x".repeat(60_000))).unwrap(),
+            )
+            .unwrap();
+        let mut large_cfg =
+            SignatureConfig::from_key(&mut rng(), primary, SignatureType::SubkeyBinding).unwrap();
+        large_cfg.hashed_subpackets = vec![
+            Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap(),
+            Subpacket::regular(SubpacketData::IssuerFingerprint(primary.fingerprint())).unwrap(),
+            Subpacket::regular(SubpacketData::PolicyURI("y".repeat(60_000))).unwrap(),
+        ];
+        let mut large_binding = large_cfg
+            .sign_subkey_binding(
+                primary,
+                primary.public_key(),
+                &Password::empty(),
+                alice_sign.key.public_key(),
+            )
+            .unwrap();
+        large_binding
+            .unhashed_subpacket_push(
+                Subpacket::regular(SubpacketData::EmbeddedSignature(Box::new(
+                    oversized_backsig,
+                )))
+                .unwrap(),
+            )
+            .unwrap();
+        let mut large_budget = RenewalBacksigBudget::new(MAX_RENEWAL_BACKSIG_VERIFY_ATTEMPTS);
+        let (large_hashed, _) = build_card_subkey_renewal_subpackets(
+            primary.public_key(),
+            alice_sign.key.public_key(),
+            &large_binding,
+            Timestamp::now(),
+            expiry,
+            &mut large_budget,
+        )
+        .unwrap();
+        let hashed_bytes: usize = large_hashed.iter().map(|sp| sp.write_len()).sum();
+        assert!(hashed_bytes <= u16::MAX as usize);
+        let cleaned = large_hashed
+            .iter()
+            .find_map(|sp| match &sp.data {
+                SubpacketData::EmbeddedSignature(bs) => Some(bs),
+                _ => None,
+            })
+            .unwrap();
+        assert!(cleaned
+            .config()
+            .unwrap()
+            .unhashed_subpackets
+            .iter()
+            .all(|sp| !matches!(sp.data, SubpacketData::PolicyURI(_))));
+
         // Distinct bogus unhashed back-signatures exceeding the finite budget
         // must fail closed without checking past MAX_RENEWAL_BACKSIG_VERIFY_ATTEMPTS.
         let mut bare_cfg =
@@ -2388,15 +2559,7 @@ mod tests {
             )
             .unwrap();
         for i in 0..(MAX_RENEWAL_BACKSIG_VERIFY_ATTEMPTS + 10) {
-            let mut variant = bogus_backsig.clone();
-            variant
-                .unhashed_subpacket_push(
-                    Subpacket::regular(SubpacketData::PolicyURI(format!(
-                        "https://evil.example/card/{i}"
-                    )))
-                    .unwrap(),
-                )
-                .unwrap();
+            let variant = distinct_bogus(i);
             flooded_binding
                 .unhashed_subpacket_push(
                     Subpacket::regular(SubpacketData::EmbeddedSignature(Box::new(variant)))

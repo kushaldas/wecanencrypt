@@ -1321,6 +1321,7 @@ std::thread_local! {
     static VERIFY_KEY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static VERIFY_SUBKEY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static VERIFY_BACKSIG_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SUBPACKET_INDEX_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Outcome of checking an embedded primary-key binding back-signature (0x19).
@@ -1588,7 +1589,7 @@ fn append_unhashed_subpackets(sig: &mut Signature, to_push: Vec<Subpacket>) -> b
 /// [`same_signed_content`] ignores unhashed subpackets, stripping them
 /// preserves exact signed-content identity without retaining attacker-stuffed
 /// inner unhashed payloads in memory.
-fn strip_all_unhashed(sig: &Signature) -> Signature {
+pub(crate) fn strip_all_unhashed(sig: &Signature) -> Signature {
     rebuild_signature_with_unhashed(sig, Vec::new()).unwrap_or_else(|| sig.clone())
 }
 
@@ -1991,7 +1992,7 @@ impl std::io::Write for Sha256Writer<'_> {
 /// deduplicating `N` distinct incoming signatures runs in O(N) time instead of
 /// O(N^2), while every bucket lookup is still confirmed with
 /// [`same_signed_content`] for exact structural equality.
-fn signed_content_digest(sig: &Signature) -> [u8; 32] {
+pub(crate) fn signed_content_digest(sig: &Signature) -> [u8; 32] {
     use pgp::packet::SignatureVersionSpecific;
     use pgp::types::SignatureBytes;
     use sha2::Digest;
@@ -2232,6 +2233,8 @@ impl<'a> SubpacketSet<'a> {
         if slice.len() <= MAX_UNHASHED_SUBPACKETS_PER_SIG {
             return Self::Small(slice);
         }
+        #[cfg(test)]
+        SUBPACKET_INDEX_BUILDS.with(|c| c.set(c.get() + 1));
         let mut buckets: HashMap<[u8; 32], Vec<usize>> = HashMap::with_capacity(slice.len());
         for (idx, sp) in slice.iter().enumerate() {
             buckets.entry(subpacket_digest(sp)).or_default().push(idx);
@@ -2258,7 +2261,15 @@ fn has_new_unhashed_subpackets(target: &Signature, source: &Signature) -> bool {
         return false;
     };
     let existing = SubpacketSet::from_slice(&c1.unhashed_subpackets);
-    c2.unhashed_subpackets
+    has_new_unhashed_with_index(&existing, c2)
+}
+
+fn has_new_unhashed_with_index(
+    existing: &SubpacketSet<'_>,
+    source: &pgp::packet::SignatureConfig,
+) -> bool {
+    source
+        .unhashed_subpackets
         .iter()
         .any(|sp| !existing.contains(sp))
 }
@@ -2495,11 +2506,19 @@ fn merge_into_existing_component<C>(
     for (rep, extras) in group_by_signed_content(incoming) {
         let digest = signed_content_digest(&rep);
         if let Some(pos) = target_index.find_in_slice(target, &rep, digest) {
-            let existing = &mut target[pos];
-            let needs_merge = has_new_unhashed_subpackets(existing, &rep)
-                || extras
-                    .iter()
-                    .any(|extra| has_new_unhashed_subpackets(existing, extra))
+            let existing = &target[pos];
+            let membership = existing
+                .config()
+                .map(|config| SubpacketSet::from_slice(&config.unhashed_subpackets));
+            let has_new = |candidate: &Signature| {
+                membership.as_ref().is_some_and(|set| {
+                    candidate
+                        .config()
+                        .is_some_and(|config| has_new_unhashed_with_index(set, config))
+                })
+            };
+            let needs_merge = has_new(&rep)
+                || extras.iter().any(&has_new)
                 || (has_non_matching_unhashed_issuer(existing, primary)
                     && (!has_non_matching_unhashed_issuer(&rep, primary)
                         || extras
@@ -2513,6 +2532,19 @@ fn merge_into_existing_component<C>(
                         .any(|extra| unhashed_subpackets_differ(existing, extra)))
                     && has_conflicting_third_party_unhashed_issuer(existing, primary));
             if needs_merge {
+                // Decide which extras can add information using the one
+                // membership index built for this stored signature. Repeated
+                // copies of already-present metadata must not each rebuild
+                // an index over an oversized stored unhashed area.
+                let extras_to_merge: Vec<_> = extras
+                    .into_iter()
+                    .filter(|extra| {
+                        has_new(extra)
+                            || (has_non_matching_unhashed_issuer(existing, primary)
+                                && !has_non_matching_unhashed_issuer(extra, primary))
+                    })
+                    .collect();
+                let existing = &mut target[pos];
                 // Revocation repairs remain independent of the non-revocation
                 // budget; non-revocation classification is bounded by `budget`.
                 // If budget is exhausted before `existing` can be classified,
@@ -2538,7 +2570,7 @@ fn merge_into_existing_component<C>(
                 };
                 if let Some(ctx) = ctx {
                     merge_unhashed(existing, &rep, ctx, budget);
-                    for extra in extras {
+                    for extra in extras_to_merge {
                         merge_unhashed(existing, &extra, ctx, budget);
                     }
                 }
@@ -3066,9 +3098,12 @@ fn strip_invalid_and_sanitize_unhashed_embedded_sigs(
                     }
                     match budget.verify_backsig(primary, subkey_pub, backsig) {
                         BacksigCheck::Valid => {
-                            if let Some(sanitized_sp) =
-                                sanitize_embedded_backsig(backsig, subkey_pub, sp.is_critical)
-                            {
+                            if let Some(sanitized_sp) = sanitize_embedded_backsig(
+                                backsig,
+                                subkey_pub,
+                                sp.is_critical,
+                                usize::MAX,
+                            ) {
                                 seen_valid_backsigs.push(backsig);
                                 if sanitized_sp == *sp {
                                     actions.push(StoredAction::KeepOriginal);
@@ -3299,18 +3334,29 @@ fn merge_into_existing_subkey(
     for (rep, extras) in group_by_signed_content(incoming) {
         let digest = signed_content_digest(&rep);
         if let Some(pos) = target_index.find_in_slice(target, &rep, digest) {
-            let existing = &mut target[pos];
-            let needs_merge = has_new_unhashed_subpackets(existing, &rep)
-                || extras
-                    .iter()
-                    .any(|extra| has_new_unhashed_subpackets(existing, extra))
+            let existing = &target[pos];
+            let membership = existing
+                .config()
+                .map(|config| SubpacketSet::from_slice(&config.unhashed_subpackets));
+            let has_new = |candidate: &Signature| {
+                membership.as_ref().is_some_and(|set| {
+                    candidate
+                        .config()
+                        .is_some_and(|config| has_new_unhashed_with_index(set, config))
+                })
+            };
+            let needs_merge = has_new(&rep)
+                || extras.iter().any(&has_new)
                 || has_non_matching_unhashed_issuer(existing, primary)
                 || (existing.typ() == Some(SignatureType::SubkeyBinding)
                     && (unhashed_subpackets_differ(existing, &rep)
                         || has_multiple_unhashed_embedded_sigs(existing)));
             if needs_merge {
+                let extras_to_merge: Vec<_> =
+                    extras.into_iter().filter(|extra| has_new(extra)).collect();
+                let existing = &mut target[pos];
                 merge_unhashed(existing, &rep, ctx, budget);
-                for extra in extras {
+                for extra in extras_to_merge {
                     merge_unhashed(existing, &extra, ctx, budget);
                 }
             }
@@ -3461,7 +3507,7 @@ enum UnhashedMergeContext<'a> {
 /// Compare everything used for verification, ignoring packet framing and
 /// unhashed subpackets. The signature value alone can also appear on a
 /// damaged copy whose signed metadata no longer verifies.
-fn same_signed_content(a: &Signature, b: &Signature) -> bool {
+pub(crate) fn same_signed_content(a: &Signature, b: &Signature) -> bool {
     let (Some(left), Some(right)) = (a.config(), b.config()) else {
         return a == b;
     };
@@ -3551,10 +3597,13 @@ fn signature_material_bytes(sig: &Signature) -> usize {
 ///    back-signature, and verifies that ONLY the cryptographic signature
 ///    material (`backsig.signature()`, needed for large PQC algorithms such as
 ///    SLH-DSA) is exempt from the 16-KiB per-subpacket metadata cap.
+///    `max_outer_bytes` also limits the space used when a renewal moves the
+///    embedded signature into an already-large V4 hashed area.
 fn sanitize_embedded_backsig(
     backsig: &Signature,
     subkey: &PublicSubkey,
     is_critical: bool,
+    max_outer_bytes: usize,
 ) -> Option<Subpacket> {
     let mut sanitized = backsig.clone();
     let sig_material_bytes = signature_material_bytes(&sanitized);
@@ -3571,8 +3620,10 @@ fn sanitize_embedded_backsig(
         .saturating_sub(sig_material_bytes)
         .saturating_add(6);
     let inner_version_max = max_unhashed_area_bytes(sanitized.version());
-    let inner_max_bytes =
-        inner_version_max.min(MAX_UNHASHED_SUBPACKET_BYTES.saturating_sub(base_non_sig_bytes));
+    let base_outer_bytes = base_non_sig_bytes.saturating_add(sig_material_bytes);
+    let inner_max_bytes = inner_version_max
+        .min(MAX_UNHASHED_SUBPACKET_BYTES.saturating_sub(base_non_sig_bytes))
+        .min(max_outer_bytes.saturating_sub(base_outer_bytes));
 
     if !sanitize_unhashed_with_limit(
         &mut sanitized,
@@ -3593,11 +3644,27 @@ fn sanitize_embedded_backsig(
     // Exempt ONLY the cryptographic signature material from the 16-KiB
     // per-subpacket ceiling so PQC back-signatures survive while bloated
     // metadata is rejected.
-    if sp.write_len().saturating_sub(sig_material_bytes) > MAX_UNHASHED_SUBPACKET_BYTES {
+    if sp.write_len().saturating_sub(sig_material_bytes) > MAX_UNHASHED_SUBPACKET_BYTES
+        || sp.write_len() > max_outer_bytes
+    {
         return None;
     }
 
     Some(sp)
+}
+
+/// Bound the unauthenticated inner metadata before a verified back-signature
+/// becomes part of a newly signed software or card renewal binding.
+pub(crate) fn sanitize_renewal_backsig(
+    backsig: &Signature,
+    subkey: &PublicSubkey,
+    max_outer_bytes: usize,
+) -> Option<Signature> {
+    let wrapped = sanitize_embedded_backsig(backsig, subkey, false, max_outer_bytes)?;
+    match wrapped.data {
+        SubpacketData::EmbeddedSignature(sig) => Some(*sig),
+        _ => None,
+    }
 }
 
 /// Sanitize a first-seen incoming signature's unhashed subpackets in place
@@ -3734,9 +3801,12 @@ fn sanitize_unhashed_with_limit(
                     };
                     match check {
                         BacksigCheck::Valid => {
-                            let Some(sanitized_sp) =
-                                sanitize_embedded_backsig(backsig, subkey, sub.is_critical)
-                            else {
+                            let Some(sanitized_sp) = sanitize_embedded_backsig(
+                                backsig,
+                                subkey,
+                                sub.is_critical,
+                                usize::MAX,
+                            ) else {
                                 continue;
                             };
                             let sp_len = sanitized_sp.write_len();
@@ -4071,9 +4141,12 @@ fn merge_unhashed(
                     // still merged without additional crypto verifications.
                     match budget.verify_backsig(primary, subkey, backsig) {
                         BacksigCheck::Valid => {
-                            let Some(sanitized_sp) =
-                                sanitize_embedded_backsig(backsig, subkey, sub.is_critical)
-                            else {
+                            let Some(sanitized_sp) = sanitize_embedded_backsig(
+                                backsig,
+                                subkey,
+                                sub.is_critical,
+                                usize::MAX,
+                            ) else {
                                 continue;
                             };
                             let sp_len = sanitized_sp.write_len();
@@ -4271,6 +4344,38 @@ fn merge_unhashed(
 mod tests {
     use super::*;
     use pgp::packet::{Subpacket, SubpacketData};
+
+    #[test]
+    fn duplicate_component_reuses_oversized_unhashed_membership_index() {
+        let generated = crate::create_key_simple("", &["alice@example.org"]).unwrap();
+        let key = crate::internal::parse_public_key(generated.public_key.as_bytes()).unwrap();
+        let original = key.details.users[0].signatures[0].clone();
+        let policy = Subpacket::regular(SubpacketData::PolicyURI("same".into())).unwrap();
+        let mut stored = original.clone();
+        stored.unhashed_subpacket_push(policy.clone()).unwrap();
+        for i in 0..128 {
+            stored
+                .unhashed_subpacket_push(
+                    Subpacket::regular(SubpacketData::PolicyURI(format!("stored/{i}"))).unwrap(),
+                )
+                .unwrap();
+        }
+        let mut duplicate = original;
+        duplicate.unhashed_subpacket_push(policy).unwrap();
+        let mut target = vec![stored.clone()];
+        let mut budget = MergeVerifyBudget::new();
+        SUBPACKET_INDEX_BUILDS.with(|c| c.set(0));
+        merge_into_existing_component(
+            &mut target,
+            vec![duplicate; 256],
+            &key.primary_key,
+            Tag::UserId,
+            &key.details.users[0].id,
+            &mut budget,
+        );
+        assert_eq!(target, vec![stored]);
+        assert!(SUBPACKET_INDEX_BUILDS.with(|c| c.get()) <= 3);
+    }
 
     #[test]
     fn merge_combines_unhashed_metadata_but_preserves_distinct_digest_prefixes() {

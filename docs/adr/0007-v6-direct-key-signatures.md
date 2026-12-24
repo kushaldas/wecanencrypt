@@ -32,6 +32,11 @@ agree. For existing signatures tied on creation time, prefer the earliest
 finite key expiry, then signatures without signing and certification
 permissions, in that order.
 
+Card primary renewal uses the same live verified direct-key template and
+whole-second wait. It rejects a V6 certificate without a verified direct-key
+self-signature before contacting the card, since renewing user ID certificates
+cannot establish V6 primary expiry.
+
 Require a verified direct-key signature for V6 software message operations,
 including operations using a subkey. Keep parsing available for inspection.
 Use the same primary and subkey authorization checks for verification

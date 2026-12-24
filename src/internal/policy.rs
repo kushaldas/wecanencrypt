@@ -143,15 +143,18 @@ enum RenewalBacksigError {
     BudgetExhausted,
 }
 
+type RenewalBacksigCache =
+    std::collections::HashMap<(pgp::types::Fingerprint, [u8; 32]), Vec<(Signature, bool)>>;
+
 /// Shared per-renewal verification budget and duplicate cache for embedded
 /// primary-key binding back-signatures (type 0x19), shared across both
 /// software (`update_subkeys_expiry`) and smartcard
 /// (`update_subkeys_expiry_on_card`) renewal paths.
 pub(crate) struct RenewalBacksigBudget {
     remaining_attempts: usize,
-    /// Cached verification results keyed by `(subkey_fingerprint, sha256(backsig_wire_bytes))`
-    /// so identical repeated back-signatures consume at most one attempt.
-    cache: std::collections::HashMap<(pgp::types::Fingerprint, [u8; 32]), bool>,
+    /// Cache by signed content; unauthenticated inner unhashed metadata must
+    /// not turn one bogus back-signature into many verification attempts.
+    cache: RenewalBacksigCache,
     /// Subkey fingerprints that already have at least one cached-valid
     /// back-signature in `cache`. Allows O(1) short-circuiting after budget
     /// exhaustion when no cached-valid entry exists for a subkey, avoiding
@@ -172,25 +175,6 @@ impl RenewalBacksigBudget {
         self.cached_valid_subkeys.contains(subkey_fp)
     }
 
-    fn backsig_digest(sig: &Signature) -> Option<[u8; 32]> {
-        use sha2::{Digest as _, Sha256};
-
-        struct Sha256Writer<'a>(&'a mut Sha256);
-        impl std::io::Write for Sha256Writer<'_> {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0.update(buf);
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-
-        let mut hasher = Sha256::new();
-        sig.to_writer(&mut Sha256Writer(&mut hasher)).ok()?;
-        Some(hasher.finalize().into())
-    }
-
     fn verify(
         &mut self,
         primary: &pgp::packet::PublicKey,
@@ -201,10 +185,16 @@ impl RenewalBacksigBudget {
         if self.remaining_attempts == 0 && !self.has_cached_valid(&subkey_fp) {
             return Err(RenewalBacksigError::BudgetExhausted);
         }
-        let cache_key = Self::backsig_digest(backsig).map(|digest| (subkey_fp.clone(), digest));
-        if let Some(ref key) = cache_key {
-            if let Some(&cached_ok) = self.cache.get(key) {
-                return if cached_ok {
+        let cache_key = (
+            subkey_fp.clone(),
+            crate::keyring::signed_content_digest(backsig),
+        );
+        if let Some(entries) = self.cache.get(&cache_key) {
+            if let Some((_, cached_ok)) = entries
+                .iter()
+                .find(|(cached, _)| crate::keyring::same_signed_content(cached, backsig))
+            {
+                return if *cached_ok {
                     Ok(())
                 } else {
                     Err(RenewalBacksigError::CachedInvalid)
@@ -217,20 +207,20 @@ impl RenewalBacksigBudget {
         self.remaining_attempts -= 1;
         #[cfg(test)]
         RENEWAL_BACKSIG_VERIFY_CALLS.with(|c| c.set(c.get() + 1));
-        match backsig.verify_primary_key_binding(subkey, primary) {
+        // rPGP consults issuer hints during verification. Strip unauthenticated
+        // hints so variants with identical signed content have one outcome.
+        let normalized = crate::keyring::strip_all_unhashed(backsig);
+        let ok = normalized.verify_primary_key_binding(subkey, primary);
+        self.cache
+            .entry(cache_key)
+            .or_default()
+            .push((normalized, ok.is_ok()));
+        match ok {
             Ok(()) => {
-                if let Some(key) = cache_key {
-                    self.cache.insert(key, true);
-                    self.cached_valid_subkeys.insert(subkey_fp);
-                }
+                self.cached_valid_subkeys.insert(subkey_fp);
                 Ok(())
             }
-            Err(err) => {
-                if let Some(key) = cache_key {
-                    self.cache.insert(key, false);
-                }
-                Err(RenewalBacksigError::Invalid(err))
-            }
+            Err(err) => Err(RenewalBacksigError::Invalid(err)),
         }
     }
 }

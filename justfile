@@ -12,7 +12,8 @@ test-pqc:
 
 # Run all tests
 test:
-    cargo test --features card --test '*'
+    cargo test --features card --test '*' -- --skip promotion_preserves_existing_public_binding_when_backup_reaches_signature_cap
+    cargo test --locked --release --features card --test key_merge_security_tests promotion_preserves_existing_public_binding_when_backup_reaches_signature_cap
 
 # Run a specific test file
 test-file file:

@@ -802,6 +802,8 @@ fn renew_subkey_binding(
     expiry: pgp::types::ExpirationDuration,
     backsig_budget: &mut crate::internal::RenewalBacksigBudget,
 ) -> Result<Signature> {
+    use pgp::ser::Serialize as _;
+
     let mut config = SignatureConfig::from_key(&mut rng(), primary, SignatureType::SubkeyBinding)?;
     config.hashed_subpackets = vec![
         Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now()))?,
@@ -821,10 +823,26 @@ fn renew_subkey_binding(
         binding,
         backsig_budget,
     )? {
+        let hashed_bytes: usize = config
+            .hashed_subpackets
+            .iter()
+            .map(|sp| sp.write_len())
+            .sum();
+        let max_hashed_bytes = if primary.version() <= KeyVersion::V4 {
+            u16::MAX as usize
+        } else {
+            u32::MAX as usize
+        };
+        let sanitized = crate::keyring::sanitize_renewal_backsig(
+            backsig,
+            subkey,
+            max_hashed_bytes.saturating_sub(hashed_bytes),
+        )
+        .ok_or_else(|| Error::Crypto("Cannot sanitize renewal back-signature".into()))?;
         config
             .hashed_subpackets
             .push(Subpacket::regular(SubpacketData::EmbeddedSignature(
-                Box::new(backsig.clone()),
+                Box::new(sanitized),
             ))?);
     }
     if primary.version() <= KeyVersion::V4 {
@@ -2458,6 +2476,21 @@ mod tests {
                 &Password::empty(),
             )
             .unwrap();
+        let distinct_bogus = |i: usize| {
+            let mut cfg = bogus_backsig.config().unwrap().clone();
+            cfg.hashed_subpackets.push(
+                Subpacket::regular(SubpacketData::PolicyURI(format!(
+                    "https://evil.example/signed/{i}"
+                )))
+                .unwrap(),
+            );
+            Signature::from_config(
+                cfg,
+                bogus_backsig.signed_hash_value().unwrap(),
+                bogus_backsig.signature().unwrap().clone(),
+            )
+            .unwrap()
+        };
 
         let make_bare_signing_binding = || {
             let mut flags = KeyFlags::default();
@@ -2484,16 +2517,22 @@ mod tests {
             .checked_add(jiff::Span::new().hours(24 * 365))
             .unwrap();
 
-        // 1. Repeated identical bogus unhashed back-signatures are cached so
-        //    100 copies + 1 valid trailing back-sig succeed with only 2 crypto calls.
+        // 1. Unhashed variants of one bogus back-signature share a cache entry.
         let mut dup_binding = make_bare_signing_binding();
-        for _ in 0..100 {
-            dup_binding
+        for i in 0..100 {
+            let mut variant = bogus_backsig.clone();
+            variant
                 .unhashed_subpacket_push(
-                    Subpacket::regular(SubpacketData::EmbeddedSignature(Box::new(
-                        bogus_backsig.clone(),
+                    Subpacket::regular(SubpacketData::PolicyURI(format!(
+                        "https://evil.example/variant/{i}"
                     )))
                     .unwrap(),
+                )
+                .unwrap();
+            dup_binding
+                .unhashed_subpacket_push(
+                    Subpacket::regular(SubpacketData::EmbeddedSignature(Box::new(variant)))
+                        .unwrap(),
                 )
                 .unwrap();
         }
@@ -2526,20 +2565,45 @@ mod tests {
             "renewed binding must carry the verified back-signature"
         );
 
+        // Direct software renewal must also remove oversized unauthenticated
+        // metadata from a valid embedded back-signature.
+        let mut oversized_backsig = valid_backsig.clone();
+        oversized_backsig
+            .unhashed_subpacket_push(
+                Subpacket::regular(SubpacketData::PolicyURI("x".repeat(60_000))).unwrap(),
+            )
+            .unwrap();
+        let mut oversized_binding = make_bare_signing_binding();
+        oversized_binding
+            .unhashed_subpacket_push(
+                Subpacket::regular(SubpacketData::EmbeddedSignature(Box::new(
+                    oversized_backsig,
+                )))
+                .unwrap(),
+            )
+            .unwrap();
+        let mut oversized_sec = alice_sec.clone();
+        oversized_sec.secret_subkeys[sign_idx].signatures = vec![oversized_binding];
+        let oversized_bytes = oversized_sec.to_bytes().unwrap();
+        let renewed = update_subkeys_expiry(&oversized_bytes, &[sign_fp.as_str()], new_expiry, "")
+            .expect("software renewal must sanitize a large embedded back-signature");
+        let renewed_sec = parse_secret_key(&renewed).unwrap();
+        let renewed_backsig = renewed_sec.secret_subkeys[sign_idx].signatures[0]
+            .embedded_signature()
+            .unwrap();
+        assert!(renewed_backsig
+            .config()
+            .unwrap()
+            .unhashed_subpackets
+            .iter()
+            .all(|sp| !matches!(sp.data, SubpacketData::PolicyURI(_))));
+
         // 2. Distinct bogus unhashed back-signatures beyond the finite attempt
         //    budget fail closed without checking past the ceiling.
         let max_attempts = crate::internal::MAX_RENEWAL_BACKSIG_VERIFY_ATTEMPTS;
         let mut distinct_binding = make_bare_signing_binding();
         for i in 0..(max_attempts + 16) {
-            let mut variant = bogus_backsig.clone();
-            variant
-                .unhashed_subpacket_push(
-                    Subpacket::regular(SubpacketData::PolicyURI(format!(
-                        "https://evil.example/bs/{i}"
-                    )))
-                    .unwrap(),
-                )
-                .unwrap();
+            let variant = distinct_bogus(i);
             distinct_binding
                 .unhashed_subpacket_push(
                     Subpacket::regular(SubpacketData::EmbeddedSignature(Box::new(variant)))
@@ -2571,21 +2635,11 @@ mod tests {
             "crypto checks must stop strictly at MAX_RENEWAL_BACKSIG_VERIFY_ATTEMPTS"
         );
 
-        // 3. Budget is shared across multiple subkeys renewed in one call:
-        //    subkey 1 consumes all attempts (31 distinct bogus + 1 valid),
-        //    leaving 0 attempts for a distinct second signing subkey so
-        //    renewal fails closed rather than dropping subkey 2's back-sig.
+        // 3. A cached valid back-signature remains usable on a repeated
+        //    subkey packet after the shared budget is exhausted.
         let mut binding_1 = make_bare_signing_binding();
         for i in 0..(max_attempts - 1) {
-            let mut variant = bogus_backsig.clone();
-            variant
-                .unhashed_subpacket_push(
-                    Subpacket::regular(SubpacketData::PolicyURI(format!(
-                        "https://evil.example/shared/{i}"
-                    )))
-                    .unwrap(),
-                )
-                .unwrap();
+            let variant = distinct_bogus(i + max_attempts + 16);
             binding_1
                 .unhashed_subpacket_push(
                     Subpacket::regular(SubpacketData::EmbeddedSignature(Box::new(variant)))
@@ -2602,15 +2656,7 @@ mod tests {
             )
             .unwrap();
 
-        let mut second_backsig = valid_backsig;
-        second_backsig
-            .unhashed_subpacket_push(
-                Subpacket::regular(SubpacketData::PolicyURI(
-                    "https://example.org/distinct-subkey-2".into(),
-                ))
-                .unwrap(),
-            )
-            .unwrap();
+        let second_backsig = valid_backsig;
         let mut binding_2 = make_bare_signing_binding();
         binding_2
             .unhashed_subpacket_push(
@@ -2630,8 +2676,8 @@ mod tests {
         crate::internal::reset_renewal_backsig_verify_calls();
         let shared_res = update_subkeys_expiry(&shared_bytes, &[sign_fp.as_str()], new_expiry, "");
         assert!(
-            shared_res.is_err(),
-            "exhausting shared renewal budget on subkey 1 must fail closed on subkey 2"
+            shared_res.is_ok(),
+            "cached valid back-signature must remain usable"
         );
         assert_eq!(
             crate::internal::renewal_backsig_verify_calls(),
