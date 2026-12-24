@@ -276,7 +276,7 @@ cross-key merges.
 | V4 tampered unhashed issuer | Unconditional unhashed merge lets `match_identity` find valid copy | Verified ignoring mismatched unhashed issuers; bogus unhashed issuers stripped and repaired | Preserves V4 compatibility without allowing unhashed issuer spoofing |
 | Unhashed subpacket merge | Positional `unhashed_subpacket_insert(pos, sp)` (unbounded; `FIXME` on out-of-bounds) | Two-pass append-only allowlisted `unhashed_subpacket_push` (cap 32, 16 KiB optional; essential eviction) | Eliminates back-signature shadowing and out-of-bounds drops while keeping bounded size |
 | Canonicalization | Deduplicates within-component duplicate signatures (no component dedup) | Collapses duplicate components *and* deduplicates within-component duplicate signatures (uncapped) | Order-independent canonical state without dropping stored bindings |
-| Resource bounds | Unbounded | Caps incoming UIDs (256), UAs (64), subkeys (256), self-sigs (512), third-party certs (512); revocations uncapped | DoS protection against certificate flooding while preserving revocations (ADR 0009) |
+| Resource bounds | Unbounded | Caps incoming UIDs (256), UAs (64), subkeys (256), self-sigs (512), third-party certs (4,096); revocations uncapped | DoS protection against certificate flooding while preserving heavily cross-signed keys (>1,000 third-party certs) and revocations (ADR 0009) |
 | Bare revocation certificate (`gpg --gen-revoke`) | Supported via `CertificateInfo::Revocation(Signature)` | Not accepted by `merge_keys` (returns `Error::Parse`) | Deliberate API boundary: `merge_keys` merges two transferable keys; standalone revocation import can be added separately if needed |
 
 ## Consequences
@@ -302,9 +302,10 @@ cross-key merges.
 - Bare revocation certificates (`Packet::Signature` without a primary key
   packet) remain outside `merge_keys`; callers needing `gpg --gen-revoke`
   ingestion would need a dedicated helper or future extension.
-- Extremely large keysigning-party certificates with more than 512 third-party
-  certifications per UID (e.g. `rpgpie`'s `50bb6ffc` fixture) remain bounded at
-  512 incoming third-party certifications per component per ADR 0009.
+- Extremely large keysigning-party certificates with more than 4,096
+  third-party certifications per UID remain bounded at 4,096 incoming
+  third-party certifications per component per ADR 0009 (while allowing kernel
+  developers and other keys with 1,000+ third-party certifications).
 
 ## References
 

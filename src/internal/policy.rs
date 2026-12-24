@@ -95,8 +95,9 @@ pub(crate) fn binding_hash_allowed(sig: &Signature, subkey: &impl KeyDetails) ->
 /// hashed or unhashed subpacket areas of `binding`.
 ///
 /// Inspecting all `EmbeddedSignature` subpackets rather than stopping at the
-/// first match prevents an unhashed forged `EmbeddedSignature` from shadowing
-/// a legitimate primary-key binding back-signature (type 0x19).
+/// first match prevents an unhashed or earlier hashed forged
+/// `EmbeddedSignature` from shadowing a legitimate primary-key binding
+/// back-signature (type 0x19).
 pub(crate) fn subkey_binding_embedded_signatures(
     binding: &Signature,
 ) -> impl Iterator<Item = &Signature> {
@@ -108,6 +109,30 @@ pub(crate) fn subkey_binding_embedded_signatures(
                 pgp::packet::SubpacketData::EmbeddedSignature(backsig) => Some(backsig.as_ref()),
                 _ => None,
             })
+    })
+}
+
+/// Return the first embedded primary-key binding back-signature (type 0x19)
+/// on `binding` (scanning both hashed and unhashed subpacket areas) that
+/// cryptographically verifies from `subkey_key` over `primary`.
+///
+/// Unlike `rpgp`'s `Signature::embedded_signature()`, which returns only the
+/// first `EmbeddedSignature` subpacket regardless of validity, this helper
+/// inspects every entry so an invalid earlier `EmbeddedSignature` (including
+/// one inside the hashed subpacket area that unhashed sanitization cannot
+/// remove) cannot shadow a valid back-signature.
+pub(crate) fn verified_subkey_backsig<'a, K>(
+    primary: &pgp::packet::PublicKey,
+    subkey_key: &K,
+    binding: &'a Signature,
+) -> Option<&'a Signature>
+where
+    K: VerifyingKey + Serialize,
+{
+    subkey_binding_embedded_signatures(binding).find(|backsig| {
+        backsig
+            .verify_primary_key_binding(subkey_key, primary)
+            .is_ok()
     })
 }
 

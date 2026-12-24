@@ -42,15 +42,21 @@ const MAX_UIDS_PER_KEY: usize = 256;
 const MAX_USER_ATTRIBUTES_PER_KEY: usize = 64;
 const MAX_SUBKEYS_PER_KEY: usize = 256;
 const MAX_SELF_SIGNATURES_PER_COMPONENT: usize = 512;
-const MAX_THIRD_PARTY_CERTS_PER_COMPONENT: usize = 512;
+/// Maximum incoming third-party certifications per UID or User Attribute.
+/// Sized at 4,096 so heavily cross-signed keys (such as Linux kernel
+/// developers, distribution maintainers, and large keysigning-party
+/// certificates carrying >1,000 third-party certifications) preserve their
+/// Web-of-Trust signatures while still bounding certificate-flooding DoS.
+const MAX_THIRD_PARTY_CERTS_PER_COMPONENT: usize = 4_096;
 /// Maximum number of *non-revocation* incoming signature verification attempts
 /// per component (direct-key signatures, UID/User Attribute certifications, or
-/// subkey bindings + embedded back-signatures) in a single merge. Prevents a
-/// flood on one component from starving sibling legitimate components while
-/// leaving revocations (`KeyRevocation`, `SubkeyRevocation`, `CertRevocation`)
-/// completely uncapped.
-const MAX_NON_REVOCATION_VERIFY_ATTEMPTS_PER_COMPONENT: usize =
-    MAX_SELF_SIGNATURES_PER_COMPONENT + MAX_THIRD_PARTY_CERTS_PER_COMPONENT;
+/// subkey bindings + embedded back-signatures) in a single merge. Decoupled
+/// from [`MAX_THIRD_PARTY_CERTS_PER_COMPONENT`] because third-party
+/// certifications with hashed non-primary issuers bypass primary verification
+/// in O(1), while preventing a flood on one component from starving sibling
+/// legitimate components and leaving revocations (`KeyRevocation`,
+/// `SubkeyRevocation`, `CertRevocation`) completely uncapped.
+const MAX_NON_REVOCATION_VERIFY_ATTEMPTS_PER_COMPONENT: usize = 1_024;
 /// Maximum total *non-revocation* cryptographic verification attempts across an
 /// entire merge call (shared across direct-key signatures, UID/User Attribute
 /// certifications, subkey bindings, and embedded back-signatures).
@@ -982,7 +988,7 @@ fn dedup_key_signatures(
                 let ctx = if is_primary_self {
                     UnhashedMergeContext::PrimarySelf(primary)
                 } else {
-                    UnhashedMergeContext::ThirdParty
+                    UnhashedMergeContext::ThirdParty(primary)
                 };
                 merge_unhashed(existing, &sig, ctx, budget);
             }
@@ -1022,7 +1028,9 @@ fn dedup_component_signatures<C>(
             let existing = &mut dedup[pos];
             let needs_merge = has_new_unhashed_subpackets(existing, &sig)
                 || (has_non_matching_unhashed_issuer(existing, primary)
-                    && !has_non_matching_unhashed_issuer(&sig, primary));
+                    && !has_non_matching_unhashed_issuer(&sig, primary))
+                || (has_hashed_non_primary_issuer(existing, primary)
+                    && has_conflicting_third_party_unhashed_issuer(existing, primary));
             if needs_merge {
                 // Reuse any cached classification for this signed content;
                 // merging unhashed subpackets never alters cryptographic validity.
@@ -1046,7 +1054,7 @@ fn dedup_component_signatures<C>(
                 let ctx = if is_primary_self {
                     UnhashedMergeContext::PrimarySelf(primary)
                 } else {
-                    UnhashedMergeContext::ThirdParty
+                    UnhashedMergeContext::ThirdParty(primary)
                 };
                 merge_unhashed(existing, &sig, ctx, budget);
             }
@@ -1419,6 +1427,129 @@ fn has_non_matching_unhashed_issuer(sig: &Signature, primary: &PublicKey) -> boo
     })
 }
 
+/// True when `kid` is consistent with `fp` per RFC 4880 / RFC 9580 (last 8
+/// bytes for V4 fingerprints, first 8 bytes for V5/V6 fingerprints).
+fn key_id_matches_fingerprint(kid: &pgp::types::KeyId, fp: &pgp::types::Fingerprint) -> bool {
+    use pgp::types::Fingerprint;
+    match fp {
+        Fingerprint::V4(bytes) => kid.as_ref() == &bytes[12..20],
+        Fingerprint::V5(bytes) | Fingerprint::V6(bytes) => kid.as_ref() == &bytes[..8],
+        Fingerprint::V2(_) | Fingerprint::V3(_) | Fingerprint::Unknown(_) => false,
+    }
+}
+
+/// True when an unhashed `IssuerFingerprint` is permissible on a third-party
+/// certification: it must not claim `primary` and must be consistent with any
+/// hashed `IssuerKeyId` subpackets on the signature.
+fn third_party_unhashed_fp_allowed(
+    fp: &pgp::types::Fingerprint,
+    primary: &PublicKey,
+    hashed_kids: &[pgp::types::KeyId],
+) -> bool {
+    *fp != primary.fingerprint()
+        && (hashed_kids.is_empty()
+            || hashed_kids
+                .iter()
+                .any(|kid| key_id_matches_fingerprint(kid, fp)))
+}
+
+/// True when an unhashed `IssuerKeyId` is permissible on a third-party
+/// certification: it must not claim `primary` and must be consistent with any
+/// hashed `IssuerFingerprint` subpackets on the signature.
+fn third_party_unhashed_kid_allowed(
+    kid: &pgp::types::KeyId,
+    primary: &PublicKey,
+    hashed_fps: &[pgp::types::Fingerprint],
+) -> bool {
+    *kid != primary.legacy_key_id()
+        && (hashed_fps.is_empty()
+            || hashed_fps
+                .iter()
+                .any(|fp| key_id_matches_fingerprint(kid, fp)))
+}
+
+/// True when a third-party signature carries any unhashed `IssuerFingerprint`
+/// or `IssuerKeyId` that claims `primary`, duplicates an already-hashed issuer
+/// kind, or conflicts with its hashed issuer subpackets.
+fn has_conflicting_third_party_unhashed_issuer(sig: &Signature, primary: &PublicKey) -> bool {
+    let Some(config) = sig.config() else {
+        return false;
+    };
+    let hashed_fps: Vec<pgp::types::Fingerprint> = config
+        .hashed_subpackets()
+        .filter_map(|sp| match &sp.data {
+            SubpacketData::IssuerFingerprint(fp) => Some(fp.clone()),
+            _ => None,
+        })
+        .collect();
+    let hashed_kids: Vec<pgp::types::KeyId> = config
+        .hashed_subpackets()
+        .filter_map(|sp| match &sp.data {
+            SubpacketData::IssuerKeyId(kid) => Some(*kid),
+            _ => None,
+        })
+        .collect();
+
+    config.unhashed_subpackets.iter().any(|sp| match &sp.data {
+        SubpacketData::IssuerFingerprint(fp) => {
+            !hashed_fps.is_empty() || !third_party_unhashed_fp_allowed(fp, primary, &hashed_kids)
+        }
+        SubpacketData::IssuerKeyId(kid) => {
+            !hashed_kids.is_empty() || !third_party_unhashed_kid_allowed(kid, primary, &hashed_fps)
+        }
+        _ => false,
+    })
+}
+
+/// Strip any unhashed `IssuerFingerprint` or `IssuerKeyId` subpackets on a
+/// third-party certification that claim `primary`, duplicate an already-hashed
+/// issuer kind, or conflict with the signature's hashed issuer subpackets.
+fn strip_conflicting_third_party_unhashed_issuers(sig: &mut Signature, primary: &PublicKey) {
+    let remove_indices: Vec<usize> = sig
+        .config()
+        .map(|c| {
+            let hashed_fps: Vec<pgp::types::Fingerprint> = c
+                .hashed_subpackets()
+                .filter_map(|sp| match &sp.data {
+                    SubpacketData::IssuerFingerprint(fp) => Some(fp.clone()),
+                    _ => None,
+                })
+                .collect();
+            let hashed_kids: Vec<pgp::types::KeyId> = c
+                .hashed_subpackets()
+                .filter_map(|sp| match &sp.data {
+                    SubpacketData::IssuerKeyId(kid) => Some(*kid),
+                    _ => None,
+                })
+                .collect();
+
+            c.unhashed_subpackets
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, sp)| match &sp.data {
+                    SubpacketData::IssuerFingerprint(fp)
+                        if !hashed_fps.is_empty()
+                            || !third_party_unhashed_fp_allowed(fp, primary, &hashed_kids) =>
+                    {
+                        Some(idx)
+                    }
+                    SubpacketData::IssuerKeyId(kid)
+                        if !hashed_kids.is_empty()
+                            || !third_party_unhashed_kid_allowed(kid, primary, &hashed_fps) =>
+                    {
+                        Some(idx)
+                    }
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    for idx in remove_indices.into_iter().rev() {
+        let _ = sig.unhashed_subpacket_remove(idx);
+    }
+}
+
 /// Remove any *unhashed* `IssuerFingerprint` or `IssuerKeyId` subpackets from
 /// `sig` that do not match `primary`. Hashed subpackets are never touched.
 fn strip_non_matching_unhashed_issuers(sig: &mut Signature, primary: &PublicKey) {
@@ -1782,10 +1913,13 @@ where
             }
 
             // Fast path: a certification with a hashed issuer that does not
-            // match `primary` can never verify as a primary self-cert.
+            // match `primary` is authoritatively a third-party certification.
+            // Ignore any conflicting unhashed issuer claiming `primary` (which
+            // an attacker could attach to a duplicate copy to suppress Carol's
+            // certification) and let `ThirdParty` sanitization strip it.
             if has_hashed_non_primary_issuer(&rep, primary) {
-                if !third_party_full && !claims_primary_issuer(&rep, primary) {
-                    let ctx = UnhashedMergeContext::ThirdParty;
+                if !third_party_full {
+                    let ctx = UnhashedMergeContext::ThirdParty(primary);
                     sanitize_incoming_unhashed(&mut rep, ctx, budget);
                     for extra in extras {
                         merge_unhashed(&mut rep, &extra, ctx, budget);
@@ -1796,6 +1930,22 @@ where
             }
 
             if !budget.try_consume_non_revocation() {
+                // When the primary-verification budget is exhausted, still
+                // preserve legacy V4 third-party certifications whose unhashed
+                // issuer is non-primary (with 0 crypto verification cost, up
+                // to `MAX_THIRD_PARTY_CERTS_PER_COMPONENT`) so heavily signed
+                // legacy keys (e.g. kernel developers) keep their WoT certs.
+                if !third_party_full
+                    && has_any_issuer(&rep)
+                    && !claims_primary_issuer(&rep, primary)
+                {
+                    let ctx = UnhashedMergeContext::ThirdParty(primary);
+                    sanitize_incoming_unhashed(&mut rep, ctx, budget);
+                    for extra in extras {
+                        merge_unhashed(&mut rep, &extra, ctx, budget);
+                    }
+                    third_party_certs.push(rep);
+                }
                 continue;
             }
 
@@ -1812,7 +1962,7 @@ where
                 && has_any_issuer(&rep)
                 && !claims_primary_issuer(&rep, primary)
             {
-                let ctx = UnhashedMergeContext::ThirdParty;
+                let ctx = UnhashedMergeContext::ThirdParty(primary);
                 sanitize_incoming_unhashed(&mut rep, ctx, budget);
                 for extra in extras {
                     merge_unhashed(&mut rep, &extra, ctx, budget);
@@ -1829,12 +1979,21 @@ where
     }
 }
 
+/// Count already-stored self-certifications and third-party certifications on
+/// a component while accounting every `verify_component_certification` call
+/// against `budget`.
+///
+/// Returns `None` if `budget` is exhausted before counting finishes so the
+/// caller can fail closed on adding new non-revocation certifications without
+/// exceeding `MAX_NON_REVOCATION_VERIFY_ATTEMPTS_PER_MERGE` (while preserving
+/// all stored signatures and already-admitted verified revocations).
 fn count_existing_component_sigs<C>(
     existing: &[Signature],
     primary: &PublicKey,
     tag: Tag,
     component: &C,
-) -> (usize, usize)
+    budget: &mut MergeVerifyBudget,
+) -> Option<(usize, usize)>
 where
     C: Serialize + std::fmt::Debug,
 {
@@ -1844,14 +2003,19 @@ where
         if is_certification_type(sig) {
             if has_hashed_non_primary_issuer(sig, primary) {
                 third_party_count += 1;
-            } else if verify_component_certification(sig, primary, tag, component) {
-                self_count += 1;
             } else {
-                third_party_count += 1;
+                if !budget.try_consume_non_revocation() {
+                    return None;
+                }
+                if verify_component_certification(sig, primary, tag, component) {
+                    self_count += 1;
+                } else {
+                    third_party_count += 1;
+                }
             }
         }
     }
-    (self_count, third_party_count)
+    Some((self_count, third_party_count))
 }
 
 /// Merge grouped incoming signatures into an already-present UID or User
@@ -1883,7 +2047,9 @@ fn merge_into_existing_component<C>(
                     && (!has_non_matching_unhashed_issuer(&rep, primary)
                         || extras
                             .iter()
-                            .any(|extra| !has_non_matching_unhashed_issuer(extra, primary))));
+                            .any(|extra| !has_non_matching_unhashed_issuer(extra, primary))))
+                || (has_hashed_non_primary_issuer(existing, primary)
+                    && has_conflicting_third_party_unhashed_issuer(existing, primary));
             if needs_merge {
                 // Revocation repairs remain independent of the non-revocation
                 // budget; non-revocation repairs are bounded by `budget`.
@@ -1898,7 +2064,7 @@ fn merge_into_existing_component<C>(
                 let ctx = if is_primary_self {
                     UnhashedMergeContext::PrimarySelf(primary)
                 } else {
-                    UnhashedMergeContext::ThirdParty
+                    UnhashedMergeContext::ThirdParty(primary)
                 };
                 merge_unhashed(existing, &rep, ctx, budget);
                 for extra in extras {
@@ -1932,26 +2098,88 @@ fn merge_into_existing_component<C>(
         return;
     }
 
-    let (mut self_count, mut third_party_count) =
-        count_existing_component_sigs(target, primary, tag, component);
+    // Fast bound: if `total_stored_certs + incoming.len() <= bucket_cap`, all
+    // incoming certifications in that bucket are guaranteed to fit even if
+    // every stored certification belonged to that bucket — avoiding stored-sig
+    // recount verifications altogether.
+    let total_stored_certs = target.iter().filter(|s| is_certification_type(s)).count();
+    let need_self_count = !classified.verified_self_certs.is_empty()
+        && total_stored_certs.saturating_add(classified.verified_self_certs.len())
+            > MAX_SELF_SIGNATURES_PER_COMPONENT;
+    let need_third_party_count = !classified.third_party_certs.is_empty()
+        && total_stored_certs.saturating_add(classified.third_party_certs.len())
+            > MAX_THIRD_PARTY_CERTS_PER_COMPONENT;
 
-    merge_signatures_bounded(
-        target,
-        classified.verified_self_certs,
-        UnhashedMergeContext::PrimarySelf(primary),
-        &mut self_count,
-        MAX_SELF_SIGNATURES_PER_COMPONENT,
-        budget,
-    );
+    if !need_self_count && !need_third_party_count {
+        let mut self_count = total_stored_certs;
+        let mut third_party_count = total_stored_certs;
+        merge_signatures_bounded(
+            target,
+            classified.verified_self_certs,
+            UnhashedMergeContext::PrimarySelf(primary),
+            &mut self_count,
+            MAX_SELF_SIGNATURES_PER_COMPONENT,
+            budget,
+        );
+        merge_signatures_bounded(
+            target,
+            classified.third_party_certs,
+            UnhashedMergeContext::ThirdParty(primary),
+            &mut third_party_count,
+            MAX_THIRD_PARTY_CERTS_PER_COMPONENT,
+            budget,
+        );
+        return;
+    }
 
-    merge_signatures_bounded(
-        target,
-        classified.third_party_certs,
-        UnhashedMergeContext::ThirdParty,
-        &mut third_party_count,
-        MAX_THIRD_PARTY_CERTS_PER_COMPONENT,
-        budget,
-    );
+    match count_existing_component_sigs(target, primary, tag, component, budget) {
+        Some((mut self_count, mut third_party_count)) => {
+            merge_signatures_bounded(
+                target,
+                classified.verified_self_certs,
+                UnhashedMergeContext::PrimarySelf(primary),
+                &mut self_count,
+                MAX_SELF_SIGNATURES_PER_COMPONENT,
+                budget,
+            );
+            merge_signatures_bounded(
+                target,
+                classified.third_party_certs,
+                UnhashedMergeContext::ThirdParty(primary),
+                &mut third_party_count,
+                MAX_THIRD_PARTY_CERTS_PER_COMPONENT,
+                budget,
+            );
+        }
+        None => {
+            // Budget was exhausted before stored certifications could be
+            // recounted: decline any bucket whose cap could not be verified,
+            // while still admitting any bucket guaranteed to fit via the fast
+            // bound (all stored signatures and verified revocations are intact).
+            if !need_self_count {
+                let mut self_count = total_stored_certs;
+                merge_signatures_bounded(
+                    target,
+                    classified.verified_self_certs,
+                    UnhashedMergeContext::PrimarySelf(primary),
+                    &mut self_count,
+                    MAX_SELF_SIGNATURES_PER_COMPONENT,
+                    budget,
+                );
+            }
+            if !need_third_party_count {
+                let mut third_party_count = total_stored_certs;
+                merge_signatures_bounded(
+                    target,
+                    classified.third_party_certs,
+                    UnhashedMergeContext::ThirdParty(primary),
+                    &mut third_party_count,
+                    MAX_THIRD_PARTY_CERTS_PER_COMPONENT,
+                    budget,
+                );
+            }
+        }
+    }
 }
 
 fn build_new_component_sigs(
@@ -1980,7 +2208,7 @@ fn build_new_component_sigs(
     merge_signatures_bounded(
         &mut sigs,
         classified.third_party_certs,
-        UnhashedMergeContext::ThirdParty,
+        UnhashedMergeContext::ThirdParty(primary),
         &mut third_party_count,
         MAX_THIRD_PARTY_CERTS_PER_COMPONENT,
         budget,
@@ -2702,8 +2930,9 @@ enum UnhashedMergeContext<'a> {
     /// Verified embedded primary-key binding back-signature (0x19) issued by
     /// `subkey`. Never admits nested `EmbeddedSignature` subpackets.
     EmbeddedBackSig(&'a PublicSubkey),
-    /// Third-party certification (issuer is not the primary key).
-    ThirdParty,
+    /// Third-party certification (issuer is not `primary`). Carries `primary`
+    /// so conflicting unhashed issuers claiming `primary` are stripped.
+    ThirdParty(&'a PublicKey),
 }
 
 /// Compare everything used for verification, ignoring packet framing and
@@ -2896,12 +3125,22 @@ fn sanitize_unhashed_with_limit(
         let mut kept_count = 0usize;
         let mut kept_bytes = 0usize;
 
-        let mut has_issuer_fp = config
+        let hashed_issuer_fps: Vec<pgp::types::Fingerprint> = config
             .hashed_subpackets()
-            .any(|sp| matches!(sp.data, SubpacketData::IssuerFingerprint(_)));
-        let mut has_issuer_kid = config
+            .filter_map(|sp| match &sp.data {
+                SubpacketData::IssuerFingerprint(fp) => Some(fp.clone()),
+                _ => None,
+            })
+            .collect();
+        let hashed_issuer_kids: Vec<pgp::types::KeyId> = config
             .hashed_subpackets()
-            .any(|sp| matches!(sp.data, SubpacketData::IssuerKeyId(_)));
+            .filter_map(|sp| match &sp.data {
+                SubpacketData::IssuerKeyId(kid) => Some(*kid),
+                _ => None,
+            })
+            .collect();
+        let mut has_issuer_fp = !hashed_issuer_fps.is_empty();
+        let mut has_issuer_kid = !hashed_issuer_kids.is_empty();
         let is_binding = sig.typ() == Some(SignatureType::SubkeyBinding);
 
         let mut kept_embedded_sigs: Vec<&Signature> = Vec::new();
@@ -2973,7 +3212,9 @@ fn sanitize_unhashed_with_limit(
                         UnhashedMergeContext::EmbeddedBackSig(subkey) => {
                             *fp == subkey.fingerprint()
                         }
-                        UnhashedMergeContext::ThirdParty => true,
+                        UnhashedMergeContext::ThirdParty(primary) => {
+                            third_party_unhashed_fp_allowed(fp, primary, &hashed_issuer_kids)
+                        }
                     };
                     if ok {
                         has_issuer_fp = true;
@@ -2997,7 +3238,9 @@ fn sanitize_unhashed_with_limit(
                         UnhashedMergeContext::EmbeddedBackSig(subkey) => {
                             *kid == subkey.legacy_key_id()
                         }
-                        UnhashedMergeContext::ThirdParty => true,
+                        UnhashedMergeContext::ThirdParty(primary) => {
+                            third_party_unhashed_kid_allowed(kid, primary, &hashed_issuer_fps)
+                        }
                     };
                     if ok {
                         has_issuer_kid = true;
@@ -3156,21 +3399,38 @@ fn merge_unhashed(
                 strip_invalid_and_sanitize_unhashed_embedded_sigs(target, primary, subkey, budget);
             }
         }
-        UnhashedMergeContext::EmbeddedBackSig(_) | UnhashedMergeContext::ThirdParty => {}
+        UnhashedMergeContext::ThirdParty(primary) => {
+            strip_conflicting_third_party_unhashed_issuers(target, primary);
+        }
+        UnhashedMergeContext::EmbeddedBackSig(_) => {}
     }
 
     // Pass 1: collect essential subpackets from `source` (verified & sanitized
     // back-signatures and valid missing issuer subpackets).
     let mut essential_to_push: Vec<Subpacket> = Vec::new();
     if let (Some(c1), Some(c2)) = (target.config(), source.config()) {
-        let mut has_issuer_fp = c1
+        let hashed_issuer_fps: Vec<pgp::types::Fingerprint> = c1
             .hashed_subpackets()
-            .chain(c1.unhashed_subpackets())
-            .any(|sp| matches!(sp.data, SubpacketData::IssuerFingerprint(_)));
-        let mut has_issuer_kid = c1
+            .filter_map(|sp| match &sp.data {
+                SubpacketData::IssuerFingerprint(fp) => Some(fp.clone()),
+                _ => None,
+            })
+            .collect();
+        let hashed_issuer_kids: Vec<pgp::types::KeyId> = c1
             .hashed_subpackets()
-            .chain(c1.unhashed_subpackets())
-            .any(|sp| matches!(sp.data, SubpacketData::IssuerKeyId(_)));
+            .filter_map(|sp| match &sp.data {
+                SubpacketData::IssuerKeyId(kid) => Some(*kid),
+                _ => None,
+            })
+            .collect();
+        let mut has_issuer_fp = !hashed_issuer_fps.is_empty()
+            || c1
+                .unhashed_subpackets()
+                .any(|sp| matches!(sp.data, SubpacketData::IssuerFingerprint(_)));
+        let mut has_issuer_kid = !hashed_issuer_kids.is_empty()
+            || c1
+                .unhashed_subpackets()
+                .any(|sp| matches!(sp.data, SubpacketData::IssuerKeyId(_)));
 
         // Count already-essential subpackets on `target` (which cannot be
         // evicted). When 32 essential subpackets are already present, no new
@@ -3259,7 +3519,9 @@ fn merge_unhashed(
                         UnhashedMergeContext::EmbeddedBackSig(subkey) => {
                             *fp == subkey.fingerprint()
                         }
-                        UnhashedMergeContext::ThirdParty => true,
+                        UnhashedMergeContext::ThirdParty(primary) => {
+                            third_party_unhashed_fp_allowed(fp, primary, &hashed_issuer_kids)
+                        }
                     };
                     if ok {
                         has_issuer_fp = true;
@@ -3283,7 +3545,9 @@ fn merge_unhashed(
                         UnhashedMergeContext::EmbeddedBackSig(subkey) => {
                             *kid == subkey.legacy_key_id()
                         }
-                        UnhashedMergeContext::ThirdParty => true,
+                        UnhashedMergeContext::ThirdParty(primary) => {
+                            third_party_unhashed_kid_allowed(kid, primary, &hashed_issuer_fps)
+                        }
                     };
                     if ok {
                         has_issuer_kid = true;
@@ -4452,6 +4716,144 @@ mod tests {
                 .iter()
                 .any(|user| user.id.id() == b"Alice <work@example.org>"),
             "stored duplicates must not prevent admission of a verified incoming UID in merge_secret_key"
+        );
+    }
+
+    #[test]
+    fn recount_across_signature_heavy_uids_respects_merge_wide_budget_and_preserves_revocations() {
+        use pgp::packet::SignatureConfig;
+        use pgp::types::{Password, Timestamp};
+
+        let uid_labels: Vec<String> = (0..9)
+            .map(|i| format!("Alice <heavy-{i}@example.org>"))
+            .collect();
+        let uid_refs: Vec<&str> = uid_labels.iter().map(String::as_str).collect();
+        let alice = crate::create_key_simple("", &uid_refs).unwrap();
+        let carol = crate::create_key_simple("", &["Carol <carol@example.org>"]).unwrap();
+
+        let alice_sec = crate::internal::parse_secret_key(&alice.secret_key).unwrap();
+        let carol_sec = crate::internal::parse_secret_key(&carol.secret_key).unwrap();
+        let primary = &alice_sec.primary_key;
+        let carol_fp = carol_sec.primary_key.fingerprint();
+        let base_ts = Timestamp::now().as_secs();
+
+        // Helper that creates distinct non-hashed-non-primary stored cert
+        // variants (so recounting must call `verify_component_certification`)
+        // and distinct hashed-Carol third-party certs (0 verify cost).
+        let make_variant = |template: &Signature,
+                            issuer_fp: &pgp::types::Fingerprint,
+                            salt: u32| {
+            let mut cfg = template.config().unwrap().clone();
+            cfg.hashed_subpackets = vec![
+                Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::from_secs(
+                    base_ts.saturating_sub(1_000 + salt),
+                )))
+                .unwrap(),
+                Subpacket::regular(SubpacketData::IssuerFingerprint(issuer_fp.clone())).unwrap(),
+            ];
+            let mut prefix = template.signed_hash_value().unwrap();
+            prefix[0] ^= (salt & 0xff) as u8;
+            prefix[1] ^= ((salt >> 8) & 0xff) as u8;
+            Signature::from_config(cfg, prefix, template.signature().unwrap().clone()).unwrap()
+        };
+
+        // Populate each of the 9 UIDs with 512 stored primary-issuer certs +
+        // 3,600 stored hashed-Carol third-party certs (4,112 > 4,096 cap), so
+        // adding 1 new hashed-Carol cert to each UID triggers a recount on
+        // every UID (9 * 512 = 4,608 > 4,096 without budget accounting).
+        let mut orig = alice_sec.to_public_key();
+        let mut update = alice_sec.to_public_key();
+        for (uid_idx, (orig_user, upd_user)) in orig
+            .details
+            .users
+            .iter_mut()
+            .zip(update.details.users.iter_mut())
+            .enumerate()
+        {
+            let tmpl = orig_user.signatures[0].clone();
+            let base_salt = (uid_idx as u32) * 10_000;
+            // 511 additional primary-issuer stored certs (512 total with original)
+            for j in 1..MAX_SELF_SIGNATURES_PER_COMPONENT as u32 {
+                orig_user.signatures.push(make_variant(
+                    &tmpl,
+                    &primary.fingerprint(),
+                    base_salt + j,
+                ));
+            }
+            // 3,600 stored hashed-Carol third-party certs
+            for j in 0..3_600u32 {
+                orig_user
+                    .signatures
+                    .push(make_variant(&tmpl, &carol_fp, base_salt + 1_000 + j));
+            }
+            // Incoming update carries 1 brand-new hashed-Carol third-party cert
+            upd_user.signatures = vec![make_variant(&tmpl, &carol_fp, base_salt + 9_999)];
+        }
+
+        // Also attach a genuine CertRevocation on the 9th UID (index 8) after
+        // the earlier 8 UIDs have exhausted the 4,096 merge-wide recount budget.
+        let mut rev_cfg =
+            SignatureConfig::from_key(&mut rand::rng(), primary, SignatureType::CertRevocation)
+                .unwrap();
+        rev_cfg.hashed_subpackets = vec![
+            Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap(),
+            Subpacket::regular(SubpacketData::IssuerFingerprint(primary.fingerprint())).unwrap(),
+        ];
+        let ninth_uid_rev = rev_cfg
+            .sign_certification(
+                primary,
+                primary.public_key(),
+                &Password::empty(),
+                Tag::UserId,
+                &orig.details.users[8].id,
+            )
+            .unwrap();
+        update.details.users[8].signatures.push(ninth_uid_rev);
+
+        let expected_stored_counts: Vec<usize> = orig
+            .details
+            .users
+            .iter()
+            .map(|u| u.signatures.len())
+            .collect();
+
+        VERIFY_CERT_CALLS.with(|c| c.set(0));
+        merge_public_key(&mut orig, update);
+        let calls = VERIFY_CERT_CALLS.with(|c| c.get());
+
+        // Must never exceed the 4,096 merge-wide non-revocation budget plus the
+        // 1 unbudgeted CertRevocation verification.
+        assert!(
+            calls <= MAX_NON_REVOCATION_VERIFY_ATTEMPTS_PER_MERGE + 1,
+            "stored-cert recount across 9 signature-heavy UIDs must respect merge-wide budget ({} + 1), got {calls}",
+            MAX_NON_REVOCATION_VERIFY_ATTEMPTS_PER_MERGE
+        );
+        // All already-stored signatures across all 9 UIDs must remain intact.
+        for (idx, (user, expected)) in orig
+            .details
+            .users
+            .iter()
+            .zip(expected_stored_counts.iter())
+            .enumerate()
+        {
+            assert!(
+                user.signatures.len() >= *expected,
+                "UID {idx} lost stored signatures during budgeted recount"
+            );
+        }
+        // The 9th UID's recount could not finish within budget: decline the new
+        // third-party cert, while still admitting the verified CertRevocation.
+        assert!(
+            orig.details.users[8]
+                .signatures
+                .iter()
+                .any(|s| s.typ() == Some(SignatureType::CertRevocation)),
+            "verified CertRevocation on the 9th UID must still be admitted when recount budget is exhausted"
+        );
+        assert_eq!(
+            orig.details.users[8].signatures.len(),
+            expected_stored_counts[8] + 1,
+            "9th UID must decline uncounted new third-party cert while preserving stored sigs + revocation"
         );
     }
 }

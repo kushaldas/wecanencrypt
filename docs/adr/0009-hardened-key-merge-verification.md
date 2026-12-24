@@ -191,12 +191,14 @@ flooding:
   digest indexing)
 - Max subkeys per key: `256`
 - Max self-signatures per component: `512`
-- Max third-party certifications per UID / User Attribute: `512` (counted
-  independently of self-signatures)
+- Max third-party certifications per UID / User Attribute: `4,096` (counted
+  independently of self-signatures so heavily cross-signed keys such as Linux
+  kernel developers and keysigning-party certificates with >1,000 third-party
+  signatures are preserved)
 - Max non-revocation verification attempts: `1,024` per component and `4,096`
   shared across an entire merge (covering direct-key signatures, UID/User
-  Attribute certifications, subkey bindings, and embedded back-signatures even
-  across rejected components)
+  Attribute certifications, stored-certification recounts, subkey bindings, and
+  embedded back-signatures even across rejected components)
 - Max unhashed subpackets per signature: `32` (max `16 KiB` per optional
   subpacket; cumulative max `65,535` bytes for V4 and `512 KiB` for V6)
 

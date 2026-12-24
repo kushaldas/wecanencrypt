@@ -867,19 +867,77 @@ fn km5_unhashed_subpacket_flood_is_capped() {
 
 #[test]
 fn km5_verified_uid_revocation_survives_third_party_cert_cap() {
-    let alice = create_key_simple(PW, &["Alice <alice@example.org>"]).unwrap();
-    let carol = create_key_simple(PW, &["Carol <carol@example.org>"]).unwrap();
+    let alice = create_key_simple("", &["Alice <alice@example.org>"]).unwrap();
+    let carol = create_key_simple("", &["Carol <carol@example.org>"]).unwrap();
 
     let alice_pub = parse_pub(alice.public_key.as_bytes());
     let carol_sec = parse_sec(&carol.secret_key);
     let uid = &alice_pub.details.users[0].id;
-
-    // Build an update carrying 600 distinct third-party certifications from Carol
-    // (exceeding MAX_THIRD_PARTY_CERTS_PER_COMPONENT = 512) PLUS Alice's genuine
-    // CertRevocation at the end.
-    let mut flooded = alice_pub.clone();
     let base_ts = Timestamp::now().as_secs();
-    for i in 0..600u32 {
+
+    // Part 1 (kernel-developer / Web-of-Trust case): a heavily cross-signed key
+    // carrying 1,200 distinct third-party certifications (both modern hashed
+    // issuers and legacy V4 unhashed-only issuers) must retain all 1,200 certs.
+    let mut heavily_signed = alice_pub.clone();
+    for i in 0..1_200u32 {
+        let mut cfg = SignatureConfig::from_key(
+            &mut rand::rng(),
+            &carol_sec.primary_key,
+            SignatureType::CertPositive,
+        )
+        .unwrap();
+        if i % 2 == 0 {
+            cfg.hashed_subpackets = vec![
+                Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::from_secs(
+                    base_ts.saturating_sub(i + 1),
+                )))
+                .unwrap(),
+                Subpacket::regular(SubpacketData::IssuerFingerprint(
+                    carol_sec.primary_key.fingerprint(),
+                ))
+                .unwrap(),
+            ];
+        } else {
+            // Legacy V4 third-party certification carrying issuer only in unhashed area.
+            cfg.hashed_subpackets = vec![Subpacket::regular(SubpacketData::SignatureCreationTime(
+                Timestamp::from_secs(base_ts.saturating_sub(i + 1)),
+            ))
+            .unwrap()];
+            cfg.unhashed_subpackets = vec![Subpacket::regular(SubpacketData::IssuerKeyId(
+                carol_sec.primary_key.legacy_key_id(),
+            ))
+            .unwrap()];
+        }
+        let cert = cfg
+            .sign_certification_third_party(
+                &carol_sec.primary_key,
+                &Password::empty(),
+                &alice_pub.primary_key,
+                Tag::UserId,
+                uid,
+            )
+            .unwrap();
+        heavily_signed.details.users[0].signatures.push(cert);
+    }
+    let merged_wot = parse_pub(
+        &merge_keys(
+            alice.public_key.as_bytes(),
+            &heavily_signed.to_bytes().unwrap(),
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        merged_wot.details.users[0].signatures.len(),
+        1 + 1_200,
+        "heavily cross-signed keys with >1,000 third-party certs (hashed + legacy V4) must preserve all 1,200"
+    );
+
+    // Part 2 (flood cap + uncapped revocation): build an update carrying 4,200
+    // distinct third-party certifications from Carol (exceeding
+    // MAX_THIRD_PARTY_CERTS_PER_COMPONENT = 4,096) PLUS Alice's genuine
+    // CertRevocation at the end.
+    let mut flooded = heavily_signed;
+    for i in 1_200..4_200u32 {
         let mut cfg = SignatureConfig::from_key(
             &mut rand::rng(),
             &carol_sec.primary_key,
@@ -899,7 +957,7 @@ fn km5_verified_uid_revocation_survives_third_party_cert_cap() {
         let cert = cfg
             .sign_certification_third_party(
                 &carol_sec.primary_key,
-                &Password::from(PW),
+                &Password::empty(),
                 &alice_pub.primary_key,
                 Tag::UserId,
                 uid,
@@ -908,7 +966,7 @@ fn km5_verified_uid_revocation_survives_third_party_cert_cap() {
         flooded.details.users[0].signatures.push(cert);
     }
 
-    let revoked_alice = revoke_uid(&alice.secret_key, "Alice <alice@example.org>", PW).unwrap();
+    let revoked_alice = revoke_uid(&alice.secret_key, "Alice <alice@example.org>", "").unwrap();
     let rev_sig = parse_sec(&revoked_alice).details.users[0]
         .signatures
         .iter()
@@ -919,10 +977,15 @@ fn km5_verified_uid_revocation_survives_third_party_cert_cap() {
 
     let merged = merge_keys(alice.public_key.as_bytes(), &flooded.to_bytes().unwrap()).unwrap();
     let merged_pub = parse_pub(&merged);
-    // Third-party certs are capped (512 + 1 self-cert + 1 revocation = 514).
+    // Third-party certs are capped (4,096 + 1 self-cert + 1 revocation = 4,098).
     assert!(
-        merged_pub.details.users[0].signatures.len() <= 515,
-        "KM-5: third-party cert flood must be capped, got {}",
+        merged_pub.details.users[0].signatures.len() <= 4_099,
+        "KM-5: third-party cert flood must be capped at 4,096, got {}",
+        merged_pub.details.users[0].signatures.len()
+    );
+    assert!(
+        merged_pub.details.users[0].signatures.len() >= 4_097,
+        "KM-5: cap must still admit up to 4,096 third-party certifications, got {}",
         merged_pub.details.users[0].signatures.len()
     );
     // Genuine revocation MUST still survive despite the flood!
@@ -2325,4 +2388,272 @@ fn v4_unhashed_merge_enforces_u16_cumulative_byte_limit_and_prioritizes_essentia
         .expect("verified back-signature must be admitted by evicting optional V4 metadata")
         .verify_primary_key_binding(&sign_pub, primary.public_key())
         .expect("admitted back-signature must verify");
+}
+
+#[test]
+fn conflicting_unhashed_issuer_cannot_suppress_hashed_third_party_certification() {
+    let alice = create_key_simple("", &["Alice <alice@example.org>"]).unwrap();
+    let carol = create_key_simple("", &["Carol <carol@example.org>"]).unwrap();
+
+    let alice_pub = parse_pub(alice.public_key.as_bytes());
+    let carol_sec = parse_sec(&carol.secret_key);
+    let uid = &alice_pub.details.users[0].id;
+
+    // Carol creates a genuine third-party certification with Carol's
+    // IssuerFingerprint in the hashed subpacket area.
+    let mut cfg = SignatureConfig::from_key(
+        &mut rand::rng(),
+        &carol_sec.primary_key,
+        SignatureType::CertPositive,
+    )
+    .unwrap();
+    cfg.hashed_subpackets = vec![
+        Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap(),
+        Subpacket::regular(SubpacketData::IssuerFingerprint(
+            carol_sec.primary_key.fingerprint(),
+        ))
+        .unwrap(),
+    ];
+    let clean_carol_cert = cfg
+        .sign_certification_third_party(
+            &carol_sec.primary_key,
+            &Password::empty(),
+            &alice_pub.primary_key,
+            Tag::UserId,
+            uid,
+        )
+        .unwrap();
+
+    // First incoming duplicate injects Alice's fingerprint and key ID into the
+    // unhashed area to try to trick `claims_primary_issuer` into dropping it.
+    let mut poisoned_first = clean_carol_cert.clone();
+    poisoned_first
+        .unhashed_subpacket_push(
+            Subpacket::regular(SubpacketData::IssuerFingerprint(
+                alice_pub.primary_key.fingerprint(),
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+    poisoned_first
+        .unhashed_subpacket_push(
+            Subpacket::regular(SubpacketData::IssuerKeyId(
+                alice_pub.primary_key.legacy_key_id(),
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+
+    // Second incoming duplicate carries Carol's consistent unhashed key ID + PolicyURI.
+    let mut clean_second = clean_carol_cert;
+    clean_second
+        .unhashed_subpacket_push(
+            Subpacket::regular(SubpacketData::IssuerKeyId(
+                carol_sec.primary_key.legacy_key_id(),
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+    clean_second
+        .unhashed_subpacket_push(
+            Subpacket::regular(SubpacketData::PolicyURI(
+                "https://carol.example/policy".into(),
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+
+    let mut update = alice_pub.clone();
+    update.details.users[0].signatures.push(poisoned_first);
+    update.details.users[0].signatures.push(clean_second);
+
+    let merged =
+        parse_pub(&merge_keys(alice.public_key.as_bytes(), &update.to_bytes().unwrap()).unwrap());
+    assert_eq!(
+        merged.details.users[0].signatures.len(),
+        2,
+        "Carol's hashed third-party certification must not be suppressed by a conflicting unhashed primary issuer"
+    );
+
+    let carol_merged = merged.details.users[0]
+        .signatures
+        .iter()
+        .find(|s| {
+            s.verify_third_party_certification(
+                &alice_pub.primary_key,
+                carol_sec.primary_key.public_key(),
+                Tag::UserId,
+                uid,
+            )
+            .is_ok()
+        })
+        .expect("merged key must contain Carol's verifiable third-party certification");
+    let unhashed = &carol_merged.config().unwrap().unhashed_subpackets;
+    assert!(
+        !unhashed.iter().any(|sp| matches!(
+            &sp.data,
+            SubpacketData::IssuerFingerprint(fp) if *fp == alice_pub.primary_key.fingerprint()
+        )),
+        "conflicting unhashed primary IssuerFingerprint must be stripped from Carol's cert"
+    );
+    assert!(
+        !unhashed.iter().any(|sp| matches!(
+            &sp.data,
+            SubpacketData::IssuerKeyId(kid) if *kid == alice_pub.primary_key.legacy_key_id()
+        )),
+        "conflicting unhashed primary IssuerKeyId must be stripped from Carol's cert"
+    );
+    assert!(
+        unhashed.iter().any(|sp| matches!(
+            &sp.data,
+            SubpacketData::IssuerKeyId(kid) if *kid == carol_sec.primary_key.legacy_key_id()
+        )),
+        "Carol's consistent unhashed IssuerKeyId from the clean duplicate must be preserved"
+    );
+    assert!(
+        unhashed.iter().any(|sp| matches!(
+            &sp.data,
+            SubpacketData::PolicyURI(uri) if uri == "https://carol.example/policy"
+        )),
+        "benign metadata from the clean duplicate must be merged"
+    );
+}
+
+#[test]
+fn multiple_hashed_embedded_backsigs_survive_merge_and_subkey_renewal() {
+    let alice = create_key_simple("", &["Alice <alice@example.org>"]).unwrap();
+    let mallory = create_key_simple("", &["Mallory <mallory@evil.example>"]).unwrap();
+    let alice_sec = parse_sec(&alice.secret_key);
+    let mallory_sec = parse_sec(&mallory.secret_key);
+    let primary = &alice_sec.primary_key;
+
+    let sign_idx = alice_sec
+        .secret_subkeys
+        .iter()
+        .position(|sk| sk.signatures.iter().any(|s| s.key_flags().sign()))
+        .expect("alice has signing subkey");
+    let alice_sign = &alice_sec.secret_subkeys[sign_idx];
+    let sign_pub = alice_sign.key.public_key().clone();
+    let sign_fp = sign_pub.fingerprint();
+    let sign_fp_hex = fp_hex(&sign_fp);
+
+    let mallory_sign = mallory_sec
+        .secret_subkeys
+        .iter()
+        .find(|sk| sk.signatures.iter().any(|s| s.key_flags().sign()))
+        .expect("mallory has signing subkey");
+
+    let valid_backsig = alice_sign
+        .key
+        .sign_primary_key_binding(&mut rand::rng(), primary.public_key(), &Password::empty())
+        .unwrap();
+    let bogus_backsig = mallory_sign
+        .key
+        .sign_primary_key_binding(
+            &mut rand::rng(),
+            mallory_sec.primary_key.public_key(),
+            &Password::empty(),
+        )
+        .unwrap();
+
+    // Build a signing SubkeyBinding whose HASHED subpackets carry an invalid
+    // EmbeddedSignature FIRST and the valid back-signature SECOND (unhashed
+    // sanitization cannot strip a hashed subpacket).
+    let mut flags = KeyFlags::default();
+    flags.set_sign(true);
+    let mut bind_cfg =
+        SignatureConfig::from_key(&mut rand::rng(), primary, SignatureType::SubkeyBinding).unwrap();
+    bind_cfg.hashed_subpackets = vec![
+        Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap(),
+        Subpacket::regular(SubpacketData::IssuerFingerprint(primary.fingerprint())).unwrap(),
+        Subpacket::regular(SubpacketData::KeyFlags(flags.clone())).unwrap(),
+        Subpacket::regular(SubpacketData::EmbeddedSignature(Box::new(
+            bogus_backsig.clone(),
+        )))
+        .unwrap(),
+        Subpacket::regular(SubpacketData::EmbeddedSignature(Box::new(valid_backsig))).unwrap(),
+    ];
+    let multi_hashed_binding = bind_cfg
+        .sign_subkey_binding(primary, primary.public_key(), &Password::empty(), &sign_pub)
+        .unwrap();
+
+    // Merge this subkey into a base secret key that does not yet have `sign_fp`.
+    let mut base_sec = alice_sec.clone();
+    base_sec
+        .secret_subkeys
+        .retain(|sk| sk.key.fingerprint() != sign_fp);
+    let mut update_sec = base_sec.clone();
+    update_sec.secret_subkeys.push(SignedSecretSubKey::new(
+        alice_sign.key.clone(),
+        vec![multi_hashed_binding],
+    ));
+
+    let merged_bytes = merge_keys(
+        &base_sec.to_bytes().unwrap(),
+        &update_sec.to_bytes().unwrap(),
+    )
+    .unwrap();
+    let merged_sec = parse_sec(&merged_bytes);
+    assert!(
+        merged_sec
+            .secret_subkeys
+            .iter()
+            .any(|sk| sk.key.fingerprint() == sign_fp),
+        "merge_keys must admit a signing subkey with a valid hashed back-signature after an invalid hashed entry"
+    );
+
+    // Renewal (`update_subkeys_expiry` -> `renew_subkey_binding`) must find the
+    // valid second hashed back-signature rather than failing on the first entry.
+    let new_expiry = jiff::Timestamp::now()
+        .checked_add(jiff::Span::new().hours(24 * 365))
+        .unwrap();
+    let renewed_bytes =
+        update_subkeys_expiry(&merged_bytes, &[sign_fp_hex.as_str()], new_expiry, "").expect(
+            "update_subkeys_expiry must select the valid back-signature across all hashed entries",
+        );
+    let renewed_sec = parse_sec(&renewed_bytes);
+    let renewed_sk = renewed_sec
+        .secret_subkeys
+        .iter()
+        .find(|sk| sk.key.fingerprint() == sign_fp)
+        .expect("renewed signing subkey present");
+    let newest_binding = renewed_sk
+        .signatures
+        .iter()
+        .max_by_key(|s| s.created().map(|t| t.as_secs()).unwrap_or(0))
+        .expect("renewed binding present");
+    newest_binding
+        .embedded_signature()
+        .expect("renewed binding carries the verified back-signature")
+        .verify_primary_key_binding(&sign_pub, primary.public_key())
+        .expect("renewed binding's back-signature must verify cleanly");
+
+    // Negative check: renewal must still fail when the binding's ONLY hashed
+    // EmbeddedSignature is invalid.
+    let mut bad_cfg =
+        SignatureConfig::from_key(&mut rand::rng(), primary, SignatureType::SubkeyBinding).unwrap();
+    bad_cfg.hashed_subpackets = vec![
+        Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap(),
+        Subpacket::regular(SubpacketData::IssuerFingerprint(primary.fingerprint())).unwrap(),
+        Subpacket::regular(SubpacketData::KeyFlags(flags)).unwrap(),
+        Subpacket::regular(SubpacketData::EmbeddedSignature(Box::new(bogus_backsig))).unwrap(),
+    ];
+    let bad_binding = bad_cfg
+        .sign_subkey_binding(primary, primary.public_key(), &Password::empty(), &sign_pub)
+        .unwrap();
+    let mut invalid_sec = base_sec;
+    invalid_sec.secret_subkeys.push(SignedSecretSubKey::new(
+        alice_sign.key.clone(),
+        vec![bad_binding],
+    ));
+    assert!(
+        update_subkeys_expiry(
+            &invalid_sec.to_bytes().unwrap(),
+            &[sign_fp_hex.as_str()],
+            new_expiry,
+            "",
+        )
+        .is_err(),
+        "update_subkeys_expiry must still reject a signing binding whose only back-signature is invalid"
+    );
 }

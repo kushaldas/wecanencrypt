@@ -809,13 +809,30 @@ fn renew_subkey_binding(
         Subpacket::regular(SubpacketData::KeyExpirationTime(expiry))?,
     ];
     // The subkey's back signature covers the same two key packets after renewal.
-    if let Some(backsig) = binding.embedded_signature() {
-        backsig.verify_primary_key_binding(subkey, primary.public_key())?;
+    // Scan every EmbeddedSignature subpacket (both hashed and unhashed) so an
+    // invalid earlier hashed entry cannot shadow a valid back-signature, while
+    // preserving the original OpenPGP verification error if none verify.
+    let mut first_err = None;
+    let mut valid_backsig = None;
+    for backsig in crate::internal::subkey_binding_embedded_signatures(binding) {
+        match backsig.verify_primary_key_binding(subkey, primary.public_key()) {
+            Ok(()) => {
+                valid_backsig = Some(backsig);
+                break;
+            }
+            Err(err) => {
+                first_err.get_or_insert(err);
+            }
+        }
+    }
+    if let Some(backsig) = valid_backsig {
         config
             .hashed_subpackets
             .push(Subpacket::regular(SubpacketData::EmbeddedSignature(
                 Box::new(backsig.clone()),
             ))?);
+    } else if let Some(err) = first_err {
+        return Err(err.into());
     }
     if primary.version() <= KeyVersion::V4 {
         config.unhashed_subpackets = vec![Subpacket::regular(SubpacketData::IssuerKeyId(
