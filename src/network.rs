@@ -244,20 +244,41 @@ impl Identifier {
     }
 }
 
+/// Maximum embedded back-signature cryptographic verification attempts allowed
+/// across a single VKS subkey lookup response.
+///
+/// Bounds worst-case CPU work against attacker-controlled keyserver responses
+/// that prepend many invalid unhashed `EmbeddedSignature` subpackets (or
+/// repeat matching subkey packets), while still allowing valid back-signatures
+/// that follow a small number of earlier invalid hashed or unhashed entries.
+#[cfg(feature = "network")]
+const MAX_LOOKUP_BACKSIG_VERIFY_ATTEMPTS: usize = 32;
+
 /// Require a signing subkey's back signature on the latest verified binding.
 /// An older binding cannot supply a missing back signature.
+///
+/// Inspects `EmbeddedSignature` subpackets across both hashed and unhashed
+/// areas via [`crate::internal::verified_subkey_backsig_budgeted`] using a
+/// shared per-lookup attempt budget (`remaining_backsig_attempts`), failing
+/// closed once the budget is exhausted so an untrusted keyserver response
+/// cannot force unbounded cryptographic checks.
 #[cfg(feature = "network")]
 fn has_verified_lookup_binding(
     primary: &pgp::packet::PublicKey,
     subkey: &pgp::composed::SignedPublicSubKey,
+    remaining_backsig_attempts: &mut usize,
 ) -> bool {
     let Some(binding) = most_recent_verified_binding_sig(primary, subkey) else {
         return false;
     };
     !subkey_binding_can_sign(binding)
-        || binding
-            .embedded_signature()
-            .is_some_and(|sig| sig.verify_primary_key_binding(&subkey.key, primary).is_ok())
+        || crate::internal::verified_subkey_backsig_budgeted(
+            primary,
+            &subkey.key,
+            binding,
+            remaining_backsig_attempts,
+        )
+        .is_some()
 }
 
 /// A server may return the primary certificate for a subkey lookup. Require
@@ -281,9 +302,11 @@ fn fetch_by_identifier(input: &str, keyserver: Option<&str>, kind: Identifier) -
     let id = id.to_ascii_uppercase();
     let (key, armored) = vks_get(keyserver, endpoint, &id)?;
     let primary = &key.primary_key;
+    let mut remaining_backsig_attempts = MAX_LOOKUP_BACKSIG_VERIFY_ATTEMPTS;
     if !kind.matches(primary, &id)
         && !key.public_subkeys.iter().any(|subkey| {
-            kind.matches(&subkey.key, &id) && has_verified_lookup_binding(primary, subkey)
+            kind.matches(&subkey.key, &id)
+                && has_verified_lookup_binding(primary, subkey, &mut remaining_backsig_attempts)
         })
     {
         return Err(Error::KeyNotFound(format!(
@@ -918,6 +941,233 @@ mod tests {
             // An excessive declared length must fail before reading any bytes.
             assert_eq!(reader.position(), if length == Some(5) { 0 } else { 5 });
         }
+    }
+
+    #[cfg(feature = "network")]
+    #[test]
+    fn lookup_binding_accepts_valid_backsig_after_invalid_hashed_entry() {
+        use pgp::packet::{KeyFlags, SignatureConfig, SignatureType, Subpacket, SubpacketData};
+        use pgp::types::{KeyDetails, Password, Timestamp};
+
+        let alice = crate::create_key_simple("", &["alice@example.org"]).unwrap();
+        let mallory = crate::create_key_simple("", &["mallory@evil.example"]).unwrap();
+        let alice_sec = crate::internal::parse_secret_key(&alice.secret_key).unwrap();
+        let mallory_sec = crate::internal::parse_secret_key(&mallory.secret_key).unwrap();
+
+        let sign_idx = alice_sec
+            .secret_subkeys
+            .iter()
+            .position(|sk| sk.signatures.iter().any(|s| s.key_flags().sign()))
+            .expect("alice has signing subkey");
+        let alice_sign = &alice_sec.secret_subkeys[sign_idx];
+        let mallory_sign = mallory_sec
+            .secret_subkeys
+            .iter()
+            .find(|sk| sk.signatures.iter().any(|s| s.key_flags().sign()))
+            .expect("mallory has signing subkey");
+
+        let valid_backsig = alice_sign
+            .key
+            .sign_primary_key_binding(
+                &mut rand::rng(),
+                alice_sec.primary_key.public_key(),
+                &Password::empty(),
+            )
+            .unwrap();
+        let bogus_backsig = mallory_sign
+            .key
+            .sign_primary_key_binding(
+                &mut rand::rng(),
+                mallory_sec.primary_key.public_key(),
+                &Password::empty(),
+            )
+            .unwrap();
+
+        let mut flags = KeyFlags::default();
+        flags.set_sign(true);
+
+        // Binding whose hashed subpackets put the invalid EmbeddedSignature FIRST
+        // and the valid back-signature SECOND.
+        let mut cfg = SignatureConfig::from_key(
+            &mut rand::rng(),
+            &alice_sec.primary_key,
+            SignatureType::SubkeyBinding,
+        )
+        .unwrap();
+        cfg.hashed_subpackets = vec![
+            Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap(),
+            Subpacket::regular(SubpacketData::IssuerFingerprint(
+                alice_sec.primary_key.fingerprint(),
+            ))
+            .unwrap(),
+            Subpacket::regular(SubpacketData::KeyFlags(flags.clone())).unwrap(),
+            Subpacket::regular(SubpacketData::EmbeddedSignature(Box::new(
+                bogus_backsig.clone(),
+            )))
+            .unwrap(),
+            Subpacket::regular(SubpacketData::EmbeddedSignature(Box::new(valid_backsig))).unwrap(),
+        ];
+        let binding_with_valid_second = cfg
+            .sign_subkey_binding(
+                &alice_sec.primary_key,
+                alice_sec.primary_key.public_key(),
+                &Password::empty(),
+                alice_sign.key.public_key(),
+            )
+            .unwrap();
+
+        let mut subkey_pub = alice_sec.to_public_key().public_subkeys[sign_idx].clone();
+        subkey_pub.signatures = vec![binding_with_valid_second];
+        let mut budget = MAX_LOOKUP_BACKSIG_VERIFY_ATTEMPTS;
+        assert!(
+            has_verified_lookup_binding(
+                alice_sec.primary_key.public_key(),
+                &subkey_pub,
+                &mut budget
+            ),
+            "VKS subkey lookup must accept a valid back-signature following an invalid hashed entry"
+        );
+        assert_eq!(
+            budget,
+            MAX_LOOKUP_BACKSIG_VERIFY_ATTEMPTS - 2,
+            "lookup must charge exactly 2 back-signature attempts (1 invalid + 1 valid)"
+        );
+
+        // Binding with ONLY the invalid hashed EmbeddedSignature must still be rejected.
+        let mut bad_cfg = SignatureConfig::from_key(
+            &mut rand::rng(),
+            &alice_sec.primary_key,
+            SignatureType::SubkeyBinding,
+        )
+        .unwrap();
+        bad_cfg.hashed_subpackets = vec![
+            Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap(),
+            Subpacket::regular(SubpacketData::IssuerFingerprint(
+                alice_sec.primary_key.fingerprint(),
+            ))
+            .unwrap(),
+            Subpacket::regular(SubpacketData::KeyFlags(flags.clone())).unwrap(),
+            Subpacket::regular(SubpacketData::EmbeddedSignature(Box::new(
+                bogus_backsig.clone(),
+            )))
+            .unwrap(),
+        ];
+        let binding_only_invalid = bad_cfg
+            .sign_subkey_binding(
+                &alice_sec.primary_key,
+                alice_sec.primary_key.public_key(),
+                &Password::empty(),
+                alice_sign.key.public_key(),
+            )
+            .unwrap();
+        subkey_pub.signatures = vec![binding_only_invalid];
+        let mut budget_bad = MAX_LOOKUP_BACKSIG_VERIFY_ATTEMPTS;
+        assert!(
+            !has_verified_lookup_binding(
+                alice_sec.primary_key.public_key(),
+                &subkey_pub,
+                &mut budget_bad
+            ),
+            "VKS subkey lookup must reject a signing binding whose only hashed back-signature is invalid"
+        );
+
+        // Flood protection: a valid unhashed back-signature placed AFTER
+        // `MAX_LOOKUP_BACKSIG_VERIFY_ATTEMPTS` invalid unhashed entries must
+        // fail closed at the lookup budget rather than verifying all entries,
+        // while a valid entry placed within budget succeeds.
+        let mut bare_cfg = SignatureConfig::from_key(
+            &mut rand::rng(),
+            &alice_sec.primary_key,
+            SignatureType::SubkeyBinding,
+        )
+        .unwrap();
+        bare_cfg.hashed_subpackets = vec![
+            Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap(),
+            Subpacket::regular(SubpacketData::IssuerFingerprint(
+                alice_sec.primary_key.fingerprint(),
+            ))
+            .unwrap(),
+            Subpacket::regular(SubpacketData::KeyFlags(flags)).unwrap(),
+        ];
+        let bare_binding = bare_cfg
+            .sign_subkey_binding(
+                &alice_sec.primary_key,
+                alice_sec.primary_key.public_key(),
+                &Password::empty(),
+                alice_sign.key.public_key(),
+            )
+            .unwrap();
+        let valid_backsig_2 = alice_sign
+            .key
+            .sign_primary_key_binding(
+                &mut rand::rng(),
+                alice_sec.primary_key.public_key(),
+                &Password::empty(),
+            )
+            .unwrap();
+
+        // Within budget: (MAX - 1) invalid entries followed by 1 valid entry -> accepted.
+        let mut within_budget_binding = bare_binding.clone();
+        for _ in 0..(MAX_LOOKUP_BACKSIG_VERIFY_ATTEMPTS - 1) {
+            within_budget_binding
+                .unhashed_subpacket_push(
+                    Subpacket::regular(SubpacketData::EmbeddedSignature(Box::new(
+                        bogus_backsig.clone(),
+                    )))
+                    .unwrap(),
+                )
+                .unwrap();
+        }
+        within_budget_binding
+            .unhashed_subpacket_push(
+                Subpacket::regular(SubpacketData::EmbeddedSignature(Box::new(
+                    valid_backsig_2.clone(),
+                )))
+                .unwrap(),
+            )
+            .unwrap();
+        subkey_pub.signatures = vec![within_budget_binding];
+        let mut budget_within = MAX_LOOKUP_BACKSIG_VERIFY_ATTEMPTS;
+        assert!(
+            has_verified_lookup_binding(
+                alice_sec.primary_key.public_key(),
+                &subkey_pub,
+                &mut budget_within
+            ),
+            "valid back-signature on the final budgeted attempt must still be accepted"
+        );
+        assert_eq!(budget_within, 0);
+
+        // Over budget: `MAX_LOOKUP_BACKSIG_VERIFY_ATTEMPTS` invalid entries
+        // followed by a valid entry (and 100 more) must fail closed at 0 budget.
+        let mut flooded_binding = bare_binding;
+        for _ in 0..MAX_LOOKUP_BACKSIG_VERIFY_ATTEMPTS {
+            flooded_binding
+                .unhashed_subpacket_push(
+                    Subpacket::regular(SubpacketData::EmbeddedSignature(Box::new(
+                        bogus_backsig.clone(),
+                    )))
+                    .unwrap(),
+                )
+                .unwrap();
+        }
+        flooded_binding
+            .unhashed_subpacket_push(
+                Subpacket::regular(SubpacketData::EmbeddedSignature(Box::new(valid_backsig_2)))
+                    .unwrap(),
+            )
+            .unwrap();
+        subkey_pub.signatures = vec![flooded_binding];
+        let mut budget_flood = MAX_LOOKUP_BACKSIG_VERIFY_ATTEMPTS;
+        assert!(
+            !has_verified_lookup_binding(
+                alice_sec.primary_key.public_key(),
+                &subkey_pub,
+                &mut budget_flood
+            ),
+            "lookup must fail closed once MAX_LOOKUP_BACKSIG_VERIFY_ATTEMPTS is exhausted"
+        );
+        assert_eq!(budget_flood, 0);
     }
 
     #[test]

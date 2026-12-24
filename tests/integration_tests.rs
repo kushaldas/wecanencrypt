@@ -2182,34 +2182,43 @@ mod merge_secret_dispatch {
         let victim_sec = parse_sec(&victim.secret_key);
         let attacker_sec = parse_sec(&attacker.secret_key);
         let poisoned_uid = "Mallory <mallory@example.com>";
-        let poisoned_public = public_with_extra_user(
-            &victim_sec,
-            attacker_signed_uid(&attacker_sec, poisoned_uid),
-        );
+        let forged_user = attacker_signed_uid(&attacker_sec, poisoned_uid);
+        let poisoned_public = public_with_extra_user(&victim_sec, forged_user.clone());
 
+        // ADR 0009: merge_keys itself must reject incoming UIDs that lack a
+        // verified self-certification from the primary key.
         let merged = merge_keys(&victim.secret_key, &poisoned_public).unwrap();
         let merged_sec = parse_sec(&merged);
         assert!(
-            merged_sec
+            !merged_sec
                 .details
                 .users
                 .iter()
                 .any(|user| std::str::from_utf8(user.id.id()).unwrap_or("") == poisoned_uid),
-            "poisoned UID must be present before maintenance for the regression to be meaningful"
+            "merge_keys must drop an incoming UID without a verified self-certification"
         );
+
+        // Defense-in-depth: even if a pre-existing stored secret key already
+        // contains an unverified UID (e.g. imported before ADR 0009),
+        // update_primary_expiry must still refuse to self-certify it.
+        let mut pre_poisoned = victim_sec.clone();
+        pre_poisoned.details.users.push(forged_user);
+        let pre_poisoned_bytes = pre_poisoned.to_bytes().unwrap();
         assert!(
-            !uid_has_verified_self_cert(&merged_sec, poisoned_uid),
+            !uid_has_verified_self_cert(&pre_poisoned, poisoned_uid),
             "poisoned UID must not start with a victim self-certification"
         );
 
         let future = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(24 * 365);
-        let renewed = wecanencrypt::update_primary_expiry(&merged, future, TEST_PASSWORD).unwrap();
+        let renewed =
+            wecanencrypt::update_primary_expiry(&pre_poisoned_bytes, future, TEST_PASSWORD)
+                .unwrap();
         let renewed_sec = parse_sec(&renewed);
 
         assert!(
             !uid_has_verified_self_cert(&renewed_sec, poisoned_uid),
             "primary expiry maintenance must not create the first valid self-certification \
-             for an unverified merged UID"
+             for an unverified UID"
         );
     }
 
@@ -2220,32 +2229,41 @@ mod merge_secret_dispatch {
         let victim_sec = parse_sec(&victim.secret_key);
         let attacker_sec = parse_sec(&attacker.secret_key);
         let attacker_public = attacker_sec.to_public_key();
-        let poisoned_fp = attacker_public
+        let poisoned_subkey = attacker_public
             .public_subkeys
             .first()
             .expect("attacker key has a public subkey")
-            .key
-            .fingerprint();
+            .clone();
+        let poisoned_fp = poisoned_subkey.key.fingerprint();
         let poisoned_fp_hex = fingerprint_hex(&poisoned_fp);
         let poisoned_public = public_with_attacker_subkeys(&victim_sec, &attacker_sec);
 
+        // ADR 0009: merge_keys itself must reject incoming public subkeys
+        // that lack a verified binding signature from the primary key.
         let merged = merge_keys(&victim.secret_key, &poisoned_public).unwrap();
         let merged_sec = parse_sec(&merged);
         assert!(
-            merged_sec
+            !merged_sec
                 .public_subkeys
                 .iter()
                 .any(|subkey| subkey.key.fingerprint() == poisoned_fp),
-            "poisoned public subkey must be present before maintenance"
+            "merge_keys must drop an incoming public subkey without a verified binding"
         );
+
+        // Defense-in-depth: even if a pre-existing stored secret key already
+        // contains an unverified public subkey, update_subkeys_expiry must
+        // refuse to bind it.
+        let mut pre_poisoned = victim_sec.clone();
+        pre_poisoned.public_subkeys.push(poisoned_subkey);
+        let pre_poisoned_bytes = pre_poisoned.to_bytes().unwrap();
         assert!(
-            !public_subkey_has_verified_binding(&merged_sec, &poisoned_fp),
+            !public_subkey_has_verified_binding(&pre_poisoned, &poisoned_fp),
             "poisoned public subkey must not start with a victim binding"
         );
 
         let future = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(24 * 365);
         let renewed = wecanencrypt::update_subkeys_expiry(
-            &merged,
+            &pre_poisoned_bytes,
             &[&poisoned_fp_hex],
             future,
             TEST_PASSWORD,
@@ -2256,7 +2274,7 @@ mod merge_secret_dispatch {
         assert!(
             !public_subkey_has_verified_binding(&renewed_sec, &poisoned_fp),
             "subkey expiry maintenance must not create the first valid binding \
-             for an unverified merged public subkey"
+             for an unverified public subkey"
         );
     }
 
