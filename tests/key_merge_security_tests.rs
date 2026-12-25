@@ -2716,7 +2716,14 @@ fn multiple_hashed_embedded_backsigs_survive_merge_and_subkey_renewal() {
     let newest_binding = renewed_sk
         .signatures
         .iter()
-        .max_by_key(|s| s.created().map(|t| t.as_secs()).unwrap_or(0))
+        // Renewal retains the historical binding, and both signatures can be
+        // issued in the same second. The new one adds the requested expiry.
+        .max_by_key(|s| {
+            (
+                s.created().map(|t| t.as_secs()).unwrap_or(0),
+                s.key_expiration_time().is_some(),
+            )
+        })
         .expect("renewed binding present");
     newest_binding
         .embedded_signature()

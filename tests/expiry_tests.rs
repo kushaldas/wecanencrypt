@@ -1596,10 +1596,9 @@ mod v6_direct_signatures {
             )
             .unwrap();
             cfg.hashed_subpackets = vec![
-                Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::from_secs(
-                    START + 30,
-                )))
-                .unwrap(),
+                // The generated subkey binding is timestamped at key
+                // generation, not at the synthetic historical START.
+                Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap(),
                 Subpacket::regular(SubpacketData::IssuerFingerprint(
                     signing_subkey.key.fingerprint(),
                 ))

@@ -69,10 +69,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   signatures made by a primary key.
 - Bound decompressed message payload size (64 MiB cap) and compression nesting
   depth across software decryption, smartcard decryption, and inline
-  verification to prevent decompression-bomb OOM DoS.
+  verification to prevent decompression-bomb OOM DoS. Limit decoded packet
+  bytes and signature metadata before parsing compressed layers.
 - Verify all signatures on co-signed inline OpenPGP messages instead of only
-  signature index `0`, sharing one back-signature verification budget across
-  all candidates.
+  signature index `0`, sharing back-signature and data-signature verification
+  budgets across all candidates. Retain binding history during software and
+  card renewal so historical signatures use their creation-time authority.
 - Reject V4 recipients with `Error::KeyVersionMismatch` in `encrypt_bytes_v2`,
   `encrypt_bytes_to_multiple_v2`, and `encrypt_bytes_to_multiple_seipd_v2` per
   RFC 9580 §5.1.2 / §5.3.2.

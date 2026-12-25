@@ -12,7 +12,9 @@
 use crate::error::{Error, Result};
 use crate::internal::{extract_uid_email, verified_uid_states_at};
 #[cfg(feature = "network")]
-use crate::internal::{fingerprint_to_hex, keyid_to_hex, most_recent_verified_binding_sig};
+use crate::internal::{
+    fingerprint_to_hex, keyid_to_hex, most_recent_verified_binding_sig_with_backsig_budgeted,
+};
 use pgp::composed::{Deserializable, SignedPublicKey};
 use pgp::ser::Serialize;
 use pgp::types::{KeyDetails, Timestamp};
@@ -255,15 +257,7 @@ fn has_verified_lookup_binding(
     subkey: &pgp::composed::SignedPublicSubKey,
     budget: &mut crate::internal::PolicyVerifyBudget,
 ) -> bool {
-    let Some(binding) = most_recent_verified_binding_sig(primary, subkey, budget) else {
-        return false;
-    };
-    crate::internal::subkey_binding_satisfies_backsig_budgeted(
-        primary,
-        &subkey.key,
-        binding,
-        &mut budget.backsig_attempts,
-    )
+    most_recent_verified_binding_sig_with_backsig_budgeted(primary, subkey, budget).is_some()
 }
 
 /// A server may return the primary certificate for a subkey lookup. Require

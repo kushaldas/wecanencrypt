@@ -6,9 +6,9 @@ use pgp::types::{KeyDetails, KeyVersion, PublicParams};
 use rusqlite::{params, Connection};
 
 use crate::internal::{
-    direct_signature_order, fingerprint_to_hex, get_algorithm_name, get_key_bit_size,
-    get_key_expiration, keyid_to_hex, most_recent_verified_subkey_binding, parse_key,
-    primary_expiration_from_signature, subkey_binding_satisfies_backsig_budgeted,
+    direct_signature_order, equivalent_binding_with_valid_backsig_budgeted, fingerprint_to_hex,
+    get_algorithm_name, get_key_bit_size, get_key_expiration, keyid_to_hex,
+    most_recent_verified_subkey_binding, parse_key, primary_expiration_from_signature,
     summary_primary_uid_at, system_time_to_datetime, v4_expiry_windows,
     verified_primary_revocation, verify_key_self_sig,
 };
@@ -354,14 +354,23 @@ fn migrate_v4_body(conn: &Connection) -> rusqlite::Result<()> {
 /// rows are skipped (a log line is the only side-effect) so a single
 /// corrupt key can't block the migration.
 fn backfill_v4(conn: &Connection) -> rusqlite::Result<()> {
-    let mut stmt = conn.prepare("SELECT fingerprint, key_data FROM keys")?;
-    let rows: Vec<(String, Vec<u8>)> = stmt
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+    let mut stmt = conn.prepare("SELECT fingerprint FROM keys ORDER BY rowid ASC")?;
+    let fingerprints: Vec<String> = stmt
+        .query_map([], |row| row.get(0))?
         .filter_map(|r| r.ok())
         .collect();
     drop(stmt);
 
-    for (fingerprint, key_data) in rows {
+    let mut select = conn.prepare("SELECT key_data FROM keys WHERE fingerprint = ?1")?;
+    for fingerprint in fingerprints {
+        let mut rows = select.query([&fingerprint])?;
+        let Some(row) = rows.next()? else { continue };
+        let Ok(bytes) = row.get_ref(0)?.as_blob() else {
+            log::warn!("v4 backfill: skipping invalid key data for {fingerprint}");
+            continue;
+        };
+        let key_data = bytes.to_vec();
+        drop(rows);
         let (public_key, _is_secret) = match parse_key(&key_data) {
             Ok(pk) => pk,
             Err(e) => {
@@ -568,15 +577,22 @@ fn migrate_v8(conn: &Connection) -> rusqlite::Result<()> {
 /// Refresh current certificate policy and subkey indexes for v8 stores.
 /// Keep opaque certificates' existing cache until a build can parse them.
 fn migrate_v9(conn: &Connection) -> rusqlite::Result<()> {
-    let mut stmt = conn.prepare("SELECT fingerprint, key_data FROM keys")?;
-    let rows = stmt
-        .query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
-        })?
+    let mut stmt = conn.prepare("SELECT fingerprint FROM keys ORDER BY rowid ASC")?;
+    let fingerprints = stmt
+        .query_map([], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(stmt);
 
-    for (fingerprint, bytes) in rows {
+    let mut select = conn.prepare("SELECT key_data FROM keys WHERE fingerprint = ?1")?;
+    for fingerprint in fingerprints {
+        let mut rows = select.query([&fingerprint])?;
+        let Some(row) = rows.next()? else { continue };
+        let Ok(bytes) = row.get_ref(0)?.as_blob() else {
+            log::warn!("Skipping invalid key data for {fingerprint} during policy refresh");
+            continue;
+        };
+        let bytes = bytes.to_vec();
+        drop(rows);
         match parse_key(&bytes) {
             Ok((key, _)) => {
                 if matches!(
@@ -746,15 +762,16 @@ pub(super) fn index_key_subkeys(
             )?;
         }
 
-        if !subkey_binding_satisfies_backsig_budgeted(
+        let Some(binding) = equivalent_binding_with_valid_backsig_budgeted(
             &key.primary_key,
-            &primary_subkey.key,
+            sigs,
             binding,
-            &mut policy_budget.backsig_attempts,
-        ) {
+            &primary_subkey.key,
+            &mut policy_budget,
+        ) else {
             // Signing subkey lacks a valid primary-key binding back-signature.
             continue;
-        }
+        };
 
         let flags = binding.key_flags();
         let key_type = if flags.sign() {

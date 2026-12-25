@@ -374,6 +374,58 @@ pub(crate) const MAX_DECOMPRESSED_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 /// rejecting a message as malformed.
 pub(crate) const MAX_COMPRESSION_LAYERS: usize = 8;
 
+/// Bound metadata and packet scanning before rPGP yields a message body.
+pub(crate) const MAX_MESSAGE_SIGNATURE_PACKETS: usize = 512;
+pub(crate) const MAX_MESSAGE_PACKETS: usize = 4_096;
+
+pub(crate) fn check_message_signature_count(count: usize) -> Result<()> {
+    if count > MAX_MESSAGE_SIGNATURE_PACKETS {
+        return Err(Error::InvalidInput(format!(
+            "OpenPGP message exceeds maximum signature packet count ({MAX_MESSAGE_SIGNATURE_PACKETS})"
+        )));
+    }
+    Ok(())
+}
+
+fn check_message_packet_metadata_reader(reader: impl std::io::BufRead) -> Result<()> {
+    let mut packets = pgp::packet::PacketParser::new(reader);
+    let mut signatures = 0usize;
+    let mut total_packets = 0usize;
+    while let Some(packet) = packets.next_ref() {
+        let packet = packet.map_err(|e| Error::Parse(e.to_string()))?;
+        total_packets += 1;
+        if total_packets > MAX_MESSAGE_PACKETS {
+            return Err(Error::InvalidInput(format!(
+                "OpenPGP message exceeds maximum packet count ({MAX_MESSAGE_PACKETS})"
+            )));
+        }
+        if matches!(
+            packet.packet_header().tag(),
+            pgp::types::Tag::Signature | pgp::types::Tag::OnePassSignature
+        ) {
+            signatures += 1;
+            check_message_signature_count(signatures)?;
+        }
+        packet.skip().map_err(|e| Error::Parse(e.to_string()))?;
+    }
+    Ok(())
+}
+
+fn check_message_packet_metadata(bytes: &[u8]) -> Result<()> {
+    check_message_packet_metadata_reader(Cursor::new(bytes))
+}
+
+/// Scan outer signature metadata before rPGP's parser stores it. The scanner
+/// skips packet bodies and therefore does not allocate per signature.
+pub(crate) fn check_message_input_metadata(input: &[u8]) -> Result<()> {
+    let mut dearmor = pgp::armor::Dearmor::new(Cursor::new(input));
+    if dearmor.read_header().is_ok() {
+        check_message_packet_metadata_reader(std::io::BufReader::new(dearmor))
+    } else {
+        check_message_packet_metadata(input)
+    }
+}
+
 /// Unwrap nested OpenPGP Compressed Data layers up to [`MAX_COMPRESSION_LAYERS`].
 ///
 /// Returns `(unwrapped_message, was_compressed)`.
@@ -388,9 +440,30 @@ pub(crate) fn decompress_message_bounded(
                 "OpenPGP message exceeds maximum compression nesting depth ({MAX_COMPRESSION_LAYERS})"
             )));
         }
-        message = message
-            .decompress()
-            .map_err(|e| Error::Crypto(e.to_string()))?;
+        // rPGP parses leading signature packets inside `decompress()` before
+        // returning a Message. Read and inspect the decoded packet stream first.
+        // Recreate the Message only after the byte and metadata caps pass.
+        message = match message {
+            pgp::composed::Message::Compressed { reader, .. } => {
+                use std::io::Read as _;
+                let mut decoded = Vec::new();
+                reader
+                    .decompress()
+                    .map_err(|e| Error::Crypto(e.to_string()))?
+                    .take((MAX_DECOMPRESSED_MESSAGE_BYTES as u64) + 1)
+                    .read_to_end(&mut decoded)
+                    .map_err(|e| Error::Crypto(e.to_string()))?;
+                if decoded.len() > MAX_DECOMPRESSED_MESSAGE_BYTES {
+                    return Err(Error::InvalidInput(format!(
+                        "OpenPGP decompressed message exceeds maximum allowed size ({MAX_DECOMPRESSED_MESSAGE_BYTES} bytes)"
+                    )));
+                }
+                check_message_packet_metadata(&decoded)?;
+                pgp::composed::Message::from_bytes(Cursor::new(decoded))
+                    .map_err(|e| Error::Parse(e.to_string()))?
+            }
+            _ => unreachable!("is_compressed checked above"),
+        };
         was_compressed = true;
         layers += 1;
     }

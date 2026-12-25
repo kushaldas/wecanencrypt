@@ -306,6 +306,35 @@ pub(crate) fn select_verified_renewal_backsig<'a>(
     }
 }
 
+/// Choose the representation of a verified binding that carries a valid
+/// back-signature, sharing renewal's own verification cache and attempt limit.
+pub(crate) fn equivalent_binding_for_renewal<'a>(
+    primary: &pgp::packet::PublicKey,
+    subkey: &pgp::packet::PublicSubkey,
+    signatures: &'a [Signature],
+    binding: &'a Signature,
+    budget: &mut RenewalBacksigBudget,
+) -> Result<&'a Signature> {
+    if !subkey_binding_can_sign(binding) {
+        return Ok(binding);
+    }
+    let mut first_error = None;
+    for candidate in signatures
+        .iter()
+        .filter(|candidate| crate::keyring::same_signed_content(binding, candidate))
+    {
+        match select_verified_renewal_backsig(primary, subkey, candidate, budget) {
+            Ok(Some(_)) => return Ok(candidate),
+            Ok(None) => {}
+            Err(error) => {
+                first_error.get_or_insert(error);
+            }
+        }
+    }
+    Err(first_error
+        .unwrap_or_else(|| Error::Crypto("No verified back-signature for subkey renewal".into())))
+}
+
 /// Maximum embedded back-signature cryptographic verification attempts allowed
 /// across a single operation (including every candidate subkey and every
 /// message signature in verification, or every subkey in key selection,
@@ -323,9 +352,23 @@ pub(crate) const MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS: usize = 32;
 /// 256-subkey keyring cap plus several historical bindings per subkey.
 pub(crate) const MAX_POLICY_BINDING_VERIFY_ATTEMPTS: usize = 1_024;
 
+/// Shared across every data signature and candidate key in one message.
+pub(crate) const MAX_POLICY_DATA_VERIFY_ATTEMPTS: usize = 512;
+
 pub(crate) struct PolicyVerifyBudget {
     pub(crate) binding_attempts: usize,
     pub(crate) backsig_attempts: usize,
+    data_attempts: usize,
+}
+
+impl PolicyVerifyBudget {
+    pub(crate) fn take_data_attempt(&mut self) -> bool {
+        if self.data_attempts == 0 {
+            return false;
+        }
+        self.data_attempts -= 1;
+        true
+    }
 }
 
 impl Default for PolicyVerifyBudget {
@@ -333,6 +376,7 @@ impl Default for PolicyVerifyBudget {
         Self {
             binding_attempts: MAX_POLICY_BINDING_VERIFY_ATTEMPTS,
             backsig_attempts: MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS,
+            data_attempts: MAX_POLICY_DATA_VERIFY_ATTEMPTS,
         }
     }
 }
@@ -401,18 +445,20 @@ where
 ///
 /// Non-signing bindings (encryption-only, authentication-only, etc.) do not
 /// require a back-signature and return `true`.
-pub(crate) fn subkey_binding_satisfies_backsig_budgeted<K>(
+fn subkey_binding_satisfies_backsig_budgeted<K>(
     primary: &pgp::packet::PublicKey,
     subkey_key: &K,
     binding: &Signature,
-    remaining_attempts: &mut usize,
+    budget: &mut PolicyVerifyBudget,
 ) -> bool
 where
     K: VerifyingKey + Serialize,
 {
-    !subkey_binding_can_sign(binding)
-        || verified_subkey_backsig_budgeted(primary, subkey_key, binding, remaining_attempts)
-            .is_some()
+    if !subkey_binding_can_sign(binding) {
+        return true;
+    }
+    verified_subkey_backsig_budgeted(primary, subkey_key, binding, &mut budget.backsig_attempts)
+        .is_some()
 }
 
 /// Deterministic tie-breaker for subkey binding signatures issued in the same
@@ -428,6 +474,7 @@ pub(crate) fn subkey_binding_order(sig: &Signature) -> impl Ord {
         !flags.sign(),
         !(flags.encrypt_comms() || flags.encrypt_storage()),
         !flags.authentication(),
+        crate::keyring::signed_content_digest(sig),
     )
 }
 
@@ -443,7 +490,7 @@ pub(crate) fn live_verified_subkey_binding_at<'a, K>(
     budget: &mut PolicyVerifyBudget,
 ) -> Option<&'a Signature>
 where
-    K: pgp::types::KeyDetails + pgp::ser::Serialize,
+    K: pgp::types::KeyDetails + pgp::ser::Serialize + VerifyingKey,
 {
     select_verified_subkey_binding(primary, signatures, subkey_key, at, false, budget)
 }
@@ -457,7 +504,7 @@ fn select_verified_subkey_binding<'a, K>(
     budget: &mut PolicyVerifyBudget,
 ) -> Option<&'a Signature>
 where
-    K: pgp::types::KeyDetails + pgp::ser::Serialize,
+    K: pgp::types::KeyDetails + pgp::ser::Serialize + VerifyingKey,
 {
     if budget.binding_attempts == 0 {
         return None;
@@ -468,13 +515,19 @@ where
         .filter(|sig| binding_hash_allowed(sig, subkey_key))
         .filter(|sig| sig.created().is_some_and(|created| created <= at))
         .filter(|sig| allow_historical || is_signature_live_at(sig, at))
+        .map(|sig| {
+            (
+                (is_signature_live_at(sig, at), subkey_binding_order(sig)),
+                sig,
+            )
+        })
         .collect();
+    // Cache the authenticated digest once per candidate; hashing it during
+    // every sort comparison would amplify attacker-supplied large signatures.
+    candidates.sort_unstable_by(|left, right| right.0.cmp(&left.0));
     // Verify newest eligible candidates first. A valid latest binding can be
     // selected without spending attempts on older packet history.
-    candidates.sort_unstable_by_key(|sig| {
-        std::cmp::Reverse((is_signature_live_at(sig, at), subkey_binding_order(sig)))
-    });
-    for sig in candidates {
+    for (_, sig) in candidates {
         if budget.binding_attempts == 0 {
             break;
         }
@@ -484,6 +537,28 @@ where
         }
     }
     None
+}
+
+/// A back-signature can be carried in any copy of the selected authenticated
+/// binding. Defer this scan until the caller has filtered out irrelevant
+/// subkeys, so signing-only keys cannot spend encryption/authentication budget.
+pub(crate) fn equivalent_binding_with_valid_backsig_budgeted<'a, K>(
+    primary: &pgp::packet::PublicKey,
+    signatures: &'a [Signature],
+    binding: &'a Signature,
+    subkey_key: &K,
+    budget: &mut PolicyVerifyBudget,
+) -> Option<&'a Signature>
+where
+    K: VerifyingKey + Serialize,
+{
+    if !subkey_binding_can_sign(binding) {
+        return Some(binding);
+    }
+    signatures.iter().find(|candidate| {
+        crate::keyring::same_signed_content(binding, candidate)
+            && subkey_binding_satisfies_backsig_budgeted(primary, subkey_key, candidate, budget)
+    })
 }
 
 /// Share binding policy between key selection, metadata and renewal.
@@ -501,7 +576,7 @@ pub(crate) fn most_recent_verified_subkey_binding<'a, K>(
     budget: &mut PolicyVerifyBudget,
 ) -> Option<&'a Signature>
 where
-    K: pgp::types::KeyDetails + pgp::ser::Serialize,
+    K: pgp::types::KeyDetails + pgp::ser::Serialize + VerifyingKey,
 {
     select_verified_subkey_binding(
         primary,
@@ -535,15 +610,13 @@ pub(crate) fn most_recent_verified_binding_sig_with_backsig_budgeted<'a>(
     budget: &mut PolicyVerifyBudget,
 ) -> Option<&'a pgp::packet::Signature> {
     let binding = most_recent_verified_binding_sig(primary, subkey, budget)?;
-    if !subkey_binding_satisfies_backsig_budgeted(
+    equivalent_binding_with_valid_backsig_budgeted(
         primary,
-        &subkey.key,
+        &subkey.signatures,
         binding,
-        &mut budget.backsig_attempts,
-    ) {
-        return None;
-    }
-    Some(binding)
+        &subkey.key,
+        budget,
+    )
 }
 
 /// Find the most recent cryptographically verified binding signature for a
@@ -650,16 +723,13 @@ pub(crate) fn verified_usable_subkey_binding_matching_budgeted<'a>(
         return None;
     }
 
-    if !subkey_binding_satisfies_backsig_budgeted(
+    equivalent_binding_with_valid_backsig_budgeted(
         primary,
-        &subkey.key,
+        &subkey.signatures,
         binding,
-        &mut budget.backsig_attempts,
-    ) {
-        return None;
-    }
-
-    Some(binding)
+        &subkey.key,
+        budget,
+    )
 }
 
 /// Return the most recent verified binding only if the secret subkey is usable
@@ -713,16 +783,13 @@ pub(crate) fn verified_usable_secret_subkey_binding_matching_budgeted<'a>(
         return None;
     }
 
-    if !subkey_binding_satisfies_backsig_budgeted(
+    equivalent_binding_with_valid_backsig_budgeted(
         primary,
-        subkey.key.public_key(),
+        &subkey.signatures,
         binding,
-        &mut budget.backsig_attempts,
-    ) {
-        return None;
-    }
-
-    Some(binding)
+        subkey.key.public_key(),
+        budget,
+    )
 }
 
 /// Check if a subkey has the signing capability flag in a live verified
@@ -730,61 +797,29 @@ pub(crate) fn verified_usable_secret_subkey_binding_matching_budgeted<'a>(
 /// binding back-signature (type 0x19) from the subkey over the primary key,
 /// using caller-supplied outer binding and back-signature attempt budgets.
 ///
-/// Evaluates the latest live binding at the current time (preserving
-/// verification after subkey renewal replaces older bindings) and, for
-/// historical data signatures created at `sig_created`, falls back to the
-/// latest binding live at `sig_created` (preserving historical verification
-/// after a binding signature expires while rejecting signatures made with
-/// expired or future-dated bindings).
+/// A data signature's creation time selects its authoritative binding. Renewal
+/// retains old bindings so current flags cannot authorize older signatures.
 pub(crate) fn can_subkey_sign_at_budgeted(
     primary: &pgp::packet::PublicKey,
     subkey: &SignedPublicSubKey,
     sig_created: Option<Timestamp>,
     budget: &mut PolicyVerifyBudget,
 ) -> bool {
-    let now = Timestamp::now();
-    // 1. Check the binding live right now. `update_subkeys_expiry` replaces
-    //    earlier SubkeyBinding packets with a fresh binding timestamped at
-    //    renewal time, so checking `now` keeps pre-renewal signatures valid
-    //    after a key owner renews their subkey.
-    let live_now =
-        live_verified_subkey_binding_at(primary, &subkey.signatures, &subkey.key, now, budget);
-    if let Some(binding) = live_now {
-        if subkey_binding_can_sign(binding)
-            && verified_subkey_backsig_budgeted(
-                primary,
-                &subkey.key,
-                binding,
-                &mut budget.backsig_attempts,
-            )
-            .is_some()
-        {
-            return true;
-        }
-    }
-    // 2. Fallback for historical data signatures whose binding was live at
-    //    `sig_created` even if that binding's SignatureExpirationTime has
-    //    since elapsed. Skip if `at` resolves to the exact same binding packet
-    //    already checked above so we never spend the back-sig budget twice.
-    if let Some(at) = sig_created {
-        if let Some(binding) =
-            live_verified_subkey_binding_at(primary, &subkey.signatures, &subkey.key, at, budget)
-        {
-            if !live_now.is_some_and(|b| std::ptr::eq(b, binding))
-                && subkey_binding_can_sign(binding)
-                && verified_subkey_backsig_budgeted(
-                    primary,
-                    &subkey.key,
-                    binding,
-                    &mut budget.backsig_attempts,
-                )
-                .is_some()
-            {
-                return true;
-            }
-        }
-    }
-    false
+    let at = sig_created.unwrap_or_else(Timestamp::now);
+    let Some(binding) =
+        live_verified_subkey_binding_at(primary, &subkey.signatures, &subkey.key, at, budget)
+    else {
+        return false;
+    };
+    subkey_binding_can_sign(binding)
+        && equivalent_binding_with_valid_backsig_budgeted(
+            primary,
+            &subkey.signatures,
+            binding,
+            &subkey.key,
+            budget,
+        )
+        .is_some()
 }
 
 /// Excludes UID revocations, which rPGP's `is_certification` also includes.

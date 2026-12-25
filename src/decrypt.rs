@@ -17,9 +17,9 @@ use pgp::types::{KeyDetails, Password};
 
 use crate::error::{Error, Result};
 use crate::internal::{
-    can_subkey_sign_at_budgeted, decompress_message_bounded, is_subkey_revoked,
-    message_payload_limit, parse_secret_key, read_message_bounded, verification_scope,
-    VerificationScope,
+    can_subkey_sign_at_budgeted, check_message_signature_count, decompress_message_bounded,
+    is_subkey_revoked, message_payload_limit, parse_secret_key, read_message_bounded,
+    verification_scope, VerificationScope,
 };
 
 /// Decrypt bytes using a secret key.
@@ -294,6 +294,7 @@ where
     };
 
     let n = reader.num_signatures()?;
+    check_message_signature_count(n)?;
     if n == 0 {
         return Ok(DecryptVerifySignature::Unsigned);
     }
@@ -350,6 +351,7 @@ where
 
         if issuer_matches(&issuer_ids, &primary_fp, &primary_kid)
             && scope == VerificationScope::PrimaryAndSubkeys
+            && policy_budget.take_data_attempt()
             && message
                 .verify_nested_explicit(index, &cert.primary_key)
                 .is_ok()
@@ -363,6 +365,7 @@ where
             let sub_kid = hex::encode(sub.legacy_key_id()).to_uppercase();
             if issuer_matches(&issuer_ids, &sub_fp, &sub_kid)
                 && !is_subkey_revoked(&cert.primary_key, sub)
+                && policy_budget.take_data_attempt()
                 && message.verify_nested_explicit(index, &sub.key).is_ok()
                 && can_subkey_sign_at_budgeted(
                     &cert.primary_key,

@@ -417,6 +417,246 @@ fn same_second_subkey_binding_tie_breaker_is_packet_order_independent() {
     );
 }
 
+#[test]
+fn later_sign_binding_does_not_authorize_earlier_auth_only_signature() {
+    let now = Timestamp::now().as_secs();
+    let created = jiff::Timestamp::from_second(i64::from(now - 7_200)).unwrap();
+    let key = create_key(
+        PW,
+        &["Historical <historical@example.org>"],
+        CipherSuite::Cv25519,
+        Some(created),
+        None,
+        None,
+        SubkeyFlags::signing_only(),
+        false,
+        true,
+    )
+    .unwrap();
+    let mut sec = parse_sec(&key.secret_key);
+    let mut auth = KeyFlags::default();
+    auth.set_authentication(true);
+    let mut sign = KeyFlags::default();
+    sign.set_sign(true);
+    let old = make_subkey_binding(
+        &sec,
+        0,
+        Timestamp::from_secs(now - 3_600),
+        None,
+        None,
+        auth,
+        false,
+    );
+    let new = make_subkey_binding(
+        &sec,
+        0,
+        Timestamp::from_secs(now - 60),
+        None,
+        None,
+        sign,
+        true,
+    );
+    sec.secret_subkeys[0].signatures = vec![old, new];
+    let historical = make_data_sig_with_times(
+        &sec,
+        Some(0),
+        b"historical authorization",
+        Timestamp::from_secs(now - 1_800),
+        None,
+    );
+    let historical = DetachedSignature::new(historical).to_bytes().unwrap();
+    assert!(!verify_bytes_detached(
+        &sec_to_pub_bytes(&sec),
+        b"historical authorization",
+        &historical,
+    )
+    .unwrap());
+}
+
+#[test]
+fn software_renewal_retains_historical_signing_authority() {
+    let now = Timestamp::now().as_secs();
+    let created = jiff::Timestamp::from_second(i64::from(now - 7_200)).unwrap();
+    let key = create_key(
+        PW,
+        &["Renewal <renewal@example.org>"],
+        CipherSuite::Cv25519,
+        Some(created),
+        None,
+        None,
+        SubkeyFlags::signing_only(),
+        false,
+        true,
+    )
+    .unwrap();
+    let mut sec = parse_sec(&key.secret_key);
+    let mut sign = KeyFlags::default();
+    sign.set_sign(true);
+    sec.secret_subkeys[0].signatures = vec![make_subkey_binding(
+        &sec,
+        0,
+        Timestamp::from_secs(now - 3_600),
+        None,
+        None,
+        sign,
+        true,
+    )];
+    let historical = make_data_sig_with_times(
+        &sec,
+        Some(0),
+        b"before renewal",
+        Timestamp::from_secs(now - 1_800),
+        None,
+    );
+    let historical = DetachedSignature::new(historical).to_bytes().unwrap();
+    let fp = hex::encode_upper(sec.secret_subkeys[0].key.fingerprint().as_bytes());
+    let expiry = jiff::Timestamp::from_second(i64::from(now + 86_400)).unwrap();
+    let renewed = update_subkeys_expiry(&sec.to_bytes().unwrap(), &[&fp], expiry, PW).unwrap();
+    let renewed_sec = parse_sec(&renewed);
+    assert!(renewed_sec.secret_subkeys[0].signatures.len() >= 2);
+    assert!(verify_bytes_detached(
+        &sec_to_pub_bytes(&renewed_sec),
+        b"before renewal",
+        &historical,
+    )
+    .unwrap());
+}
+
+#[test]
+fn equivalent_binding_copies_find_unhashed_backsig_in_either_order() {
+    let now = Timestamp::now().as_secs();
+    let created = jiff::Timestamp::from_second(i64::from(now - 7_200)).unwrap();
+    let key = create_key(
+        PW,
+        &["Equivalent <equivalent@example.org>"],
+        CipherSuite::Cv25519,
+        Some(created),
+        None,
+        None,
+        SubkeyFlags::signing_only(),
+        false,
+        true,
+    )
+    .unwrap();
+    let sec = parse_sec(&key.secret_key);
+    let mut sign = KeyFlags::default();
+    sign.set_sign(true);
+    let bare = make_subkey_binding(
+        &sec,
+        0,
+        Timestamp::from_secs(now - 60),
+        None,
+        None,
+        sign.clone(),
+        false,
+    );
+    let with_hashed_backsig = make_subkey_binding(
+        &sec,
+        0,
+        Timestamp::from_secs(now - 60),
+        None,
+        None,
+        sign,
+        true,
+    );
+    let backsig = with_hashed_backsig
+        .config()
+        .unwrap()
+        .hashed_subpackets
+        .iter()
+        .find_map(|sp| match &sp.data {
+            SubpacketData::EmbeddedSignature(sig) => Some(sig.as_ref().clone()),
+            _ => None,
+        })
+        .unwrap();
+    let mut with_unhashed_backsig = bare.clone();
+    with_unhashed_backsig
+        .unhashed_subpacket_push(
+            Subpacket::regular(SubpacketData::EmbeddedSignature(Box::new(backsig))).unwrap(),
+        )
+        .unwrap();
+    for copies in [
+        vec![bare.clone(), with_unhashed_backsig.clone()],
+        vec![with_unhashed_backsig.clone(), bare.clone()],
+    ] {
+        let mut candidate = sec.clone();
+        candidate.secret_subkeys[0].signatures = copies;
+        let bytes = candidate.to_bytes().unwrap();
+        let sig = sign_bytes_detached(&bytes, b"equivalent bindings", PW).unwrap();
+        assert!(verify_bytes_detached(
+            &sec_to_pub_bytes(&candidate),
+            b"equivalent bindings",
+            sig.as_bytes()
+        )
+        .unwrap());
+    }
+}
+
+#[test]
+fn distinct_same_second_sign_bindings_are_order_independent() {
+    let now = Timestamp::now().as_secs();
+    let created = jiff::Timestamp::from_second(i64::from(now - 7_200)).unwrap();
+    let key = create_key(
+        PW,
+        &["Tie <tie@example.org>"],
+        CipherSuite::Cv25519,
+        Some(created),
+        None,
+        None,
+        SubkeyFlags::signing_only(),
+        false,
+        true,
+    )
+    .unwrap();
+    let sec = parse_sec(&key.secret_key);
+    let mut flags = KeyFlags::default();
+    flags.set_sign(true);
+    let bare = make_subkey_binding(
+        &sec,
+        0,
+        Timestamp::from_secs(now - 60),
+        None,
+        None,
+        flags.clone(),
+        false,
+    );
+    let backed = make_subkey_binding(
+        &sec,
+        0,
+        Timestamp::from_secs(now - 60),
+        None,
+        None,
+        flags,
+        true,
+    );
+    let mut outcomes = Vec::new();
+    for copies in [
+        vec![bare.clone(), backed.clone()],
+        vec![backed.clone(), bare.clone()],
+    ] {
+        let mut candidate = sec.clone();
+        candidate.secret_subkeys[0].signatures = copies;
+        let bytes = candidate.to_bytes().unwrap();
+        let info = parse_key_bytes(&sec_to_pub_bytes(&candidate), false).unwrap();
+        let data = b"same-second tie";
+        let signature = DetachedSignature::new(make_data_sig_with_times(
+            &candidate,
+            Some(0),
+            data,
+            Timestamp::now(),
+            None,
+        ))
+        .to_bytes()
+        .unwrap();
+        outcomes.push((
+            sign_bytes_detached(&bytes, data, PW).is_ok(),
+            verify_bytes_detached(&sec_to_pub_bytes(&candidate), data, &signature).unwrap(),
+            info.subkeys.first().map(|subkey| subkey.key_type),
+        ));
+    }
+    assert_eq!(outcomes[0], outcomes[1]);
+}
+
 // =========================================================================
 // F-04: Data signature SignatureExpirationTime & future creation timestamps
 // =========================================================================
@@ -1075,6 +1315,67 @@ fn decompression_bomb_rejected_across_decrypt_and_verify_paths() {
 // =========================================================================
 // F-18: Co-signed inline message verification (all signature indices)
 // =========================================================================
+
+#[test]
+fn compressed_metadata_flood_is_rejected_before_signature_parsing() {
+    let key = create_key_simple(PW, &["Metadata <metadata@example.org>"]).unwrap();
+    let mut decoded = Vec::new();
+    // A one-pass signature packet has a fixed 13-byte V3 body. Its crypto
+    // fields need not be valid because the metadata limit precedes parsing.
+    for _ in 0..513 {
+        decoded.extend_from_slice(&[0xC4, 13, 3, 0, 8, 22]);
+        decoded.extend_from_slice(&[0; 8]);
+        decoded.push(1);
+    }
+    decoded.extend_from_slice(&[0xCB, 7, b'b', 0, 0, 0, 0, 0, b'x']);
+    let mut compressed_body = vec![0]; // OpenPGP uncompressed algorithm.
+    compressed_body.extend_from_slice(&decoded);
+    let len = compressed_body.len();
+    let mut message = vec![0xC8]; // New-format Compressed Data packet.
+    message.push(192 + ((len - 192) >> 8) as u8);
+    message.push(((len - 192) & 0xff) as u8);
+    message.extend_from_slice(&compressed_body);
+
+    assert!(matches!(
+        verify_bytes(key.public_key.as_bytes(), &message),
+        Err(Error::InvalidInput(_))
+    ));
+    assert!(matches!(
+        verify_and_extract_bytes(key.public_key.as_bytes(), &message),
+        Err(Error::InvalidInput(_))
+    ));
+    // The outer scanner must also cap an uncompressed signature flood.
+    assert!(matches!(
+        verify_bytes(key.public_key.as_bytes(), &decoded),
+        Err(Error::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn invalid_inline_cosignature_flood_is_bounded() {
+    let key = create_key_simple(PW, &["Flood <flood@example.org>"]).unwrap();
+    let sec = parse_sec(&key.secret_key);
+    let payload = b"co-signature verification budget payload";
+    let mut rng = rand::rng();
+    let mut builder = MessageBuilder::from_bytes("", payload.to_vec());
+    // Two subkey candidates plus the primary can otherwise perform 600
+    // cryptographic checks for these 200 invalid signatures.
+    for _ in 0..200 {
+        builder.sign(
+            &sec.secret_subkeys[1].key,
+            Password::from(PW),
+            HashAlgorithm::Sha256,
+        );
+    }
+    let mut signed = builder.to_vec(&mut rng).unwrap();
+    let offset = signed
+        .windows(payload.len())
+        .position(|window| window == payload)
+        .unwrap();
+    signed[offset] ^= 1;
+    assert!(!verify_bytes(key.public_key.as_bytes(), &signed).unwrap());
+    assert!(verify_and_extract_bytes(key.public_key.as_bytes(), &signed).is_err());
+}
 
 #[test]
 fn inline_cosigned_message_verifies_for_both_signers() {

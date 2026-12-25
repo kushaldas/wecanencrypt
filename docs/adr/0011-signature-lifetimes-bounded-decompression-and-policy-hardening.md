@@ -83,7 +83,9 @@ In `src/internal/policy.rs`:
 - **`subkey_binding_order`** provides a deterministic, packet-order-independent
   tie-breaker for same-second bindings mirroring `direct_signature_order`:
   higher creation time wins; on ties, finite shorter key lifetimes and
-  conservative (fewer) capability flags win.
+  conservative (fewer) capability flags win. An authenticated signed-content
+  digest breaks remaining ties, and equivalent signed-content copies are
+  searched together for an unhashed back-signature.
 - **`live_verified_subkey_binding_at`** filters verified bindings by
   `binding_hash_allowed` and `is_signature_live_at(sig, at)` (half-open
   `[created, created + sig_expiry)`).
@@ -92,7 +94,8 @@ In `src/internal/policy.rs`:
   (`created <= now`) only when all bindings have expired. Future-dated
   bindings are never selected.
 - **`PolicyVerifyBudget`** shares a 1,024-attempt outer `SubkeyBinding` limit
-  and a separate 32-attempt embedded back-signature limit across
+  a separate 32-attempt embedded back-signature limit, and a 512-attempt
+  data-signature limit across
   all candidate subkeys and co-signatures in one operation. The binding
   selector verifies eligible packets newest first and fails closed at the
   limit.
@@ -106,12 +109,10 @@ In `src/internal/policy.rs`:
     refresh, keystore indexing, and owner-authorized renewal continue to use
     `most_recent_verified_subkey_binding` so expired keys remain decryptable
     and renewable.
-- **`can_subkey_sign_at_budgeted`** checks the binding live at `now` (so
-  historical signatures remain valid after `update_subkeys_expiry` replaces
-  older binding packets with a newer binding) and falls back to the binding
-  live at `sig.created()` (so historical signatures made while a now-expired
-  binding was live still verify, without spending the back-signature budget
-  twice when both timestamps select the same binding packet).
+- **`can_subkey_sign_at_budgeted`** checks the binding live at the data
+  signature's creation time. Software and card renewal retain older binding
+  packets, so a newer Sign binding cannot authorize an older signature that
+  was made under an authentication-only or expired binding.
 
 ### 2. Data-signature liveness across all verification paths
 
@@ -156,7 +157,11 @@ In `src/internal/helpers.rs`:
 
 - **`decompress_message_bounded`** unwraps nested OpenPGP Compressed Data
   packets up to `MAX_COMPRESSION_LAYERS = 8`, rejecting deeper nesting with
-  `Error::InvalidInput`.
+  `Error::InvalidInput`. Each decoded layer is limited to 64 MiB and scanned
+  for at most 512 signature packets and 4,096 total packets before rPGP parses
+  and retains metadata.
+- **`check_message_input_metadata`** applies the same signature-packet count
+  to outer binary and armored inline messages before parsing.
 - **`MAX_DECOMPRESSED_MESSAGE_BYTES = 64 MiB`** caps decompressed payload
   expansion (matching the network response limit in `src/network.rs`).
   `message_payload_limit(was_compressed, input_len)` applies the 64 MiB cap
@@ -173,7 +178,7 @@ In `src/internal/helpers.rs`:
 
 `verify_inline_message` iterates `0..reader.num_signatures()?`, calling
 `reader.signature(index)?` and `message.verify_nested_explicit(index, ...)`
-with a single shared `MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS` budget across all
+with shared back-signature and data-signature attempt budgets across all
 signatures and candidate subkeys, achieving parity with
 `decrypt::inspect_inner_signatures`.
 

@@ -16,9 +16,9 @@ use pgp::packet::Signature;
 
 use crate::error::{Error, Result};
 use crate::internal::{
-    can_subkey_sign_at_budgeted, decompress_message_bounded, drain_message_bounded,
-    is_subkey_revoked, message_payload_limit, parse_public_key, read_message_bounded,
-    verification_scope, VerificationScope,
+    can_subkey_sign_at_budgeted, check_message_input_metadata, check_message_signature_count,
+    decompress_message_bounded, drain_message_bounded, is_subkey_revoked, message_payload_limit,
+    parse_public_key, read_message_bounded, verification_scope, VerificationScope,
 };
 
 /// Verify a signed message (inline or cleartext signature).
@@ -145,11 +145,15 @@ fn verify_data_signature(
     let Some(scope) = verification_scope(key, sig) else {
         return false;
     };
-    if scope == VerificationScope::PrimaryAndSubkeys && sig.verify(&key.primary_key, data).is_ok() {
+    if scope == VerificationScope::PrimaryAndSubkeys
+        && policy_budget.take_data_attempt()
+        && sig.verify(&key.primary_key, data).is_ok()
+    {
         return true;
     }
     key.public_subkeys.iter().any(|subkey| {
         !is_subkey_revoked(&key.primary_key, subkey)
+            && policy_budget.take_data_attempt()
             && sig.verify(&subkey.key, data).is_ok()
             && can_subkey_sign_at_budgeted(&key.primary_key, subkey, sig.created(), policy_budget)
     })
@@ -241,6 +245,7 @@ fn verify_cleartext(public_key: &SignedPublicKey, signed_message: &[u8]) -> Resu
 
 fn verified_cleartext(key: &SignedPublicKey, msg: &CleartextSignedMessage) -> Option<String> {
     let text = msg.signed_text();
+    check_message_signature_count(msg.signatures().len()).ok()?;
     let mut policy_budget = crate::internal::PolicyVerifyBudget::default();
     msg.signatures()
         .iter()
@@ -274,6 +279,7 @@ fn normalize_line_endings(text: &str) -> Vec<u8> {
 }
 
 fn parse_inline_message(signed_message: &[u8]) -> Result<(Message<'_>, bool)> {
+    check_message_input_metadata(signed_message)?;
     // Try armored first, then binary
     let message = match Message::from_armor(Cursor::new(signed_message)) {
         Ok((msg, _headers)) => msg,
@@ -312,6 +318,7 @@ fn verify_inline_message(key: &SignedPublicKey, message: &Message<'_>) -> Result
         return Ok(false);
     };
     let n = reader.num_signatures()?;
+    check_message_signature_count(n)?;
     if n == 0 {
         return Ok(false);
     }
@@ -324,6 +331,7 @@ fn verify_inline_message(key: &SignedPublicKey, message: &Message<'_>) -> Result
             continue;
         };
         if scope == VerificationScope::PrimaryAndSubkeys
+            && policy_budget.take_data_attempt()
             && message
                 .verify_nested_explicit(index, &key.primary_key)
                 .is_ok()
@@ -332,6 +340,7 @@ fn verify_inline_message(key: &SignedPublicKey, message: &Message<'_>) -> Result
         }
         if key.public_subkeys.iter().any(|subkey| {
             !is_subkey_revoked(&key.primary_key, subkey)
+                && policy_budget.take_data_attempt()
                 && message.verify_nested_explicit(index, &subkey.key).is_ok()
                 && can_subkey_sign_at_budgeted(
                     &key.primary_key,

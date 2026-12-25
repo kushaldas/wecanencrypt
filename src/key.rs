@@ -24,8 +24,8 @@ use zeroize::Zeroizing;
 use crate::error::{Error, Result};
 use crate::internal::{
     authoritative_direct_signature, binding_hash_allowed, can_secret_primary_certify,
-    extract_uid_email, fingerprint_to_hex, is_primary_key_revoked, is_secret_subkey_revoked,
-    is_subkey_revoked, keyid_to_hex, most_recent_verified_subkey_binding,
+    equivalent_binding_for_renewal, extract_uid_email, fingerprint_to_hex, is_primary_key_revoked,
+    is_secret_subkey_revoked, is_subkey_revoked, keyid_to_hex, most_recent_verified_subkey_binding,
     normalize_subkey_fingerprint_selectors, parse_key, parse_public_key, parse_secret_key,
     public_key_to_armored, secret_key_to_bytes, subkey_matches_fingerprint_selector,
     uid_renewal_template, uid_self_cert_order, v4_expiry_for_maintenance,
@@ -983,6 +983,13 @@ pub fn update_subkeys_expiry(
                 new_public_subkeys.push(subkey.clone());
                 continue;
             };
+            let existing_binding = equivalent_binding_for_renewal(
+                primary_public,
+                &subkey.key,
+                &subkey.signatures,
+                existing_binding,
+                &mut backsig_budget,
+            )?;
             let sig = renew_subkey_binding(
                 &secret_key.primary_key,
                 &subkey.key,
@@ -992,14 +999,10 @@ pub fn update_subkeys_expiry(
                 &mut backsig_budget,
             )?;
 
-            // Create new subkey with updated signature
+            // Retain earlier bindings: their flags and lifetimes determine
+            // whether signatures made before this renewal were authorized.
             let mut new_sigs = vec![sig];
-            // Keep any non-binding signatures (like revocations)
-            for existing_sig in &subkey.signatures {
-                if existing_sig.typ() != Some(SignatureType::SubkeyBinding) {
-                    new_sigs.push(existing_sig.clone());
-                }
-            }
+            new_sigs.extend(subkey.signatures.iter().cloned());
 
             new_public_subkeys.push(pgp::composed::SignedPublicSubKey {
                 key: subkey.key.clone(),
@@ -1034,6 +1037,13 @@ pub fn update_subkeys_expiry(
                 new_secret_subkeys.push(subkey.clone());
                 continue;
             };
+            let existing_binding = equivalent_binding_for_renewal(
+                primary_public,
+                subkey.key.public_key(),
+                &subkey.signatures,
+                existing_binding,
+                &mut backsig_budget,
+            )?;
             let sig = renew_subkey_binding(
                 &secret_key.primary_key,
                 subkey.key.public_key(),
@@ -1045,11 +1055,7 @@ pub fn update_subkeys_expiry(
 
             // Create new subkey with updated signature
             let mut new_sigs = vec![sig];
-            for existing_sig in &subkey.signatures {
-                if existing_sig.typ() != Some(SignatureType::SubkeyBinding) {
-                    new_sigs.push(existing_sig.clone());
-                }
-            }
+            new_sigs.extend(subkey.signatures.iter().cloned());
 
             new_secret_subkeys.push(pgp::composed::SignedSecretSubKey {
                 key: subkey.key.clone(),

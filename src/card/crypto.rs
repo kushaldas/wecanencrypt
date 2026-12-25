@@ -17,8 +17,8 @@ use super::types::CardError;
 use crate::error::{Error, Result};
 use crate::internal::{
     authoritative_direct_signature, can_primary_certify, can_primary_sign,
-    decompress_message_bounded, is_certification_signature, is_subkey_revoked, keyid_to_hex,
-    message_payload_limit, most_recent_verified_binding_sig,
+    decompress_message_bounded, equivalent_binding_for_renewal, is_certification_signature,
+    is_subkey_revoked, keyid_to_hex, message_payload_limit, most_recent_verified_binding_sig,
     most_recent_verified_binding_sig_with_backsig_budgeted, normalize_subkey_fingerprint_selectors,
     parse_public_key, read_message_bounded, select_verified_renewal_backsig,
     subkey_binding_can_encrypt, subkey_binding_can_sign, subkey_matches_fingerprint_selector,
@@ -1652,6 +1652,13 @@ pub fn update_subkeys_expiry_on_card(
             .ok_or_else(|| {
                 Error::Crypto("No verified binding signature found for subkey".to_string())
             })?;
+            let existing_binding_sig = equivalent_binding_for_renewal(
+                &public_key.primary_key,
+                &subkey.key,
+                &subkey.signatures,
+                existing_binding_sig,
+                &mut backsig_budget,
+            )?;
 
             let (new_hashed_subpackets, new_unhashed_subpackets) =
                 build_card_subkey_renewal_subpackets(
@@ -1678,14 +1685,9 @@ pub fn update_subkeys_expiry_on_card(
                 )
                 .map_err(|e| Error::Crypto(e.to_string()))?;
 
-            // Create new subkey with updated signature
+            // Preserve binding history for verification of older signatures.
             let mut new_sigs = vec![sig];
-            // Keep any non-binding signatures (like revocations)
-            for existing_sig in &subkey.signatures {
-                if existing_sig.typ() != Some(SignatureType::SubkeyBinding) {
-                    new_sigs.push(existing_sig.clone());
-                }
-            }
+            new_sigs.extend(subkey.signatures.iter().cloned());
 
             new_public_subkeys.push(pgp::composed::SignedPublicSubKey {
                 key: subkey.key.clone(),
