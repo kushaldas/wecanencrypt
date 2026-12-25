@@ -2148,7 +2148,7 @@ impl SignedContentIndex {
 /// (including large JPEG image payloads) in O(N) time instead of O(N²)
 /// pairwise payload comparisons, while always confirming exact `PartialEq`
 /// equality on bucket hits.
-fn user_attribute_digest(attr: &UserAttribute) -> [u8; 32] {
+pub(crate) fn user_attribute_digest(attr: &UserAttribute) -> [u8; 32] {
     use sha2::Digest;
     let mut hasher = sha2::Sha256::new();
     let _ = attr.to_writer(&mut Sha256Writer(&mut hasher));

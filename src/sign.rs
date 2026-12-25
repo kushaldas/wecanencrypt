@@ -24,7 +24,6 @@ use crate::error::{Error, Result};
 use crate::internal::{
     can_secret_primary_sign, parse_secret_key, subkey_binding_can_sign,
     validate_secret_signing_usage, verified_usable_secret_subkey_binding_budgeted, SigningKeyUsage,
-    MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS,
 };
 
 /// Select appropriate hash algorithm based on public key params.
@@ -54,14 +53,15 @@ pub(crate) fn select_hash_for_params(params: &PublicParams) -> HashAlgorithm {
 /// When multiple signing subkeys are valid, the most recently created one is
 /// preferred (e.g. after key rotation the newest subkey should be used).
 pub(crate) fn find_signing_subkey(secret_key: &SignedSecretKey) -> Option<&SignedSecretSubKey> {
-    let mut backsig_budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
-    find_signing_subkey_budgeted(secret_key, &mut backsig_budget)
+    let mut policy_budget = crate::internal::PolicyVerifyBudget::default();
+    find_signing_subkey_budgeted(secret_key, &mut policy_budget)
 }
 
-/// Select a signing subkey while sharing the caller's back-signature budget.
+/// Select a signing subkey while sharing the caller's binding and
+/// back-signature verification budgets.
 pub(crate) fn find_signing_subkey_budgeted<'a>(
     secret_key: &'a SignedSecretKey,
-    backsig_budget: &mut usize,
+    policy_budget: &mut crate::internal::PolicyVerifyBudget,
 ) -> Option<&'a SignedSecretSubKey> {
     let mut best: Option<&SignedSecretSubKey> = None;
 
@@ -70,7 +70,7 @@ pub(crate) fn find_signing_subkey_budgeted<'a>(
             secret_key.primary_key.public_key(),
             subkey,
             false,
-            backsig_budget,
+            policy_budget,
         ) else {
             continue;
         };

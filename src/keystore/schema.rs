@@ -9,8 +9,8 @@ use crate::internal::{
     direct_signature_order, fingerprint_to_hex, get_algorithm_name, get_key_bit_size,
     get_key_expiration, keyid_to_hex, most_recent_verified_subkey_binding, parse_key,
     primary_expiration_from_signature, subkey_binding_satisfies_backsig_budgeted,
-    system_time_to_datetime, v4_expiry_windows, verified_primary_revocation, verify_key_self_sig,
-    MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS,
+    summary_primary_uid_at, system_time_to_datetime, v4_expiry_windows,
+    verified_primary_revocation, verify_key_self_sig,
 };
 
 /// Current schema version.
@@ -31,7 +31,12 @@ use crate::internal::{
 ///   `subkeys(subkey_fingerprint)`, and rebuild `subkeys` to index only
 ///   cryptographically verified subkey bindings (including signing
 ///   back-signatures).
-pub const SCHEMA_VERSION: u32 = 20261224;
+/// - `20261225` (v9): rebuild V4 expiry windows for grouped UID and User
+///   Attribute revocations, reindex V4/V6 subkeys under the current binding
+///   selection policy, and refresh the verified display UID.
+/// - `20261226` (v10): refresh existing v9 stores whose display UID was
+///   previously cached from the first packet without verified UID policy.
+pub const SCHEMA_VERSION: u32 = 20261226;
 
 /// Initialize the database schema.
 pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
@@ -98,6 +103,14 @@ fn migrate(conn: &Connection, from_version: u32) -> rusqlite::Result<()> {
     }
     if from_version < 20261224 {
         migrate_v8(&tx)?;
+    } else if from_version < 20261225 {
+        // Existing v8 stores need current UID policy caches, the verified
+        // display UID, and the subkey index rebuilt under current policy.
+        migrate_v9(&tx)?;
+    } else if from_version < 20261226 {
+        // Reuse the idempotent policy refresh for stores already stamped v9
+        // before the verified display UID was added.
+        migrate_v9(&tx)?;
     }
     tx.execute("DELETE FROM schema_version", [])?;
     tx.execute(
@@ -552,6 +565,46 @@ fn migrate_v8(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Refresh current certificate policy and subkey indexes for v8 stores.
+/// Keep opaque certificates' existing cache until a build can parse them.
+fn migrate_v9(conn: &Connection) -> rusqlite::Result<()> {
+    let mut stmt = conn.prepare("SELECT fingerprint, key_data FROM keys")?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+
+    for (fingerprint, bytes) in rows {
+        match parse_key(&bytes) {
+            Ok((key, _)) => {
+                if matches!(
+                    key.primary_key.public_params(),
+                    PublicParams::Unknown { .. }
+                ) {
+                    log::warn!(
+                        "Deferring policy and subkey refresh for unsupported primary algorithm on {fingerprint}"
+                    );
+                    if key.primary_key.version() == KeyVersion::V6 {
+                        conn.execute(
+                            "INSERT OR IGNORE INTO pending_v6_expirations (fingerprint) VALUES (?1)",
+                            [&fingerprint],
+                        )?;
+                    }
+                    continue;
+                }
+                refresh_cached_key_policy(conn, &fingerprint, &key)?;
+                index_key_subkeys(conn, &fingerprint, &key)?;
+            }
+            Err(e) => {
+                log::warn!("Skipping unreadable key {fingerprint} during policy refresh: {e}")
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Refresh summary policy fields and verified expiry windows from the same
 /// certificate that is used to rebuild the subkey index.
 fn refresh_cached_key_policy(
@@ -564,10 +617,18 @@ fn refresh_cached_key_policy(
         let time: std::time::SystemTime = created.into();
         system_time_to_datetime(time).to_string()
     });
+    let primary_uid =
+        summary_primary_uid_at(&key.primary_key, &key.details, pgp::types::Timestamp::now())
+            .map(|uid| String::from_utf8_lossy(uid).to_string());
     conn.execute(
         "UPDATE keys SET is_revoked = ?1, revocation_time = ?2,
-             expiration_time = NULL WHERE fingerprint = ?3",
-        params![revocation.is_some() as i32, revocation_time, fingerprint],
+             primary_uid = ?3, expiration_time = NULL WHERE fingerprint = ?4",
+        params![
+            revocation.is_some() as i32,
+            revocation_time,
+            primary_uid,
+            fingerprint
+        ],
     )?;
     if key.primary_key.version() == KeyVersion::V6 {
         cache_v6_expirations(conn, fingerprint, key)
@@ -645,7 +706,7 @@ pub(super) fn index_key_subkeys(
         }
     }
 
-    let mut backsig_budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
+    let mut policy_budget = crate::internal::PolicyVerifyBudget::default();
     for (subkey_fp, first_idx, indices) in subkey_groups {
         let primary_subkey = &key.public_subkeys[first_idx];
 
@@ -660,9 +721,12 @@ pub(super) fn index_key_subkeys(
             &combined_sigs
         };
 
-        let Some(binding) =
-            most_recent_verified_subkey_binding(&key.primary_key, sigs, &primary_subkey.key)
-        else {
+        let Some(binding) = most_recent_verified_subkey_binding(
+            &key.primary_key,
+            sigs,
+            &primary_subkey.key,
+            &mut policy_budget,
+        ) else {
             // Never index unverified subkeys.
             continue;
         };
@@ -686,7 +750,7 @@ pub(super) fn index_key_subkeys(
             &key.primary_key,
             &primary_subkey.key,
             binding,
-            &mut backsig_budget,
+            &mut policy_budget.backsig_attempts,
         ) {
             // Signing subkey lacks a valid primary-key binding back-signature.
             continue;

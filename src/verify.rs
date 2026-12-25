@@ -16,8 +16,9 @@ use pgp::packet::Signature;
 
 use crate::error::{Error, Result};
 use crate::internal::{
-    can_subkey_sign_budgeted, is_subkey_revoked, parse_public_key, verification_scope,
-    VerificationScope, MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS,
+    can_subkey_sign_at_budgeted, decompress_message_bounded, drain_message_bounded,
+    is_subkey_revoked, message_payload_limit, parse_public_key, read_message_bounded,
+    verification_scope, VerificationScope,
 };
 
 /// Verify a signed message (inline or cleartext signature).
@@ -50,8 +51,8 @@ pub fn verify_bytes(signer_key: &[u8], signed_message: &[u8]) -> Result<bool> {
         return Ok(result);
     }
 
-    // Try inline signed message
-    Ok(verify_inline_signed(&public_key, signed_message)?.is_some())
+    // Try inline signed message (drains bounded without buffering payload)
+    verify_inline_signed_bool(&public_key, signed_message)
 }
 
 /// Verify and extract the original message from signed bytes.
@@ -124,12 +125,12 @@ pub fn verify_bytes_detached(signer_key: &[u8], data: &[u8], signature: &[u8]) -
         }
     };
 
-    let mut backsig_budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
+    let mut policy_budget = crate::internal::PolicyVerifyBudget::default();
     Ok(verify_data_signature(
         &public_key,
         &sig.signature,
         data,
-        &mut backsig_budget,
+        &mut policy_budget,
     ))
 }
 
@@ -139,7 +140,7 @@ fn verify_data_signature(
     key: &SignedPublicKey,
     sig: &Signature,
     data: &[u8],
-    backsig_budget: &mut usize,
+    policy_budget: &mut crate::internal::PolicyVerifyBudget,
 ) -> bool {
     let Some(scope) = verification_scope(key, sig) else {
         return false;
@@ -150,7 +151,7 @@ fn verify_data_signature(
     key.public_subkeys.iter().any(|subkey| {
         !is_subkey_revoked(&key.primary_key, subkey)
             && sig.verify(&subkey.key, data).is_ok()
-            && can_subkey_sign_budgeted(&key.primary_key, subkey, backsig_budget)
+            && can_subkey_sign_at_budgeted(&key.primary_key, subkey, sig.created(), policy_budget)
     })
 }
 
@@ -240,10 +241,10 @@ fn verify_cleartext(public_key: &SignedPublicKey, signed_message: &[u8]) -> Resu
 
 fn verified_cleartext(key: &SignedPublicKey, msg: &CleartextSignedMessage) -> Option<String> {
     let text = msg.signed_text();
-    let mut backsig_budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
+    let mut policy_budget = crate::internal::PolicyVerifyBudget::default();
     msg.signatures()
         .iter()
-        .any(|sig| verify_data_signature(key, sig, text.as_bytes(), &mut backsig_budget))
+        .any(|sig| verify_data_signature(key, sig, text.as_bytes(), &mut policy_budget))
         .then_some(text)
 }
 
@@ -272,50 +273,75 @@ fn normalize_line_endings(text: &str) -> Vec<u8> {
     text.replace("\r\n", "\n").into_bytes()
 }
 
+fn parse_inline_message(signed_message: &[u8]) -> Result<(Message<'_>, bool)> {
+    // Try armored first, then binary
+    let message = match Message::from_armor(Cursor::new(signed_message)) {
+        Ok((msg, _headers)) => msg,
+        Err(_) => Message::from_bytes(signed_message).map_err(|e| Error::Parse(e.to_string()))?,
+    };
+    decompress_message_bounded(message)
+}
+
+/// Verify an inline signed message without buffering the full payload in memory.
+fn verify_inline_signed_bool(public_key: &SignedPublicKey, signed_message: &[u8]) -> Result<bool> {
+    let (mut message, was_compressed) = parse_inline_message(signed_message)?;
+    let max_bytes = message_payload_limit(was_compressed, signed_message.len());
+    drain_message_bounded(&mut message, max_bytes)?;
+    verify_inline_message(public_key, &message)
+}
+
 /// Return the signed content only after verifying the inline signature.
 fn verify_inline_signed(
     public_key: &SignedPublicKey,
     signed_message: &[u8],
 ) -> Result<Option<Vec<u8>>> {
-    // Try armored first, then binary
-    let mut message = match Message::from_armor(Cursor::new(signed_message)) {
-        Ok((msg, _headers)) => msg,
-        Err(_) => Message::from_bytes(signed_message).map_err(|e| Error::Parse(e.to_string()))?,
-    };
+    let (mut message, was_compressed) = parse_inline_message(signed_message)?;
+    let max_bytes = message_payload_limit(was_compressed, signed_message.len());
 
-    // Handle compression if needed
-    if message.is_compressed() {
-        message = message
-            .decompress()
-            .map_err(|e| Error::Parse(e.to_string()))?;
-    }
-
-    // Read the message content (required before verification)
-    let content = message
-        .as_data_vec()
-        .map_err(|e| Error::Parse(e.to_string()))?;
+    // Read the message content with a strict size cap (required before verification)
+    let content = read_message_bounded(&mut message, max_bytes)?;
 
     Ok(verify_inline_message(public_key, &message)?.then_some(content))
 }
 
-/// rPGP's Message::verify checks the first signature after the reader drains.
+/// Inspect every signature on a drained inline signed message, matching
+/// `decrypt::inspect_inner_signatures` so co-signed messages verify regardless
+/// of signature ordering while sharing one back-signature verification budget.
 fn verify_inline_message(key: &SignedPublicKey, message: &Message<'_>) -> Result<bool> {
     let Message::Signed { reader, .. } = message else {
         return Ok(false);
     };
-    let Some(sig) = reader.signature(0)? else {
+    let n = reader.num_signatures()?;
+    if n == 0 {
         return Ok(false);
-    };
-    let Some(scope) = verification_scope(key, sig) else {
-        return Ok(false);
-    };
-    if scope == VerificationScope::PrimaryAndSubkeys && message.verify(&key.primary_key).is_ok() {
-        return Ok(true);
     }
-    let mut backsig_budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
-    Ok(key.public_subkeys.iter().any(|subkey| {
-        !is_subkey_revoked(&key.primary_key, subkey)
-            && message.verify(&subkey.key).is_ok()
-            && can_subkey_sign_budgeted(&key.primary_key, subkey, &mut backsig_budget)
-    }))
+    let mut policy_budget = crate::internal::PolicyVerifyBudget::default();
+    for index in 0..n {
+        let Some(sig) = reader.signature(index)? else {
+            continue;
+        };
+        let Some(scope) = verification_scope(key, sig) else {
+            continue;
+        };
+        if scope == VerificationScope::PrimaryAndSubkeys
+            && message
+                .verify_nested_explicit(index, &key.primary_key)
+                .is_ok()
+        {
+            return Ok(true);
+        }
+        if key.public_subkeys.iter().any(|subkey| {
+            !is_subkey_revoked(&key.primary_key, subkey)
+                && message.verify_nested_explicit(index, &subkey.key).is_ok()
+                && can_subkey_sign_at_budgeted(
+                    &key.primary_key,
+                    subkey,
+                    sig.created(),
+                    &mut policy_budget,
+                )
+        }) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }

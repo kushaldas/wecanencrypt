@@ -15,11 +15,10 @@ use pgp::types::{KeyDetails, Timestamp};
 use crate::error::{Error, Result};
 use crate::internal::{
     classify_key_algorithm, fingerprint_to_hex, get_algorithm_name, get_key_bit_size,
-    is_live_uid_certification, is_subkey_revoked, keyid_to_hex,
-    most_recent_verified_binding_sig_with_backsig_budgeted, parse_key,
-    subkey_binding_expiration_time, system_time_to_datetime, verified_primary_revocation,
-    verified_usable_subkey_binding_budgeted, verified_usable_subkey_binding_matching_budgeted,
-    verified_user_id_revocation, MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS,
+    is_subkey_revoked, keyid_to_hex, most_recent_verified_binding_sig_with_backsig_budgeted,
+    parse_key, subkey_binding_expiration_time, system_time_to_datetime,
+    verified_primary_revocation, verified_uid_states_at, verified_usable_subkey_binding_budgeted,
+    verified_usable_subkey_binding_matching_budgeted,
 };
 use crate::types::{
     AvailableSubkey, KeyCipherDetails, KeyInfo, KeyType, SubkeyInfo, UIDCertification, UserIDInfo,
@@ -117,21 +116,7 @@ fn extract_key_info(
     // Get user IDs with certification details
     let primary_fp = fingerprint_to_hex(&public_key.primary_key);
     let now = Timestamp::now();
-    let mut latest_self_cert_by_uid: std::collections::HashMap<&[u8], &pgp::packet::Signature> =
-        std::collections::HashMap::new();
-    for user in &public_key.details.users {
-        for sig in &user.signatures {
-            if !is_live_uid_certification(&public_key.primary_key, user, sig, now) {
-                continue;
-            }
-            let cert = latest_self_cert_by_uid.entry(user.id.id()).or_insert(sig);
-            // A same-second conflict is resolved conservatively and without
-            // depending on packet order: the non-primary claim wins.
-            if (sig.created(), !sig.is_primary()) > (cert.created(), !cert.is_primary()) {
-                *cert = sig;
-            }
-        }
-    }
+    let uid_states = verified_uid_states_at(&public_key.primary_key, &public_key.details, now);
     let user_ids: Vec<UserIDInfo> = public_key
         .details
         .users
@@ -139,14 +124,15 @@ fn extract_key_info(
         .map(|u| {
             let value = String::from_utf8_lossy(u.id.id()).to_string();
 
-            // Check revocation: any CertRevocation signature on this UID
-            // that cryptographically verifies as signed by the primary key.
-            let revocation_sig = verified_user_id_revocation(&public_key.primary_key, u);
-            let revoked = revocation_sig.is_some();
-            let revocation_time = revocation_sig.and_then(|sig| sig.created()).map(|ts| {
-                let st: std::time::SystemTime = ts.into();
-                system_time_to_datetime(st)
-            });
+            // Duplicate UID packets share certification and revocation state.
+            let state = uid_states.get(u.id.id());
+            let revoked = state.is_some_and(|state| state.is_revoked());
+            let revocation_time = state
+                .and_then(|state| state.revocation()?.created())
+                .map(|ts| {
+                    let st: std::time::SystemTime = ts.into();
+                    system_time_to_datetime(st)
+                });
 
             // Collect third-party certifications (exclude self-signatures)
             let certifications = u
@@ -194,8 +180,8 @@ fn extract_key_info(
                 })
                 .collect();
 
-            let is_primary = latest_self_cert_by_uid
-                .get(u.id.id())
+            let is_primary = state
+                .and_then(|state| state.live_cert())
                 .is_some_and(|sig| sig.is_primary());
 
             UserIDInfo {
@@ -255,7 +241,7 @@ fn extract_key_info(
 /// Extract information about all subkeys.
 fn extract_subkey_info(public_key: &SignedPublicKey, allow_expired: bool) -> Vec<SubkeyInfo> {
     let mut subkeys = Vec::new();
-    let mut backsig_budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
+    let mut policy_budget = crate::internal::PolicyVerifyBudget::default();
 
     for subkey in &public_key.public_subkeys {
         let key_id = keyid_to_hex(&subkey.key);
@@ -270,14 +256,14 @@ fn extract_subkey_info(public_key: &SignedPublicKey, allow_expired: bool) -> Vec
             most_recent_verified_binding_sig_with_backsig_budgeted(
                 &public_key.primary_key,
                 subkey,
-                &mut backsig_budget,
+                &mut policy_budget,
             )
         } else {
             verified_usable_subkey_binding_budgeted(
                 &public_key.primary_key,
                 subkey,
                 false,
-                &mut backsig_budget,
+                &mut policy_budget,
             )
         };
 
@@ -435,7 +421,7 @@ where
         Err(error) => return Err(error),
     }
     let mut available = Vec::new();
-    let mut backsig_budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
+    let mut policy_budget = crate::internal::PolicyVerifyBudget::default();
 
     for subkey in &public_key.public_subkeys {
         // Check the requested flags on the latest verified binding before
@@ -444,7 +430,7 @@ where
             &public_key.primary_key,
             subkey,
             false,
-            &mut backsig_budget,
+            &mut policy_budget,
             |binding| predicate(&binding.key_flags()),
         ) else {
             continue;

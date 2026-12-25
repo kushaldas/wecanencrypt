@@ -785,7 +785,7 @@ fn f01_invalid_earlier_embedded_sig_does_not_shadow_valid_backsig_and_budget_fai
     let shadowed_binding = sign_subkey_binding_custom(
         &alice_sec.primary_key,
         alice_sign_pub,
-        now + 10,
+        now,
         sign_only.clone(),
         vec![bogus_backsig.clone()],
         vec![valid_backsig.clone()],
@@ -820,7 +820,7 @@ fn f01_invalid_earlier_embedded_sig_does_not_shadow_valid_backsig_and_budget_fai
     let flooded_binding = sign_subkey_binding_custom(
         &alice_sec.primary_key,
         alice_sign_pub,
-        now + 20,
+        now,
         sign_only,
         vec![],
         flooded_unhashed,
@@ -849,11 +849,13 @@ fn f01_invalid_earlier_embedded_sig_does_not_shadow_valid_backsig_and_budget_fai
 #[test]
 fn f01_newer_binding_missing_backsig_cannot_fall_back_to_older_binding_and_blocks_signing_and_renewal(
 ) {
+    let now_secs = Timestamp::now().as_secs();
+    let created = jiff::Timestamp::from_second(i64::from(now_secs - 120)).unwrap();
     let alice = create_key(
         PW,
         &["Alice <alice@example.org>"],
         CipherSuite::Cv25519,
-        None,
+        Some(created),
         None,
         None,
         SubkeyFlags::all(),
@@ -865,24 +867,39 @@ fn f01_newer_binding_missing_backsig_cannot_fall_back_to_older_binding_and_block
     let detached = sign_bytes_detached(&alice.secret_key, msg, PW).unwrap();
 
     let mut alice_sec = parse_secret(&alice.secret_key);
-    let alice_sign_pub = find_signing_subkey(&alice_sec).key.public_key().clone();
+    let sign_sub = find_signing_subkey(&alice_sec);
+    let alice_sign_pub = sign_sub.key.public_key().clone();
     let alice_sign_fp = hex::encode_upper(alice_sign_pub.fingerprint().as_bytes());
 
     let mut sign_only = KeyFlags::default();
     sign_only.set_sign(true);
 
-    // Append a newer binding WITHOUT a back-signature alongside the original valid binding.
+    // Replace the original binding with a valid older binding (now - 60) with
+    // back-signature, then append a newer live binding (now) WITHOUT a back-sig.
+    let older_backsig = make_primary_key_binding(
+        &sign_sub.key,
+        alice_sec.primary_key.public_key(),
+        now_secs - 60,
+    );
+    let older_with_backsig = sign_subkey_binding_custom(
+        &alice_sec.primary_key,
+        &alice_sign_pub,
+        now_secs - 60,
+        sign_only.clone(),
+        vec![older_backsig],
+        vec![],
+    );
     let newer_no_backsig = sign_subkey_binding_custom(
         &alice_sec.primary_key,
         &alice_sign_pub,
-        Timestamp::now().as_secs() + 60,
+        now_secs,
         sign_only,
         vec![],
         vec![],
     );
     for sk in &mut alice_sec.secret_subkeys {
         if sk.key.public_key() == &alice_sign_pub {
-            sk.signatures.push(newer_no_backsig.clone());
+            sk.signatures = vec![older_with_backsig.clone(), newer_no_backsig.clone()];
         }
     }
 
@@ -913,12 +930,14 @@ fn f01_newer_binding_missing_backsig_cannot_fall_back_to_older_binding_and_block
 
 #[test]
 fn split_duplicate_subkey_packets_use_latest_binding_in_both_orders() {
+    let now_secs = Timestamp::now().as_secs();
+    let created = jiff::Timestamp::from_second(i64::from(now_secs - 120)).unwrap();
     for alice in [
         create_key(
             PW,
             &["Alice <alice@example.org>"],
             CipherSuite::Cv25519,
-            None,
+            Some(created),
             None,
             None,
             SubkeyFlags::all(),
@@ -930,7 +949,7 @@ fn split_duplicate_subkey_packets_use_latest_binding_in_both_orders() {
             PW,
             &["Alice V6 <alice-v6@example.org>"],
             CipherSuite::Cv25519Modern,
-            None,
+            Some(created),
             None,
             None,
             SubkeyFlags::all(),
@@ -941,16 +960,34 @@ fn split_duplicate_subkey_packets_use_latest_binding_in_both_orders() {
     ] {
         let msg = b"signed before split binding";
         let detached = sign_bytes_detached(&alice.secret_key, msg, PW).unwrap();
-        let alice_sec = parse_secret(&alice.secret_key);
-        let sign_sub = find_signing_subkey(&alice_sec);
-        let subkey_pub = sign_sub.key.public_key().clone();
+        let mut alice_sec = parse_secret(&alice.secret_key);
+        let sign_sub_key = find_signing_subkey(&alice_sec).key.clone();
+        let subkey_pub = sign_sub_key.public_key().clone();
         let subkey_fp = hex::encode_upper(subkey_pub.fingerprint().as_bytes());
         let mut sign_only = KeyFlags::default();
         sign_only.set_sign(true);
+        let older_backsig = make_primary_key_binding(
+            &sign_sub_key,
+            alice_sec.primary_key.public_key(),
+            now_secs - 60,
+        );
+        let older = sign_subkey_binding_custom(
+            &alice_sec.primary_key,
+            &subkey_pub,
+            now_secs - 60,
+            sign_only.clone(),
+            vec![older_backsig],
+            vec![],
+        );
+        for sk in &mut alice_sec.secret_subkeys {
+            if sk.key.public_key() == &subkey_pub {
+                sk.signatures = vec![older.clone()];
+            }
+        }
         let newer = sign_subkey_binding_custom(
             &alice_sec.primary_key,
             &subkey_pub,
-            Timestamp::now().as_secs() + 60,
+            now_secs,
             sign_only,
             vec![],
             vec![],
@@ -958,7 +995,7 @@ fn split_duplicate_subkey_packets_use_latest_binding_in_both_orders() {
 
         for newer_first in [false, true] {
             let mut secret = alice_sec.clone();
-            let duplicate = SignedSecretSubKey::new(sign_sub.key.clone(), vec![newer.clone()]);
+            let duplicate = SignedSecretSubKey::new(sign_sub_key.clone(), vec![newer.clone()]);
             if newer_first {
                 secret.secret_subkeys.insert(0, duplicate);
             } else {
@@ -1005,11 +1042,13 @@ fn split_duplicate_subkey_packets_use_latest_binding_in_both_orders() {
 
 #[test]
 fn legacy_backsig_with_poisoned_unhashed_issuer_still_verifies() {
+    let now_secs = Timestamp::now().as_secs();
+    let created = jiff::Timestamp::from_second(i64::from(now_secs - 120)).unwrap();
     let alice = create_key(
         PW,
         &["Alice <alice@example.org>"],
         CipherSuite::Cv25519,
-        None,
+        Some(created),
         None,
         None,
         SubkeyFlags::all(),
@@ -1027,7 +1066,12 @@ fn legacy_backsig_with_poisoned_unhashed_issuer_still_verifies() {
     let mut cfg =
         SignatureConfig::from_key(&mut rng(), &sign_sub.key, SignatureType::KeyBinding).unwrap();
     cfg.hashed_subpackets =
-        vec![Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap()];
+        vec![
+            Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::from_secs(
+                now_secs - 10,
+            )))
+            .unwrap(),
+        ];
     cfg.unhashed_subpackets =
         vec![Subpacket::regular(SubpacketData::IssuerKeyId(sign_sub.key.legacy_key_id())).unwrap()];
     let mut backsig = cfg
@@ -1053,7 +1097,7 @@ fn legacy_backsig_with_poisoned_unhashed_issuer_still_verifies() {
     let binding = sign_subkey_binding_custom(
         &alice_sec.primary_key,
         &subkey_pub,
-        Timestamp::now().as_secs() + 60,
+        now_secs,
         sign_only,
         vec![backsig],
         vec![],
@@ -1064,7 +1108,7 @@ fn legacy_backsig_with_poisoned_unhashed_issuer_still_verifies() {
         .iter_mut()
         .find(|sk| sk.key == subkey_pub)
         .unwrap();
-    signing.signatures.push(binding);
+    signing.signatures = vec![binding];
     let bytes = public.to_bytes().unwrap();
 
     assert!(verify_bytes_detached(&bytes, msg, detached.as_bytes()).unwrap());
@@ -1124,7 +1168,7 @@ fn ssh_selection_shares_backsig_budget_across_subkeys() {
     let first = sign_subkey_binding_custom(
         &alice_sec.primary_key,
         &alice_sub_pub,
-        now + 60,
+        now,
         flags.clone(),
         vec![wrong_alice; 31],
         vec![],
@@ -1132,7 +1176,7 @@ fn ssh_selection_shares_backsig_budget_across_subkeys() {
     let second = sign_subkey_binding_custom(
         &alice_sec.primary_key,
         &bob_sub_pub,
-        now + 60,
+        now,
         flags,
         vec![wrong_bob.clone(), wrong_bob, valid_bob],
         vec![],
@@ -1144,8 +1188,7 @@ fn ssh_selection_shares_backsig_budget_across_subkeys() {
         .iter_mut()
         .find(|sk| sk.key == alice_sub_pub)
         .unwrap()
-        .signatures
-        .push(first);
+        .signatures = vec![first];
     public
         .public_subkeys
         .push(SignedPublicSubKey::new(bob_sub_pub, vec![second]));
@@ -1300,11 +1343,13 @@ fn legacy_v4_revocations_with_poisoned_unhashed_issuer_still_apply() {
 
 #[test]
 fn parse_keyring_bytes_folds_duplicate_subkey_packets() {
+    let now_secs = Timestamp::now().as_secs();
+    let created = jiff::Timestamp::from_second(i64::from(now_secs - 120)).unwrap();
     let alice = create_key(
         PW,
         &["Alice <alice@example.org>"],
         CipherSuite::Cv25519,
-        None,
+        Some(created),
         None,
         None,
         SubkeyFlags::all(),
@@ -1320,7 +1365,7 @@ fn parse_keyring_bytes_folds_duplicate_subkey_packets() {
     let newer = sign_subkey_binding_custom(
         &alice_sec.primary_key,
         &subkey_pub,
-        Timestamp::now().as_secs() + 60,
+        now_secs,
         sign_only,
         vec![],
         vec![],

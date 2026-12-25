@@ -15,7 +15,6 @@ use crate::internal::{
     can_primary_sign, parse_public_key, parse_secret_key, subkey_binding_can_authenticate,
     verified_usable_secret_subkey_binding_matching_budgeted,
     verified_usable_subkey_binding_budgeted, verified_usable_subkey_binding_matching_budgeted,
-    MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS,
 };
 use crate::types::{RsaPublicKey, SigningPublicKey};
 
@@ -41,13 +40,13 @@ pub fn get_ssh_pubkey(key_data: &[u8], comment: Option<&str>) -> Result<String> 
     crate::internal::validate_live_public_primary(&public_key)?;
 
     // Find an authentication-capable subkey
-    let mut backsig_budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
+    let mut policy_budget = crate::internal::PolicyVerifyBudget::default();
     let auth_subkey = public_key.public_subkeys.iter().find(|sk| {
         verified_usable_subkey_binding_matching_budgeted(
             &public_key.primary_key,
             sk,
             false,
-            &mut backsig_budget,
+            &mut policy_budget,
             subkey_binding_can_authenticate,
         )
         .is_some()
@@ -259,13 +258,13 @@ pub fn get_signing_pubkey(key_data: &[u8]) -> Result<SigningPublicKey> {
     crate::internal::validate_live_public_primary(&public_key)?;
 
     // Find a signing-capable subkey (with verified primary-key binding back-signature).
-    let mut backsig_budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
+    let mut policy_budget = crate::internal::PolicyVerifyBudget::default();
     let sign_subkey = public_key.public_subkeys.iter().find(|sk| {
         verified_usable_subkey_binding_budgeted(
             &public_key.primary_key,
             sk,
             false,
-            &mut backsig_budget,
+            &mut policy_budget,
         )
         .map(crate::internal::subkey_binding_can_sign)
         .unwrap_or(false)
@@ -466,13 +465,13 @@ pub fn ssh_sign_raw(
     let pw: Password = password.into();
 
     // Find the authentication subkey
-    let mut backsig_budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
+    let mut policy_budget = crate::internal::PolicyVerifyBudget::default();
     for subkey in &secret_key.secret_subkeys {
         let Some(_binding) = verified_usable_secret_subkey_binding_matching_budgeted(
             secret_key.primary_key.public_key(),
             subkey,
             false,
-            &mut backsig_budget,
+            &mut policy_budget,
             subkey_binding_can_authenticate,
         ) else {
             continue;

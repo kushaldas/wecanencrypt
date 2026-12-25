@@ -17,8 +17,9 @@ use pgp::types::{KeyDetails, Password};
 
 use crate::error::{Error, Result};
 use crate::internal::{
-    can_subkey_sign_budgeted, is_subkey_revoked, parse_secret_key, verification_scope,
-    VerificationScope, MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS,
+    can_subkey_sign_at_budgeted, decompress_message_bounded, is_subkey_revoked,
+    message_payload_limit, parse_secret_key, read_message_bounded, verification_scope,
+    VerificationScope,
 };
 
 /// Decrypt bytes using a secret key.
@@ -143,19 +144,11 @@ pub fn decrypt_with_key(
         })
         .map_err(|_| Error::Crypto("Decryption failed".to_string()))?;
 
-    // Handle compression if present
-    let mut decompressed = if decrypted.is_compressed() {
-        decrypted
-            .decompress()
-            .map_err(|e| Error::Crypto(e.to_string()))?
-    } else {
-        decrypted
-    };
-
-    // Extract the plaintext data
-    decompressed
-        .as_data_vec()
-        .map_err(|e| Error::Crypto(e.to_string()))
+    // Handle compression (bounded depth) and read plaintext with a strict
+    // upper bound to prevent decompression bombs (OOM DoS).
+    let (mut decompressed, was_compressed) = decompress_message_bounded(decrypted)?;
+    let max_bytes = message_payload_limit(was_compressed, ciphertext.len());
+    read_message_bounded(&mut decompressed, max_bytes)
 }
 
 /// Outcome of [`decrypt_and_verify`].
@@ -266,19 +259,12 @@ where
         .decrypt(&password, &secret_key)
         .map_err(|_| Error::Crypto("Decryption failed".to_string()))?;
 
-    let mut decompressed = if decrypted.is_compressed() {
-        decrypted
-            .decompress()
-            .map_err(|e| Error::Crypto(e.to_string()))?
-    } else {
-        decrypted
-    };
+    let (mut decompressed, was_compressed) = decompress_message_bounded(decrypted)?;
+    let max_bytes = message_payload_limit(was_compressed, ciphertext.len());
 
-    // Drain the message. This populates the internal hash state needed by
-    // Message::verify on a signed-then-encrypted payload.
-    let plaintext = decompressed
-        .as_data_vec()
-        .map_err(|e| Error::Crypto(e.to_string()))?;
+    // Drain the message with a strict size cap to prevent decompression bombs
+    // while populating the internal hash state needed by inner verification.
+    let plaintext = read_message_bounded(&mut decompressed, max_bytes)?;
 
     let signature = inspect_inner_signatures(&decompressed, &mut resolve_signer)?;
 
@@ -314,7 +300,7 @@ where
 
     let mut all_unknown_issuers: Vec<String> = Vec::new();
     let mut saw_resolvable = false;
-    let mut backsig_budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
+    let mut policy_budget = crate::internal::PolicyVerifyBudget::default();
 
     for index in 0..n {
         let Some(sig) = reader.signature(index)? else {
@@ -378,7 +364,12 @@ where
             if issuer_matches(&issuer_ids, &sub_fp, &sub_kid)
                 && !is_subkey_revoked(&cert.primary_key, sub)
                 && message.verify_nested_explicit(index, &sub.key).is_ok()
-                && can_subkey_sign_budgeted(&cert.primary_key, sub, &mut backsig_budget)
+                && can_subkey_sign_at_budgeted(
+                    &cert.primary_key,
+                    sub,
+                    sig.created(),
+                    &mut policy_budget,
+                )
             {
                 return Ok(DecryptVerifySignature::Good {
                     verifier_fingerprint: sub_fp,

@@ -167,3 +167,5 @@ a mixed message; refusing is the only correct behaviour.
   review of this change
 - ADR 0002: key merge semantics (the mixing guard slots into
   `merge_keys` ahead of the fingerprint compare)
+- [ADR 0011](0011-signature-lifetimes-bounded-decompression-and-policy-hardening.md):
+  enforces `KeyVersion::V6` across all explicit `*_v2` / `*_seipd_v2` entry points

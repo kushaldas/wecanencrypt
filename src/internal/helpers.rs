@@ -364,3 +364,138 @@ pub(crate) fn rsa_private_key(
     )
     .map_err(|e| Error::Crypto(format!("Invalid RSA key: {e}")))
 }
+
+/// Default maximum decompressed payload size (64 MiB) when reading compressed
+/// OpenPGP messages into memory. Prevents decompression bombs (OOM DoS)
+/// across software decryption, card decryption, and inline verification.
+pub(crate) const MAX_DECOMPRESSED_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Maximum nested OpenPGP Compressed Data packet layers unwrapped before
+/// rejecting a message as malformed.
+pub(crate) const MAX_COMPRESSION_LAYERS: usize = 8;
+
+/// Unwrap nested OpenPGP Compressed Data layers up to [`MAX_COMPRESSION_LAYERS`].
+///
+/// Returns `(unwrapped_message, was_compressed)`.
+pub(crate) fn decompress_message_bounded(
+    mut message: pgp::composed::Message<'_>,
+) -> Result<(pgp::composed::Message<'_>, bool)> {
+    let mut was_compressed = false;
+    let mut layers = 0usize;
+    while message.is_compressed() {
+        if layers >= MAX_COMPRESSION_LAYERS {
+            return Err(Error::InvalidInput(format!(
+                "OpenPGP message exceeds maximum compression nesting depth ({MAX_COMPRESSION_LAYERS})"
+            )));
+        }
+        message = message
+            .decompress()
+            .map_err(|e| Error::Crypto(e.to_string()))?;
+        was_compressed = true;
+        layers += 1;
+    }
+    Ok((message, was_compressed))
+}
+
+/// Compute the maximum payload byte budget for a message: compressed payloads
+/// are bounded by [`MAX_DECOMPRESSED_MESSAGE_BYTES`], while uncompressed
+/// payloads allow at least `input_len` (already resident in memory).
+pub(crate) fn message_payload_limit(was_compressed: bool, input_len: usize) -> usize {
+    if was_compressed {
+        MAX_DECOMPRESSED_MESSAGE_BYTES
+    } else {
+        input_len.max(MAX_DECOMPRESSED_MESSAGE_BYTES)
+    }
+}
+
+/// Read an OpenPGP message body into a `Vec<u8>` without exceeding `max_bytes`.
+///
+/// Reads at most `max_bytes + 1` bytes using [`std::io::Read::take`] and fails
+/// with [`Error::InvalidInput`] if the stream yields more than `max_bytes`.
+pub(crate) fn read_message_bounded(
+    message: &mut pgp::composed::Message<'_>,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
+    use std::io::Read as _;
+
+    let mut out = Vec::new();
+    let mut limited = message.take((max_bytes as u64).saturating_add(1));
+    limited
+        .read_to_end(&mut out)
+        .map_err(|e| Error::Crypto(e.to_string()))?;
+    if out.len() > max_bytes {
+        return Err(Error::InvalidInput(format!(
+            "OpenPGP message payload exceeds maximum allowed size ({max_bytes} bytes)"
+        )));
+    }
+    Ok(out)
+}
+
+/// Drain an OpenPGP message body into a small stack buffer (populating inline
+/// signature hash state) without exceeding `max_bytes` or buffering the payload.
+pub(crate) fn drain_message_bounded(
+    message: &mut pgp::composed::Message<'_>,
+    max_bytes: usize,
+) -> Result<()> {
+    use std::io::Read as _;
+
+    let mut buf = [0u8; 8192];
+    let mut total: usize = 0;
+    loop {
+        let n = message
+            .read(&mut buf)
+            .map_err(|e| Error::Crypto(e.to_string()))?;
+        if n == 0 {
+            return Ok(());
+        }
+        total = total.saturating_add(n);
+        if total > max_bytes {
+            return Err(Error::InvalidInput(format!(
+                "OpenPGP message payload exceeds maximum allowed size ({max_bytes} bytes)"
+            )));
+        }
+    }
+}
+
+/// Normalize and validate subkey fingerprint / long key-ID selectors for
+/// subkey expiry renewal (software and smartcard).
+///
+/// Accepts 16-hex-char long key IDs, 40-hex-char V4 fingerprints, and
+/// 64-hex-char V6 fingerprints (case-insensitive, ignoring whitespace and an
+/// optional `0x` prefix). Rejects empty strings, short prefixes, and non-hex
+/// input so a malformed selector can never accidentally match every subkey.
+pub(crate) fn normalize_subkey_fingerprint_selectors(fingerprints: &[&str]) -> Result<Vec<String>> {
+    let mut normalized = Vec::with_capacity(fingerprints.len());
+    for raw in fingerprints {
+        let stripped: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+        let hex_part = stripped
+            .strip_prefix("0x")
+            .or_else(|| stripped.strip_prefix("0X"))
+            .unwrap_or(&stripped);
+        if !matches!(hex_part.len(), 16 | 40 | 64)
+            || !hex_part.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(Error::InvalidInput(format!(
+                "Invalid subkey fingerprint or key ID selector: '{raw}'"
+            )));
+        }
+        normalized.push(hex_part.to_ascii_uppercase());
+    }
+    Ok(normalized)
+}
+
+/// Check whether a subkey matches any normalized selector produced by
+/// [`normalize_subkey_fingerprint_selectors`].
+pub(crate) fn subkey_matches_fingerprint_selector(
+    subkey_fp: &str,
+    subkey_key_id: &str,
+    selectors: &[String],
+) -> bool {
+    selectors.iter().any(|sel| {
+        if sel.len() == 16 {
+            subkey_key_id.eq_ignore_ascii_case(sel)
+        } else {
+            subkey_fp.eq_ignore_ascii_case(sel)
+        }
+    })
+}
