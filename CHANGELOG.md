@@ -24,6 +24,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   back-signatures), repair/re-index existing stores on upgrade, and add
   `KeyStore::find_all_by_key_id` and `KeyStore::find_all_by_subkey_fingerprint`
   with deterministic primary/signing-first ordering.
+- Evaluate the latest binding across duplicate subkey packets, ignore
+  unauthenticated unhashed issuer hints when verifying self-signatures and
+  back-signatures, and share one verification budget across all candidates and
+  message signatures. Classify verified dual-use bindings as signing keys in
+  both metadata and the index, preserve authentication-subkey upload and
+  historical expired-key decryption on smartcards, and queue unsupported V6
+  certificates (including hybrid V6 PQC signing subkeys) for later PQC-enabled
+  subkey re-indexing.
 
 ## [0.19.2] - 2026-12-24
 

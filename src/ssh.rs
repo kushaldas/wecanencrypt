@@ -13,8 +13,8 @@ use zeroize::Zeroizing;
 use crate::error::{Error, Result};
 use crate::internal::{
     can_primary_sign, parse_public_key, parse_secret_key, subkey_binding_can_authenticate,
-    verified_usable_secret_subkey_binding, verified_usable_subkey_binding,
-    verified_usable_subkey_binding_budgeted, MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS,
+    verified_usable_secret_subkey_binding_budgeted, verified_usable_subkey_binding_budgeted,
+    MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS,
 };
 use crate::types::{RsaPublicKey, SigningPublicKey};
 
@@ -40,9 +40,14 @@ pub fn get_ssh_pubkey(key_data: &[u8], comment: Option<&str>) -> Result<String> 
     crate::internal::validate_direct_signature(&public_key.primary_key, &public_key.details)?;
 
     // Find an authentication-capable subkey
+    let mut backsig_budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
     let auth_subkey = public_key.public_subkeys.iter().find(|sk| {
-        let Some(binding) = verified_usable_subkey_binding(&public_key.primary_key, sk, false)
-        else {
+        let Some(binding) = verified_usable_subkey_binding_budgeted(
+            &public_key.primary_key,
+            sk,
+            false,
+            &mut backsig_budget,
+        ) else {
             return false;
         };
         subkey_binding_can_authenticate(binding)
@@ -464,11 +469,13 @@ pub fn ssh_sign_raw(
     let pw: Password = password.into();
 
     // Find the authentication subkey
+    let mut backsig_budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
     for subkey in &secret_key.secret_subkeys {
-        let Some(binding) = verified_usable_secret_subkey_binding(
+        let Some(binding) = verified_usable_secret_subkey_binding_budgeted(
             secret_key.primary_key.public_key(),
             subkey,
             false,
+            &mut backsig_budget,
         ) else {
             continue;
         };

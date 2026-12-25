@@ -26,7 +26,7 @@ use crate::internal::{
     authoritative_direct_signature, binding_hash_allowed, extract_uid_email, fingerprint_to_hex,
     most_recent_verified_subkey_binding, parse_key, parse_public_key, parse_secret_key,
     public_key_to_armored, secret_key_to_bytes, v4_expiry_for_maintenance,
-    validate_secret_signing_usage, SigningKeyUsage,
+    validate_secret_signing_usage, verify_key_self_sig, verify_self_certification, SigningKeyUsage,
 };
 use crate::types::{CertificationType, CipherSuite, GeneratedKey, SubkeyFlags};
 
@@ -722,9 +722,7 @@ fn is_verified_self_uid_signature(
             | Some(SignatureType::CertCasual)
             | Some(SignatureType::CertPositive)
             | Some(SignatureType::CertRevocation)
-    ) && sig
-        .verify_certification(primary, pgp::types::Tag::UserId, &user.id)
-        .is_ok()
+    ) && verify_self_certification(sig, primary, pgp::types::Tag::UserId, &user.id)
 }
 
 fn is_uid_certification_signature(sig: &Signature) -> bool {
@@ -744,10 +742,7 @@ fn most_recent_verified_uid_certification<'a>(
     user.signatures
         .iter()
         .filter(|sig| is_uid_certification_signature(sig))
-        .filter(|sig| {
-            sig.verify_certification(primary, pgp::types::Tag::UserId, &user.id)
-                .is_ok()
-        })
+        .filter(|sig| verify_self_certification(sig, primary, pgp::types::Tag::UserId, &user.id))
         .max_by_key(|sig| sig.created().map(|t| t.as_secs()).unwrap_or(0))
 }
 
@@ -780,7 +775,7 @@ fn is_verified_self_primary_signature(
     matches!(
         sig.typ(),
         Some(SignatureType::Key) | Some(SignatureType::KeyRevocation)
-    ) && sig.verify_key(primary).is_ok()
+    ) && verify_key_self_sig(sig, primary)
 }
 
 fn expiration_duration(
@@ -1295,9 +1290,12 @@ fn apply_primary_expiry(
         let mut combined_sigs = vec![sig];
         for existing_sig in &signed_user.signatures {
             let is_old_self_cert = is_uid_certification_signature(existing_sig)
-                && existing_sig
-                    .verify_certification(primary_public, pgp::types::Tag::UserId, &signed_user.id)
-                    .is_ok();
+                && verify_self_certification(
+                    existing_sig,
+                    primary_public,
+                    pgp::types::Tag::UserId,
+                    &signed_user.id,
+                );
             if !is_old_self_cert {
                 combined_sigs.push(existing_sig.clone());
             }
@@ -2639,8 +2637,8 @@ mod tests {
             "crypto checks must stop strictly at MAX_RENEWAL_BACKSIG_VERIFY_ATTEMPTS"
         );
 
-        // 3. A cached valid back-signature remains usable on a repeated
-        //    subkey packet after the shared budget is exhausted.
+        // 3. A cached valid back-signature remains usable after the shared
+        //    budget is exhausted, even when it appears on another packet.
         let mut binding_1 = make_bare_signing_binding();
         for i in 0..(max_attempts - 1) {
             let variant = distinct_bogus(i + max_attempts + 16);
@@ -2669,6 +2667,29 @@ mod tests {
             )
             .unwrap();
 
+        let mut budget = crate::internal::RenewalBacksigBudget::new(max_attempts);
+        crate::internal::reset_renewal_backsig_verify_calls();
+        assert!(crate::internal::select_verified_renewal_backsig(
+            primary.public_key(),
+            alice_sign.key.public_key(),
+            &binding_1,
+            &mut budget,
+        )
+        .unwrap()
+        .is_some());
+        assert!(crate::internal::select_verified_renewal_backsig(
+            primary.public_key(),
+            alice_sign.key.public_key(),
+            &binding_2,
+            &mut budget,
+        )
+        .unwrap()
+        .is_some());
+        assert_eq!(
+            crate::internal::renewal_backsig_verify_calls(),
+            max_attempts
+        );
+
         let mut shared_sec = alice_sec.clone();
         shared_sec.secret_subkeys[sign_idx].signatures = vec![binding_1];
         shared_sec.secret_subkeys.push(SignedSecretSubKey::new(
@@ -2677,16 +2698,10 @@ mod tests {
         ));
         let shared_bytes = shared_sec.to_bytes().unwrap();
 
-        crate::internal::reset_renewal_backsig_verify_calls();
         let shared_res = update_subkeys_expiry(&shared_bytes, &[sign_fp.as_str()], new_expiry, "");
         assert!(
             shared_res.is_ok(),
-            "cached valid back-signature must remain usable"
-        );
-        assert_eq!(
-            crate::internal::renewal_backsig_verify_calls(),
-            max_attempts,
-            "shared budget across all renewed subkeys must not exceed MAX_RENEWAL_BACKSIG_VERIFY_ATTEMPTS"
+            "folded duplicate subkey packets must renew from the latest binding"
         );
     }
 }

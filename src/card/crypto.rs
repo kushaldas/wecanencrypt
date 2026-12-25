@@ -19,8 +19,8 @@ use crate::internal::{
     authoritative_direct_signature, can_primary_certify, can_primary_sign,
     most_recent_verified_binding_sig, parse_public_key, select_verified_renewal_backsig,
     subkey_binding_can_encrypt, subkey_binding_can_sign, validate_primary_key_signing_usage,
-    verified_usable_subkey_binding, RenewalBacksigBudget, SigningKeyUsage,
-    MAX_RENEWAL_BACKSIG_VERIFY_ATTEMPTS,
+    verified_usable_subkey_binding_budgeted, verify_self_certification, RenewalBacksigBudget,
+    SigningKeyUsage, MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS, MAX_RENEWAL_BACKSIG_VERIFY_ATTEMPTS,
 };
 use pgp::composed::{
     CleartextSignedMessage, DetachedSignature, Esk, Message, MessageBuilder, PlainSessionKey,
@@ -141,6 +141,7 @@ fn get_signing_key_info(
     }
 
     // Try to match against subkeys
+    let mut backsig_budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
     for subkey in &public_key.public_subkeys {
         let key = &subkey.key;
         let subkey_fp = hex::encode(key.fingerprint().as_bytes());
@@ -149,9 +150,12 @@ fn get_signing_key_info(
         }
 
         let allow_expired = matches!(usage, SigningKeyUsage::KeyMaintenance);
-        let Some(binding) =
-            verified_usable_subkey_binding(&public_key.primary_key, subkey, allow_expired)
-        else {
+        let Some(binding) = verified_usable_subkey_binding_budgeted(
+            &public_key.primary_key,
+            subkey,
+            allow_expired,
+            &mut backsig_budget,
+        ) else {
             continue;
         };
         if !subkey_binding_can_sign(binding) {
@@ -619,14 +623,21 @@ impl KeyDetails for EncryptionKeyInfo {
 fn get_encryption_key_info(public_key: &SignedPublicKey) -> Result<EncryptionKeyInfo> {
     // First try to find an encryption-capable subkey
     // Check both algorithm and key flags
+    let mut backsig_budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
     for subkey in &public_key.public_subkeys {
         let key = &subkey.key;
         // Check if algorithm supports encryption
         if !can_encrypt_algorithm(key.public_params()) {
             continue;
         }
-        let Some(binding) = verified_usable_subkey_binding(&public_key.primary_key, subkey, false)
-        else {
+        // Allow expired encryption subkeys so historical ciphertexts remain
+        // decryptable on smartcards, matching software decryption semantics.
+        let Some(binding) = verified_usable_subkey_binding_budgeted(
+            &public_key.primary_key,
+            subkey,
+            true,
+            &mut backsig_budget,
+        ) else {
             continue;
         };
         if !subkey_binding_can_encrypt(binding) {
@@ -1283,8 +1294,7 @@ fn most_recent_verified_uid_self_cert<'a>(
         .iter()
         .filter(|sig| sig.is_certification())
         .filter(|sig| {
-            sig.verify_certification(primary, pgp::types::Tag::UserId, &signed_user.id)
-                .is_ok()
+            verify_self_certification(sig, primary, pgp::types::Tag::UserId, &signed_user.id)
         })
         .max_by_key(|sig| sig.created().map(|t| t.as_secs()).unwrap_or(0))
 }
@@ -1433,9 +1443,12 @@ pub fn update_primary_expiry_on_card(
             // Preserve revocations and third-party certifications; only older
             // verified self-certifications are replaced by the renewal.
             let is_verified_self_cert = existing_sig.is_certification()
-                && existing_sig
-                    .verify_certification(&public_key.primary_key, Tag::UserId, &signed_user.id)
-                    .is_ok();
+                && verify_self_certification(
+                    existing_sig,
+                    &public_key.primary_key,
+                    Tag::UserId,
+                    &signed_user.id,
+                );
             if !is_verified_self_cert {
                 combined_sigs.push(existing_sig.clone());
             }
@@ -1793,6 +1806,7 @@ fn get_card_signing_key<'a>(
     }
 
     // Try each subkey.
+    let mut backsig_budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
     for subkey in &public_key.public_subkeys {
         let key = &subkey.key;
         let subkey_fp = hex::encode(key.fingerprint().as_bytes());
@@ -1803,9 +1817,12 @@ fn get_card_signing_key<'a>(
             continue;
         }
         let allow_expired = matches!(usage, SigningKeyUsage::KeyMaintenance);
-        let Some(binding) =
-            verified_usable_subkey_binding(&public_key.primary_key, subkey, allow_expired)
-        else {
+        let Some(binding) = verified_usable_subkey_binding_budgeted(
+            &public_key.primary_key,
+            subkey,
+            allow_expired,
+            &mut backsig_budget,
+        ) else {
             continue;
         };
         if !subkey_binding_can_sign(binding) {
@@ -2649,5 +2666,45 @@ mod tests {
                 .any(|sp| matches!(sp.data, SubpacketData::PolicyURI(_))),
             "card primary renewal must not copy raw unhashed subpackets verbatim"
         );
+    }
+
+    #[test]
+    fn get_encryption_key_info_allows_expired_encryption_subkey_for_decryption() {
+        let created = jiff::civil::date(2010, 1, 1)
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+            .unwrap()
+            .timestamp();
+        let expired = jiff::civil::date(2011, 1, 1)
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+            .unwrap()
+            .timestamp();
+        let key = crate::create_key(
+            "",
+            &["Card Decrypt <card-decrypt@example.com>"],
+            crate::CipherSuite::Cv25519,
+            Some(created),
+            None,
+            Some(expired),
+            crate::SubkeyFlags::all(),
+            false,
+            true,
+        )
+        .unwrap();
+        let public = parse_public_key(key.public_key.as_bytes()).unwrap();
+        let expected_enc_fp = public
+            .public_subkeys
+            .iter()
+            .find(|sk| {
+                sk.signatures
+                    .iter()
+                    .any(|sig| sig.key_flags().encrypt_comms() || sig.key_flags().encrypt_storage())
+            })
+            .expect("encryption subkey")
+            .key
+            .fingerprint();
+
+        let info = get_encryption_key_info(&public)
+            .expect("expired encryption subkey must remain usable for historical card decryption");
+        assert_eq!(info.fingerprint, expected_enc_fp);
     }
 }

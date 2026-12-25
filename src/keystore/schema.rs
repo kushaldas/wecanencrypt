@@ -9,7 +9,7 @@ use crate::internal::{
     direct_signature_order, fingerprint_to_hex, get_algorithm_name, get_key_bit_size,
     get_key_expiration, keyid_to_hex, most_recent_verified_subkey_binding, parse_key,
     primary_expiration_from_signature, subkey_binding_satisfies_backsig_budgeted,
-    system_time_to_datetime, v4_expiry_windows, verified_primary_revocation,
+    system_time_to_datetime, v4_expiry_windows, verified_primary_revocation, verify_key_self_sig,
     MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS,
 };
 
@@ -464,7 +464,8 @@ fn migrate_v5(conn: &Connection) -> rusqlite::Result<()> {
 ///   back-signature) are removed from the index.
 /// - Unreadable legacy blobs or keys whose primary parameters are unsupported
 ///   in this build (e.g. PQC keys without `--features pqc`) preserve their
-///   existing migrated rows rather than failing the upgrade.
+///   existing migrated rows rather than failing the upgrade. Unsupported V6
+///   keys are queued for a later PQC-enabled backfill.
 fn migrate_v8(conn: &Connection) -> rusqlite::Result<()> {
     // Legacy johnnycanencrypt databases (`oldjce.db`) carried a dead `subkeys`
     // table with a different column layout (no `subkey_fingerprint` column).
@@ -530,6 +531,12 @@ fn migrate_v8(conn: &Connection) -> rusqlite::Result<()> {
                     log::warn!(
                         "Deferring subkeys backfill for unsupported primary algorithm on {fp}"
                     );
+                    if key.primary_key.version() == KeyVersion::V6 {
+                        conn.execute(
+                            "INSERT OR IGNORE INTO pending_v6_expirations (fingerprint) VALUES (?1)",
+                            [&fp],
+                        )?;
+                    }
                     continue;
                 }
                 index_key_subkeys(conn, &fp, &key)?;
@@ -600,7 +607,8 @@ pub(super) fn index_key_subkeys(
         }
         if let Some(&group_idx) = group_by_fp.get(&subkey_fp) {
             let first_idx = subkey_groups[group_idx].1;
-            if subkey.key == key.public_subkeys[first_idx].key {
+            if crate::keyring::key_material_matches(&subkey.key, &key.public_subkeys[first_idx].key)
+            {
                 subkey_groups[group_idx].2.push(idx);
             }
         } else {
@@ -638,15 +646,26 @@ pub(super) fn index_key_subkeys(
             binding,
             &mut backsig_budget,
         ) {
+            if key.primary_key.version() == KeyVersion::V6
+                && matches!(
+                    primary_subkey.key.public_params(),
+                    PublicParams::Unknown { .. }
+                )
+            {
+                conn.execute(
+                    "INSERT OR IGNORE INTO pending_v6_expirations (fingerprint) VALUES (?1)",
+                    [fingerprint],
+                )?;
+            }
             // Signing subkey lacks a valid primary-key binding back-signature.
             continue;
         }
 
         let flags = binding.key_flags();
-        let key_type = if flags.encrypt_comms() || flags.encrypt_storage() {
-            "encryption"
-        } else if flags.sign() {
+        let key_type = if flags.sign() {
             "signing"
+        } else if flags.encrypt_comms() || flags.encrypt_storage() {
+            "encryption"
         } else if flags.authentication() {
             "authentication"
         } else if flags.certify() {
@@ -815,7 +834,7 @@ pub(super) fn cache_v6_expirations(
         .direct_signatures
         .iter()
         .filter(|sig| sig.typ() == Some(SignatureType::Key))
-        .filter(|sig| sig.verify_key(&key.primary_key).is_ok())
+        .filter(|sig| verify_key_self_sig(sig, &key.primary_key))
         .collect();
     signatures.sort_by_key(|sig| std::cmp::Reverse(direct_signature_order(sig)));
     let mut insert = conn.prepare(

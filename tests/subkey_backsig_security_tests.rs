@@ -8,7 +8,9 @@
 //! signing subkey to the attacker's own certificate and cause the victim's real
 //! signatures to verify as coming from the attacker.
 
-use pgp::composed::{Deserializable, SignedPublicKey, SignedPublicSubKey, SignedSecretKey};
+use pgp::composed::{
+    Deserializable, SignedPublicKey, SignedPublicSubKey, SignedSecretKey, SignedSecretSubKey,
+};
 use pgp::packet::{
     KeyFlags, PublicKey, PublicSubkey, SecretKey, SecretSubkey, Signature, SignatureConfig,
     SignatureType, Subpacket, SubpacketData,
@@ -686,5 +688,428 @@ fn f01_newer_binding_missing_backsig_cannot_fall_back_to_older_binding_and_block
     assert!(
         update_subkeys_expiry(&broken_sec_bytes, &[&alice_sign_fp], future_expiry, PW).is_err(),
         "update_subkeys_expiry must refuse to renew a signing subkey lacking a back-signature"
+    );
+}
+
+#[test]
+fn split_duplicate_subkey_packets_use_latest_binding_in_both_orders() {
+    for alice in [
+        create_key(
+            PW,
+            &["Alice <alice@example.org>"],
+            CipherSuite::Cv25519,
+            None,
+            None,
+            None,
+            SubkeyFlags::all(),
+            false,
+            true,
+        )
+        .unwrap(),
+        create_key_v6(
+            PW,
+            &["Alice V6 <alice-v6@example.org>"],
+            CipherSuite::Cv25519Modern,
+            None,
+            None,
+            None,
+            SubkeyFlags::all(),
+            false,
+            false,
+        )
+        .unwrap(),
+    ] {
+        let msg = b"signed before split binding";
+        let detached = sign_bytes_detached(&alice.secret_key, msg, PW).unwrap();
+        let alice_sec = parse_secret(&alice.secret_key);
+        let sign_sub = find_signing_subkey(&alice_sec);
+        let subkey_pub = sign_sub.key.public_key().clone();
+        let subkey_fp = hex::encode_upper(subkey_pub.fingerprint().as_bytes());
+        let mut sign_only = KeyFlags::default();
+        sign_only.set_sign(true);
+        let newer = sign_subkey_binding_custom(
+            &alice_sec.primary_key,
+            &subkey_pub,
+            Timestamp::now().as_secs() + 60,
+            sign_only,
+            vec![],
+            vec![],
+        );
+
+        for newer_first in [false, true] {
+            let mut secret = alice_sec.clone();
+            let duplicate = SignedSecretSubKey::new(sign_sub.key.clone(), vec![newer.clone()]);
+            if newer_first {
+                secret.secret_subkeys.insert(0, duplicate);
+            } else {
+                secret.secret_subkeys.push(duplicate);
+            }
+            let secret_bytes = secret.to_bytes().unwrap();
+            let public_bytes = secret.to_public_key().to_bytes().unwrap();
+
+            assert!(!verify_bytes_detached(&public_bytes, msg, detached.as_bytes()).unwrap());
+            assert!(!has_available_signing_subkey(&public_bytes).unwrap());
+            assert!(get_signing_pubkey(&public_bytes).is_err());
+            assert!(sign_bytes_detached(&secret_bytes, msg, PW).is_err());
+            let future = jiff::Timestamp::now()
+                .checked_add(jiff::Span::new().hours(24))
+                .unwrap();
+            assert!(update_subkeys_expiry(&secret_bytes, &[&subkey_fp], future, PW).is_err());
+
+            #[cfg(feature = "card")]
+            {
+                let err = wecanencrypt::card::upload_subkey_by_fingerprint(
+                    &secret_bytes,
+                    PW.as_bytes(),
+                    &subkey_fp,
+                    wecanencrypt::card::CardKeySlot::Signing,
+                    b"12345678",
+                    None,
+                )
+                .unwrap_err();
+                assert!(err.to_string().contains("Subkey has no usable binding"));
+            }
+
+            let store = wecanencrypt::KeyStore::open_in_memory().unwrap();
+            store.import_key(&public_bytes).unwrap();
+            assert!(store
+                .find_by_subkey_fingerprint(&subkey_fp)
+                .unwrap()
+                .is_none());
+        }
+    }
+}
+
+#[test]
+fn legacy_backsig_with_poisoned_unhashed_issuer_still_verifies() {
+    let alice = create_key(
+        PW,
+        &["Alice <alice@example.org>"],
+        CipherSuite::Cv25519,
+        None,
+        None,
+        None,
+        SubkeyFlags::all(),
+        false,
+        true,
+    )
+    .unwrap();
+    let msg = b"legacy unhashed issuer";
+    let detached = sign_bytes_detached(&alice.secret_key, msg, PW).unwrap();
+    let alice_sec = parse_secret(&alice.secret_key);
+    let sign_sub = find_signing_subkey(&alice_sec);
+    let subkey_pub = sign_sub.key.public_key().clone();
+    let subkey_fp = hex::encode_upper(subkey_pub.fingerprint().as_bytes());
+    let mut cfg =
+        SignatureConfig::from_key(&mut rng(), &sign_sub.key, SignatureType::KeyBinding).unwrap();
+    cfg.hashed_subpackets =
+        vec![Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap()];
+    cfg.unhashed_subpackets =
+        vec![Subpacket::regular(SubpacketData::IssuerKeyId(sign_sub.key.legacy_key_id())).unwrap()];
+    let mut backsig = cfg
+        .sign_primary_key_binding(
+            &sign_sub.key,
+            &subkey_pub,
+            &Password::from(PW),
+            alice_sec.primary_key.public_key(),
+        )
+        .unwrap();
+    backsig.unhashed_subpacket_remove(0).unwrap();
+    backsig
+        .unhashed_subpacket_push(
+            Subpacket::regular(SubpacketData::IssuerKeyId(
+                alice_sec.primary_key.legacy_key_id(),
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+
+    let mut sign_only = KeyFlags::default();
+    sign_only.set_sign(true);
+    let binding = sign_subkey_binding_custom(
+        &alice_sec.primary_key,
+        &subkey_pub,
+        Timestamp::now().as_secs() + 60,
+        sign_only,
+        vec![backsig],
+        vec![],
+    );
+    let mut public = alice_sec.to_public_key();
+    let signing = public
+        .public_subkeys
+        .iter_mut()
+        .find(|sk| sk.key == subkey_pub)
+        .unwrap();
+    signing.signatures.push(binding);
+    let bytes = public.to_bytes().unwrap();
+
+    assert!(verify_bytes_detached(&bytes, msg, detached.as_bytes()).unwrap());
+    assert!(has_available_signing_subkey(&bytes).unwrap());
+    let store = wecanencrypt::KeyStore::open_in_memory().unwrap();
+    store.import_key(&bytes).unwrap();
+    assert!(store
+        .find_by_subkey_fingerprint(&subkey_fp)
+        .unwrap()
+        .is_some());
+}
+
+#[test]
+fn ssh_selection_shares_backsig_budget_across_subkeys() {
+    let alice = create_key(
+        PW,
+        &["Alice <alice@example.org>"],
+        CipherSuite::Cv25519,
+        None,
+        None,
+        None,
+        SubkeyFlags::all(),
+        false,
+        true,
+    )
+    .unwrap();
+    let bob = create_key(
+        PW,
+        &["Bob <bob@example.org>"],
+        CipherSuite::Cv25519,
+        None,
+        None,
+        None,
+        SubkeyFlags::all(),
+        false,
+        true,
+    )
+    .unwrap();
+    let alice_sec = parse_secret(&alice.secret_key);
+    let bob_sec = parse_secret(&bob.secret_key);
+    let alice_sign = find_signing_subkey(&alice_sec);
+    let bob_sign = find_signing_subkey(&bob_sec);
+    let alice_sub_pub = alice_sign.key.public_key().clone();
+    let bob_sub_pub = bob_sign.key.public_key().clone();
+    let now = Timestamp::now().as_secs();
+    let wrong_alice =
+        make_primary_key_binding(&alice_sign.key, bob_sec.primary_key.public_key(), now);
+    let wrong_bob = make_primary_key_binding(&bob_sign.key, bob_sec.primary_key.public_key(), now);
+    let valid_bob =
+        make_primary_key_binding(&bob_sign.key, alice_sec.primary_key.public_key(), now);
+    let mut flags = KeyFlags::default();
+    flags.set_sign(true);
+    flags.set_authentication(true);
+    let first = sign_subkey_binding_custom(
+        &alice_sec.primary_key,
+        &alice_sub_pub,
+        now + 60,
+        flags.clone(),
+        vec![wrong_alice; 31],
+        vec![],
+    );
+    let second = sign_subkey_binding_custom(
+        &alice_sec.primary_key,
+        &bob_sub_pub,
+        now + 60,
+        flags,
+        vec![wrong_bob.clone(), wrong_bob, valid_bob],
+        vec![],
+    );
+    let mut public = alice_sec.to_public_key();
+    public.public_subkeys.retain(|sk| sk.key == alice_sub_pub);
+    public
+        .public_subkeys
+        .iter_mut()
+        .find(|sk| sk.key == alice_sub_pub)
+        .unwrap()
+        .signatures
+        .push(first);
+    public
+        .public_subkeys
+        .push(SignedPublicSubKey::new(bob_sub_pub, vec![second]));
+    let mut second_only = public.clone();
+    second_only.public_subkeys.remove(0);
+    assert!(wecanencrypt::get_ssh_pubkey(&second_only.to_bytes().unwrap(), None).is_ok());
+    let bytes = public.to_bytes().unwrap();
+    assert!(wecanencrypt::get_ssh_pubkey(&bytes, None).is_err());
+}
+
+#[test]
+fn legacy_v4_revocations_with_poisoned_unhashed_issuer_still_apply() {
+    let alice = create_key(
+        PW,
+        &["Alice <alice@example.org>"],
+        CipherSuite::Cv25519,
+        None,
+        None,
+        None,
+        SubkeyFlags::all(),
+        false,
+        true,
+    )
+    .unwrap();
+    let bob = create_key(
+        PW,
+        &["Bob <bob@example.org>"],
+        CipherSuite::Cv25519,
+        None,
+        None,
+        None,
+        SubkeyFlags::all(),
+        false,
+        true,
+    )
+    .unwrap();
+    let msg = b"revoked key check";
+    let detached = sign_bytes_detached(&alice.secret_key, msg, PW).unwrap();
+    let alice_sec = parse_secret(&alice.secret_key);
+    let bob_sec = parse_secret(&bob.secret_key);
+
+    // 1. Legacy V4 primary key revocation with ONLY an unhashed IssuerKeyId,
+    //    then poisoned with Bob's key ID.
+    let mut rev_cfg = SignatureConfig::from_key(
+        &mut rng(),
+        &alice_sec.primary_key,
+        SignatureType::KeyRevocation,
+    )
+    .unwrap();
+    rev_cfg.hashed_subpackets =
+        vec![Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap()];
+    rev_cfg.unhashed_subpackets = vec![Subpacket::regular(SubpacketData::IssuerKeyId(
+        alice_sec.primary_key.legacy_key_id(),
+    ))
+    .unwrap()];
+    let mut key_rev = rev_cfg
+        .sign_key(
+            &alice_sec.primary_key,
+            &Password::from(PW),
+            alice_sec.primary_key.public_key(),
+        )
+        .unwrap();
+    key_rev.unhashed_subpacket_remove(0).unwrap();
+    key_rev
+        .unhashed_subpacket_push(
+            Subpacket::regular(SubpacketData::IssuerKeyId(
+                bob_sec.primary_key.legacy_key_id(),
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+
+    let mut revoked_pub = alice_sec.to_public_key();
+    revoked_pub
+        .details
+        .revocation_signatures
+        .push(key_rev.clone());
+    let revoked_bytes = revoked_pub.to_bytes().unwrap();
+
+    let mut revoked_sec = alice_sec.clone();
+    revoked_sec.details.revocation_signatures.push(key_rev);
+    let revoked_sec_bytes = revoked_sec.to_bytes().unwrap();
+
+    assert!(
+        parse_key_bytes(&revoked_bytes, true).unwrap().is_revoked,
+        "poisoned unhashed issuer on V4 key revocation must not hide primary revocation"
+    );
+    assert!(
+        !verify_bytes_detached(&revoked_bytes, msg, detached.as_bytes()).unwrap(),
+        "poisoned unhashed issuer on V4 key revocation must still reject verification"
+    );
+    assert!(
+        matches!(
+            sign_bytes_detached(&revoked_sec_bytes, msg, PW),
+            Err(wecanencrypt::Error::KeyRevoked)
+        ),
+        "poisoned unhashed issuer on V4 key revocation must still reject signing"
+    );
+    let store = wecanencrypt::KeyStore::open_in_memory().unwrap();
+    let fp = store.import_key(&revoked_bytes).unwrap();
+    assert!(
+        store.get_key_summary(&fp).unwrap().is_revoked,
+        "KeyStore summary must cache revocation despite poisoned unhashed issuer"
+    );
+
+    // 2. Legacy V4 UID revocation with ONLY an unhashed IssuerKeyId,
+    //    then poisoned with Bob's key ID.
+    let mut uid_rev_cfg = SignatureConfig::from_key(
+        &mut rng(),
+        &alice_sec.primary_key,
+        SignatureType::CertRevocation,
+    )
+    .unwrap();
+    uid_rev_cfg.hashed_subpackets =
+        vec![Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap()];
+    uid_rev_cfg.unhashed_subpackets = vec![Subpacket::regular(SubpacketData::IssuerKeyId(
+        alice_sec.primary_key.legacy_key_id(),
+    ))
+    .unwrap()];
+    let uid = &alice_sec.details.users[0].id;
+    let mut uid_rev = uid_rev_cfg
+        .sign_certification(
+            &alice_sec.primary_key,
+            alice_sec.primary_key.public_key(),
+            &Password::from(PW),
+            pgp::types::Tag::UserId,
+            uid,
+        )
+        .unwrap();
+    uid_rev.unhashed_subpacket_remove(0).unwrap();
+    uid_rev
+        .unhashed_subpacket_push(
+            Subpacket::regular(SubpacketData::IssuerKeyId(
+                bob_sec.primary_key.legacy_key_id(),
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+
+    let mut uid_revoked_pub = alice_sec.to_public_key();
+    uid_revoked_pub.details.users[0].signatures.push(uid_rev);
+    let uid_revoked_bytes = uid_revoked_pub.to_bytes().unwrap();
+
+    assert!(
+        parse_key_bytes(&uid_revoked_bytes, true).unwrap().user_ids[0].revoked,
+        "poisoned unhashed issuer on V4 UID revocation must not hide UID revocation"
+    );
+}
+
+#[test]
+fn parse_keyring_bytes_folds_duplicate_subkey_packets() {
+    let alice = create_key(
+        PW,
+        &["Alice <alice@example.org>"],
+        CipherSuite::Cv25519,
+        None,
+        None,
+        None,
+        SubkeyFlags::all(),
+        false,
+        true,
+    )
+    .unwrap();
+    let alice_sec = parse_secret(&alice.secret_key);
+    let sign_sub = find_signing_subkey(&alice_sec);
+    let subkey_pub = sign_sub.key.public_key().clone();
+    let mut sign_only = KeyFlags::default();
+    sign_only.set_sign(true);
+    let newer = sign_subkey_binding_custom(
+        &alice_sec.primary_key,
+        &subkey_pub,
+        Timestamp::now().as_secs() + 60,
+        sign_only,
+        vec![],
+        vec![],
+    );
+    let mut dup_pub = alice_sec.to_public_key();
+    let orig_subkey_count = dup_pub.public_subkeys.len();
+    dup_pub
+        .public_subkeys
+        .push(SignedPublicSubKey::new(subkey_pub.clone(), vec![newer]));
+    let raw = dup_pub.to_bytes().unwrap();
+
+    let entries = wecanencrypt::parse_keyring_bytes(&raw).unwrap();
+    assert_eq!(entries.len(), 1);
+    let (info, exported_bytes) = &entries[0];
+    assert_eq!(info.subkeys.len(), orig_subkey_count);
+    let reparsed = SignedPublicKey::from_bytes(exported_bytes.as_slice()).unwrap();
+    assert_eq!(
+        reparsed.public_subkeys.len(),
+        orig_subkey_count,
+        "parse_keyring_bytes must fold duplicate subkey packets in returned certificate bytes"
     );
 }

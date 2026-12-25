@@ -209,7 +209,8 @@ impl RenewalBacksigBudget {
         RENEWAL_BACKSIG_VERIFY_CALLS.with(|c| c.set(c.get() + 1));
         // rPGP consults issuer hints during verification. Strip unauthenticated
         // hints so variants with identical signed content have one outcome.
-        let normalized = crate::keyring::strip_all_unhashed(backsig);
+        let normalized = crate::keyring::strip_all_unhashed_checked(backsig)
+            .ok_or(RenewalBacksigError::CachedInvalid)?;
         let ok = normalized.verify_primary_key_binding(subkey, primary);
         self.cache
             .entry(cache_key)
@@ -281,8 +282,9 @@ pub(crate) fn select_verified_renewal_backsig<'a>(
 }
 
 /// Maximum embedded back-signature cryptographic verification attempts allowed
-/// across a single certificate policy check (signature verification, key
-/// parsing, signing-subkey selection, or keystore indexing).
+/// across a single operation (including every candidate subkey and every
+/// message signature in verification, or every subkey in key selection,
+/// parsing, and keystore indexing).
 ///
 /// Bounds worst-case CPU work against untrusted certificates that stuff many
 /// invalid `EmbeddedSignature` subpackets into a signing-subkey binding while
@@ -318,9 +320,11 @@ where
         }
         *remaining_attempts -= 1;
         if binding_hash_allowed(backsig, subkey_key)
-            && backsig
-                .verify_primary_key_binding(subkey_key, primary)
-                .is_ok()
+            && crate::keyring::strip_all_unhashed_checked(backsig).is_some_and(|normalized| {
+                normalized
+                    .verify_primary_key_binding(subkey_key, primary)
+                    .is_ok()
+            })
         {
             return Some(backsig);
         }
@@ -471,17 +475,6 @@ pub(crate) fn verified_usable_subkey_binding_budgeted<'a>(
     Some(binding)
 }
 
-/// Return the most recent verified binding only if the subkey is usable
-/// under the current revocation, expiration, and signing back-signature policy.
-pub(crate) fn verified_usable_subkey_binding<'a>(
-    primary: &pgp::packet::PublicKey,
-    subkey: &'a SignedPublicSubKey,
-    allow_expired: bool,
-) -> Option<&'a Signature> {
-    let mut budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
-    verified_usable_subkey_binding_budgeted(primary, subkey, allow_expired, &mut budget)
-}
-
 /// Return the most recent verified binding only if the secret subkey is usable
 /// under the current revocation, expiration, and signing back-signature
 /// policy, using a caller-supplied back-signature attempt budget.
@@ -512,17 +505,6 @@ pub(crate) fn verified_usable_secret_subkey_binding_budgeted<'a>(
     }
 
     Some(binding)
-}
-
-/// Return the most recent verified binding only if the secret subkey is usable
-/// under the current revocation, expiration, and signing back-signature policy.
-pub(crate) fn verified_usable_secret_subkey_binding<'a>(
-    primary: &pgp::packet::PublicKey,
-    subkey: &'a SignedSecretSubKey,
-    allow_expired: bool,
-) -> Option<&'a Signature> {
-    let mut budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
-    verified_usable_secret_subkey_binding_budgeted(primary, subkey, allow_expired, &mut budget)
 }
 
 /// Check if a subkey has the signing capability flag in its most recent
@@ -571,6 +553,39 @@ fn is_signature_live_at(sig: &Signature, at: Timestamp) -> bool {
     signature_window(sig).is_some_and(|window| window.contains(&i64::from(at.as_secs())))
 }
 
+/// Verify a direct-key signature (0x1F) or key revocation (0x20) against
+/// `primary`, ignoring tampered *unhashed* issuer hints while keeping
+/// authenticated hashed issuer subpackets and cryptographic verification intact.
+pub(crate) fn verify_key_self_sig(sig: &Signature, primary: &pgp::packet::PublicKey) -> bool {
+    if !crate::keyring::has_non_matching_unhashed_issuer(sig, primary) {
+        return sig.verify_key(primary).is_ok();
+    }
+    crate::keyring::strip_all_unhashed_checked(sig)
+        .is_some_and(|normalized| normalized.verify_key(primary).is_ok())
+}
+
+/// Verify a UID or User Attribute self-certification or self-revocation
+/// against `primary`, ignoring tampered *unhashed* issuer hints while keeping
+/// authenticated hashed issuer subpackets and cryptographic verification intact.
+pub(crate) fn verify_self_certification<C>(
+    sig: &Signature,
+    primary: &pgp::packet::PublicKey,
+    tag: Tag,
+    component: &C,
+) -> bool
+where
+    C: Serialize,
+{
+    if !crate::keyring::has_non_matching_unhashed_issuer(sig, primary) {
+        return sig.verify_certification(primary, tag, component).is_ok();
+    }
+    crate::keyring::strip_all_unhashed_checked(sig).is_some_and(|normalized| {
+        normalized
+            .verify_certification(primary, tag, component)
+            .is_ok()
+    })
+}
+
 /// A live self-certification must cover this exact User ID and primary key.
 pub(crate) fn is_live_uid_certification(
     primary: &pgp::packet::PublicKey,
@@ -580,9 +595,7 @@ pub(crate) fn is_live_uid_certification(
 ) -> bool {
     is_certification_signature(sig)
         && is_signature_live_at(sig, at)
-        && sig
-            .verify_certification(primary, Tag::UserId, &user.id)
-            .is_ok()
+        && verify_self_certification(sig, primary, Tag::UserId, &user.id)
 }
 
 /// For each distinct raw UID, return the most recent cryptographically verified
@@ -643,7 +656,7 @@ fn verified_direct_signature<'a>(
         .iter()
         .filter(|sig| sig.typ() == Some(SignatureType::Key))
         .filter(|sig| is_signature_live_at(sig, at))
-        .filter(|sig| sig.verify_key(primary).is_ok())
+        .filter(|sig| verify_key_self_sig(sig, primary))
         .max_by_key(|sig| direct_signature_order(sig))
 }
 
@@ -661,7 +674,7 @@ pub(crate) fn authoritative_direct_signature<'a>(
             .direct_signatures
             .iter()
             .filter(|sig| sig.typ() == Some(SignatureType::Key))
-            .filter(|sig| sig.verify_key(primary).is_ok())
+            .filter(|sig| verify_key_self_sig(sig, primary))
             .max_by_key(|sig| direct_signature_order(sig))
     })
 }
@@ -768,7 +781,7 @@ pub(crate) fn is_primary_secret_key_revoked(key: &SignedSecretKey) -> bool {
         .revocation_signatures
         .iter()
         .filter(|sig| sig.typ() == Some(SignatureType::KeyRevocation))
-        .any(|sig| sig.verify_key(primary_pub).is_ok())
+        .any(|sig| verify_key_self_sig(sig, primary_pub))
 }
 
 /// Signing permissions on a non-revoked certificate. Individual subkeys
@@ -832,9 +845,7 @@ pub(crate) fn v4_expiry_windows<'a>(
                 continue;
             };
             if is_certification_signature(sig)
-                && sig
-                    .verify_certification(primary, Tag::UserId, &user.id)
-                    .is_ok()
+                && verify_self_certification(sig, primary, Tag::UserId, &user.id)
             {
                 certifications.push((window, user.id.id(), sig));
             }
@@ -874,13 +885,11 @@ pub(crate) fn v4_expiry_windows<'a>(
     let direct = details
         .direct_signatures
         .iter()
-        .filter(|sig| sig.typ() == Some(SignatureType::Key) && sig.verify_key(primary).is_ok());
+        .filter(|sig| sig.typ() == Some(SignatureType::Key) && verify_key_self_sig(sig, primary));
     let attributes = details.user_attributes.iter().flat_map(|attr| {
         attr.signatures.iter().filter(move |sig| {
             is_certification_signature(sig)
-                && sig
-                    .verify_certification(primary, Tag::UserAttribute, &attr.attr)
-                    .is_ok()
+                && verify_self_certification(sig, primary, Tag::UserAttribute, &attr.attr)
         })
     });
     let fallback_start = windows.len();
@@ -1094,7 +1103,7 @@ pub(crate) fn verified_primary_revocation(
         .revocation_signatures
         .iter()
         .filter(|sig| sig.typ() == Some(SignatureType::KeyRevocation))
-        .find(|sig| sig.verify_key(&key.primary_key).is_ok())
+        .find(|sig| verify_key_self_sig(sig, &key.primary_key))
 }
 
 /// Return the first `CertRevocation` signature on `user` that
@@ -1112,10 +1121,7 @@ pub(crate) fn verified_user_id_revocation<'a>(
     user.signatures
         .iter()
         .filter(|sig| sig.typ() == Some(SignatureType::CertRevocation))
-        .find(|sig| {
-            sig.verify_certification(primary, Tag::UserId, &user.id)
-                .is_ok()
-        })
+        .find(|sig| verify_self_certification(sig, primary, Tag::UserId, &user.id))
 }
 
 #[cfg(test)]

@@ -14,14 +14,89 @@ use crate::error::{Error, Result};
 pub(crate) fn parse_secret_key(data: &[u8]) -> Result<SignedSecretKey> {
     // Try armored first, then binary
     let cursor = Cursor::new(data);
-    match SignedSecretKey::from_armor_single(cursor) {
-        Ok((key, _headers)) => Ok(key),
+    let mut key = match SignedSecretKey::from_armor_single(cursor) {
+        Ok((key, _headers)) => key,
         Err(_) => {
             // Try binary
             let cursor = Cursor::new(data);
-            SignedSecretKey::from_bytes(cursor).map_err(|e| Error::Parse(e.to_string()))
+            SignedSecretKey::from_bytes(cursor).map_err(|e| Error::Parse(e.to_string()))?
         }
+    };
+    fold_secret_subkeys(&mut key);
+    Ok(key)
+}
+
+/// A binding on one copy of a subkey applies to every copy of that same key.
+/// Fold packet duplicates before any caller selects a latest binding or checks
+/// revocation, including verification and secret-key operations.
+pub(crate) fn fold_public_subkeys(key: &mut SignedPublicKey) {
+    let mut positions = std::collections::HashMap::new();
+    let mut folded: Vec<pgp::composed::SignedPublicSubKey> =
+        Vec::with_capacity(key.public_subkeys.len());
+    for subkey in std::mem::take(&mut key.public_subkeys) {
+        let fp = subkey.key.fingerprint();
+        if let Some(&idx) = positions.get(&fp) {
+            let existing: &mut pgp::composed::SignedPublicSubKey = &mut folded[idx];
+            if crate::keyring::key_material_matches(&existing.key, &subkey.key) {
+                existing.signatures.extend(subkey.signatures);
+            }
+            continue;
+        }
+        positions.insert(fp, folded.len());
+        folded.push(subkey);
     }
+    key.public_subkeys = folded;
+}
+
+fn fold_secret_subkeys(key: &mut SignedSecretKey) {
+    let mut positions = std::collections::HashMap::new();
+    let mut folded: Vec<pgp::composed::SignedSecretSubKey> =
+        Vec::with_capacity(key.secret_subkeys.len());
+    for subkey in std::mem::take(&mut key.secret_subkeys) {
+        let fp = subkey.key.fingerprint();
+        if let Some(&idx) = positions.get(&fp) {
+            let existing: &mut pgp::composed::SignedSecretSubKey = &mut folded[idx];
+            if crate::keyring::key_material_matches(
+                existing.key.public_key(),
+                subkey.key.public_key(),
+            ) {
+                if !crate::keyring::has_usable_secret_material(existing.key.secret_params())
+                    && crate::keyring::has_usable_secret_material(subkey.key.secret_params())
+                {
+                    existing.key = subkey.key;
+                }
+                existing.signatures.extend(subkey.signatures);
+            }
+            continue;
+        }
+        positions.insert(fp, folded.len());
+        folded.push(subkey);
+    }
+    key.secret_subkeys = folded;
+
+    let mut public_positions = std::collections::HashMap::new();
+    let mut public_folded: Vec<pgp::composed::SignedPublicSubKey> =
+        Vec::with_capacity(key.public_subkeys.len());
+    for subkey in std::mem::take(&mut key.public_subkeys) {
+        let fp = subkey.key.fingerprint();
+        if let Some(&idx) = positions.get(&fp) {
+            let existing: &mut pgp::composed::SignedSecretSubKey = &mut key.secret_subkeys[idx];
+            if crate::keyring::key_material_matches(existing.key.public_key(), &subkey.key) {
+                existing.signatures.extend(subkey.signatures);
+            }
+            continue;
+        }
+        if let Some(&idx) = public_positions.get(&fp) {
+            let existing: &mut pgp::composed::SignedPublicSubKey = &mut public_folded[idx];
+            if crate::keyring::key_material_matches(&existing.key, &subkey.key) {
+                existing.signatures.extend(subkey.signatures);
+            }
+            continue;
+        }
+        public_positions.insert(fp, public_folded.len());
+        public_folded.push(subkey);
+    }
+    key.public_subkeys = public_folded;
 }
 
 /// Parse a public key from bytes (armored or binary).
@@ -30,18 +105,24 @@ pub(crate) fn parse_public_key(data: &[u8]) -> Result<SignedPublicKey> {
     // Try armored public key first
     let cursor = Cursor::new(data);
     if let Ok((key, _headers)) = SignedPublicKey::from_armor_single(cursor) {
+        let mut key = key;
+        fold_public_subkeys(&mut key);
         return Ok(key);
     }
 
     // Try binary public key
     let cursor = Cursor::new(data);
     if let Ok(key) = SignedPublicKey::from_bytes(cursor) {
+        let mut key = key;
+        fold_public_subkeys(&mut key);
         return Ok(key);
     }
 
     // Maybe it's a secret key - try to extract public key from it
     if let Ok(secret_key) = parse_secret_key(data) {
-        return Ok(secret_key.to_public_key());
+        let mut key = secret_key.to_public_key();
+        fold_public_subkeys(&mut key);
+        return Ok(key);
     }
 
     Err(Error::Parse("no matching packet found".to_string()))
@@ -52,7 +133,8 @@ pub(crate) fn parse_public_key(data: &[u8]) -> Result<SignedPublicKey> {
 pub(crate) fn parse_key(data: &[u8]) -> Result<(SignedPublicKey, bool)> {
     // Try as secret key first
     if let Ok(secret_key) = parse_secret_key(data) {
-        let public_key = secret_key.to_public_key();
+        let mut public_key = secret_key.to_public_key();
+        fold_public_subkeys(&mut public_key);
         return Ok((public_key, true));
     }
 

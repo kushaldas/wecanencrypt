@@ -95,6 +95,13 @@ to `ON CONFLICT(fingerprint, subkey_fingerprint) DO UPDATE` inside
 `schema::index_key_subkeys` (indexing only cryptographically verified subkey
 bindings, including signing back-signatures) so importing a conflicting
 certificate cannot delete or hijack another certificate's `subkeys` rows.
+When a verified binding has both signing and encryption flags, indexing it as
+`signing` preserves signing precedence in all four key ID and fingerprint
+lookups and matches live key metadata. The binding decision uses the latest
+verified signature across all packets for the same subkey. Unsupported V6 primary keys encountered during the v8 rebuild—as well as
+classical V6 certificates carrying an unsupported PQC signing subkey—enter
+`pending_v6_expirations`, even if an earlier v7 open left that queue empty, so
+a later PQC-enabled open can rebuild their indexes.
 `save_card_key`'s own `INSERT OR REPLACE INTO card_keys` (keyed on
 `(card_ident, slot)`) is untouched - its REPLACE updates a `last_seen`
 timestamp and has no cascading children, which is the intended behaviour.

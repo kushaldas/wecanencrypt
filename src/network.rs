@@ -39,7 +39,14 @@ fn public_certificates(
             return Err(Error::Parse("Expected one public key armor block".into()));
         }
     }
-    Ok((keys.map(|key| key.map_err(Error::from)), headers.is_some()))
+    Ok((
+        keys.map(|key| {
+            let mut key = key.map_err(Error::from)?;
+            crate::internal::fold_public_subkeys(&mut key);
+            Ok(key)
+        }),
+        headers.is_some(),
+    ))
 }
 
 /// A directory can supply multiple certificates. Combine all updates for
@@ -936,6 +943,75 @@ mod tests {
             assert!(matches!(error, Error::Network(msg) if msg.contains("exceeds")));
             // An excessive declared length must fail before reading any bytes.
             assert_eq!(reader.position(), if length == Some(5) { 0 } else { 5 });
+        }
+    }
+
+    #[cfg(feature = "network")]
+    #[test]
+    fn lookup_rejects_newer_split_binding_without_backsig() {
+        use pgp::composed::SignedPublicSubKey;
+        use pgp::packet::{KeyFlags, SignatureConfig, SignatureType, Subpacket, SubpacketData};
+        use pgp::types::{KeyDetails, Password, Timestamp};
+
+        let alice = crate::create_key_simple("", &["alice@example.org"]).unwrap();
+        let secret = crate::internal::parse_secret_key(&alice.secret_key).unwrap();
+        let public = secret.to_public_key();
+        let sign_idx = public
+            .public_subkeys
+            .iter()
+            .position(|sk| sk.signatures.iter().any(|sig| sig.key_flags().sign()))
+            .unwrap();
+        let sign_subkey = public.public_subkeys[sign_idx].key.clone();
+        let mut flags = KeyFlags::default();
+        flags.set_sign(true);
+        let mut cfg = SignatureConfig::from_key(
+            &mut rand::rng(),
+            &secret.primary_key,
+            SignatureType::SubkeyBinding,
+        )
+        .unwrap();
+        cfg.hashed_subpackets = vec![
+            Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::from_secs(
+                Timestamp::now().as_secs() + 60,
+            )))
+            .unwrap(),
+            Subpacket::regular(SubpacketData::IssuerFingerprint(
+                secret.primary_key.fingerprint(),
+            ))
+            .unwrap(),
+            Subpacket::regular(SubpacketData::KeyFlags(flags)).unwrap(),
+        ];
+        let newer = cfg
+            .sign_subkey_binding(
+                &secret.primary_key,
+                secret.primary_key.public_key(),
+                &Password::empty(),
+                &sign_subkey,
+            )
+            .unwrap();
+        let duplicate = SignedPublicSubKey::new(sign_subkey.clone(), vec![newer]);
+
+        for newer_first in [false, true] {
+            let mut cert = public.clone();
+            if newer_first {
+                cert.public_subkeys.insert(sign_idx, duplicate.clone());
+            } else {
+                cert.public_subkeys.push(duplicate.clone());
+            }
+            let bytes = cert.to_bytes().unwrap();
+            let (mut parsed, _) = public_certificates(&bytes).unwrap();
+            let parsed = parsed.next().unwrap().unwrap();
+            let subkey = parsed
+                .public_subkeys
+                .iter()
+                .find(|sk| sk.key == sign_subkey)
+                .unwrap();
+            let mut budget = MAX_LOOKUP_BACKSIG_VERIFY_ATTEMPTS;
+            assert!(!has_verified_lookup_binding(
+                &parsed.primary_key,
+                subkey,
+                &mut budget,
+            ));
         }
     }
 

@@ -307,10 +307,10 @@ fn determine_key_type(binding: Option<&pgp::packet::Signature>) -> KeyType {
     // a re-binding.
     if let Some(sig) = binding {
         let flags = sig.key_flags();
-        if flags.encrypt_comms() || flags.encrypt_storage() {
-            return KeyType::Encryption;
-        } else if flags.sign() {
+        if flags.sign() {
             return KeyType::Signing;
+        } else if flags.encrypt_comms() || flags.encrypt_storage() {
+            return KeyType::Encryption;
         } else if flags.authentication() {
             return KeyType::Authentication;
         } else if flags.certify() {

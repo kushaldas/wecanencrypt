@@ -124,23 +124,33 @@ pub fn verify_bytes_detached(signer_key: &[u8], data: &[u8], signature: &[u8]) -
         }
     };
 
-    Ok(verify_data_signature(&public_key, &sig.signature, data))
+    let mut backsig_budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
+    Ok(verify_data_signature(
+        &public_key,
+        &sig.signature,
+        data,
+        &mut backsig_budget,
+    ))
 }
 
 /// Bind the policy decision to the exact signature being checked, including
 /// when a cleartext message contains multiple signatures.
-fn verify_data_signature(key: &SignedPublicKey, sig: &Signature, data: &[u8]) -> bool {
+fn verify_data_signature(
+    key: &SignedPublicKey,
+    sig: &Signature,
+    data: &[u8],
+    backsig_budget: &mut usize,
+) -> bool {
     let Some(scope) = verification_scope(key, sig) else {
         return false;
     };
     if scope == VerificationScope::PrimaryAndSubkeys && sig.verify(&key.primary_key, data).is_ok() {
         return true;
     }
-    let mut backsig_budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
     key.public_subkeys.iter().any(|subkey| {
         !is_subkey_revoked(&key.primary_key, subkey)
             && sig.verify(&subkey.key, data).is_ok()
-            && can_subkey_sign_budgeted(&key.primary_key, subkey, &mut backsig_budget)
+            && can_subkey_sign_budgeted(&key.primary_key, subkey, backsig_budget)
     })
 }
 
@@ -230,9 +240,10 @@ fn verify_cleartext(public_key: &SignedPublicKey, signed_message: &[u8]) -> Resu
 
 fn verified_cleartext(key: &SignedPublicKey, msg: &CleartextSignedMessage) -> Option<String> {
     let text = msg.signed_text();
+    let mut backsig_budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
     msg.signatures()
         .iter()
-        .any(|sig| verify_data_signature(key, sig, text.as_bytes()))
+        .any(|sig| verify_data_signature(key, sig, text.as_bytes(), &mut backsig_budget))
         .then_some(text)
 }
 

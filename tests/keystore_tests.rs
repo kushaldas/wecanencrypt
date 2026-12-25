@@ -987,6 +987,177 @@ fn v6_upgrade_defers_unsupported_pqc_expiry() {
     }
 }
 
+/// A v7 store may already have the pending table but no queued rows. The v8
+/// subkey migration must queue opaque V6 certificates for a later PQC build.
+#[cfg(not(feature = "pqc"))]
+#[test]
+fn v8_upgrade_queues_unsupported_v6_subkeys_even_with_empty_pending_table() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("v7-pqc.db");
+    let fp = "A3E2E14B6A493FF930FB27321F125E9A6880338BE9FB7DA3AE065EA65793242F";
+    let stale_subkey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    drop(KeyStore::open(&path).unwrap());
+    {
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute(
+            "INSERT INTO keys (fingerprint, key_data, is_secret) VALUES (?1, ?2, 1)",
+            rusqlite::params![fp, include_bytes!("files/rfc9980/a3-secret.asc").as_slice()],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO subkeys (fingerprint, subkey_fingerprint, key_id, key_type)
+             VALUES (?1, ?2, 'AAAAAAAAAAAAAAAA', 'signing')",
+            rusqlite::params![fp, stale_subkey],
+        )
+        .unwrap();
+        db.execute("UPDATE schema_version SET version = 20261223", [])
+            .unwrap();
+        db.execute("DELETE FROM pending_v6_expirations", [])
+            .unwrap();
+    }
+
+    for _ in 0..2 {
+        drop(KeyStore::open(&path).unwrap());
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let pending: String = db
+            .query_row(
+                "SELECT fingerprint FROM pending_v6_expirations",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(pending, fp);
+        let retained: String = db
+            .query_row(
+                "SELECT subkey_fingerprint FROM subkeys WHERE fingerprint = ?1",
+                [fp],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(retained, stale_subkey);
+    }
+}
+
+/// A V6 certificate with a classical primary (e.g. Ed25519) and an unsupported
+/// PQC signing subkey must still be queued in `pending_v6_expirations` in a
+/// non-PQC build on both `import_key` and `migrate_v8` so a later PQC-enabled
+/// open can verify the subkey's back-signature and index it.
+#[cfg(not(feature = "pqc"))]
+#[test]
+fn hybrid_v6_with_unsupported_pqc_signing_subkey_queued_for_reindexing() {
+    use pgp::composed::{Deserializable, SignedPublicKey, SignedPublicSubKey, SignedSecretKey};
+    use pgp::packet::{
+        KeyFlags, PublicSubkey, SignatureConfig, SignatureType, Subpacket, SubpacketData,
+    };
+    use pgp::ser::Serialize;
+    use pgp::types::{KeyDetails, Password, Timestamp};
+    use rand::rng;
+
+    let alice = wecanencrypt::create_key_v6(
+        TEST_PASSWORD,
+        &["Hybrid V6 <hybrid@example.org>"],
+        CipherSuite::Cv25519Modern,
+        None,
+        None,
+        None,
+        wecanencrypt::SubkeyFlags::encryption_only(),
+        false,
+        false,
+    )
+    .unwrap();
+    let alice_sec = SignedSecretKey::from_armor_single(alice.secret_key.as_slice())
+        .map(|(k, _)| k)
+        .or_else(|_| SignedSecretKey::from_bytes(alice.secret_key.as_slice()))
+        .unwrap();
+    let (pqc_sec, _) = SignedSecretKey::from_armor_single(
+        include_bytes!("files/rfc9980/a3-secret.asc").as_slice(),
+    )
+    .unwrap();
+    // Reuse the opaque PQC key material (PublicParams::Unknown without `pqc`) as a V6 subkey.
+    let pqc_pub = pqc_sec.primary_key.public_key();
+    let pqc_sub_pub = PublicSubkey::new(
+        pqc_pub.version(),
+        pqc_pub.algorithm(),
+        pqc_pub.created_at(),
+        pqc_pub.legacy_v3_expiration_days(),
+        pqc_pub.public_params().clone(),
+    )
+    .unwrap();
+
+    let mut sign_flags = KeyFlags::default();
+    sign_flags.set_sign(true);
+    let mut cfg = SignatureConfig::from_key(
+        &mut rng(),
+        &alice_sec.primary_key,
+        SignatureType::SubkeyBinding,
+    )
+    .unwrap();
+    cfg.hashed_subpackets = vec![
+        Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap(),
+        Subpacket::regular(SubpacketData::IssuerFingerprint(
+            alice_sec.primary_key.fingerprint(),
+        ))
+        .unwrap(),
+        Subpacket::regular(SubpacketData::KeyFlags(sign_flags)).unwrap(),
+    ];
+    let binding = cfg
+        .sign_subkey_binding(
+            &alice_sec.primary_key,
+            alice_sec.primary_key.public_key(),
+            &Password::from(TEST_PASSWORD),
+            &pqc_sub_pub,
+        )
+        .unwrap();
+
+    let mut hybrid_pub: SignedPublicKey = alice_sec.to_public_key();
+    hybrid_pub
+        .public_subkeys
+        .push(SignedPublicSubKey::new(pqc_sub_pub, vec![binding]));
+    let hybrid_bytes = hybrid_pub.to_bytes().unwrap();
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("hybrid-v6.db");
+    let store = KeyStore::open(&path).unwrap();
+    let fp = store.import_key(&hybrid_bytes).unwrap();
+    drop(store);
+
+    // 1. import_key queued the hybrid V6 key in pending_v6_expirations.
+    {
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let queued: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM pending_v6_expirations WHERE fingerprint = ?1",
+                [&fp],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            queued, 1,
+            "import_key must queue hybrid V6 key with unsupported PQC signing subkey"
+        );
+        // Simulate a v7 store with an empty pending queue before v8 migration.
+        db.execute("UPDATE schema_version SET version = 20261223", [])
+            .unwrap();
+        db.execute("DELETE FROM pending_v6_expirations", [])
+            .unwrap();
+    }
+
+    // 2. Re-opening triggers migrate_v8, which must re-queue the hybrid V6 key.
+    drop(KeyStore::open(&path).unwrap());
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let queued: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM pending_v6_expirations WHERE fingerprint = ?1",
+            [&fp],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        queued, 1,
+        "migrate_v8 must queue hybrid V6 key with unsupported PQC signing subkey"
+    );
+}
+
 /// Port of JCE test_keystore.py::test_keystore_keyids
 #[test]
 fn test_keystore_keyids() {
@@ -1639,6 +1810,67 @@ fn f06_keystore_blocks_subkey_hijacking_and_unverified_subkey_indexing() {
         .unwrap()
     };
 
+    // A genuine signing binding may also grant encryption. Its signing
+    // precedence must survive the dual-use flag combination.
+    let mut alice_dual: SignedPublicKey = alice_sec.to_public_key();
+    let signing = alice_dual
+        .public_subkeys
+        .iter_mut()
+        .find(|sk| sk.key == alice_sign_pub)
+        .unwrap();
+    let backsig = signing
+        .signatures
+        .iter()
+        .flat_map(|sig| sig.config().into_iter())
+        .flat_map(|cfg| cfg.hashed_subpackets().chain(cfg.unhashed_subpackets()))
+        .find_map(|sp| match &sp.data {
+            SubpacketData::EmbeddedSignature(sig) => Some(sig.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let mut dual_flags = KeyFlags::default();
+    dual_flags.set_sign(true);
+    dual_flags.set_encrypt_comms(true);
+    let mut dual_cfg = SignatureConfig::from_key(
+        &mut rng(),
+        &alice_sec.primary_key,
+        SignatureType::SubkeyBinding,
+    )
+    .unwrap();
+    dual_cfg.hashed_subpackets = vec![
+        Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::from_secs(
+            Timestamp::now().as_secs() + 60,
+        )))
+        .unwrap(),
+        Subpacket::regular(SubpacketData::IssuerFingerprint(
+            alice_sec.primary_key.fingerprint(),
+        ))
+        .unwrap(),
+        Subpacket::regular(SubpacketData::KeyFlags(dual_flags)).unwrap(),
+        Subpacket::regular(SubpacketData::EmbeddedSignature(backsig)).unwrap(),
+    ];
+    signing.signatures.push(
+        dual_cfg
+            .sign_subkey_binding(
+                &alice_sec.primary_key,
+                alice_sec.primary_key.public_key(),
+                &Password::from(TEST_PASSWORD),
+                &alice_sign_pub,
+            )
+            .unwrap(),
+    );
+    let alice_dual_bytes = alice_dual.to_bytes().unwrap();
+    let dual_info = parse_key_bytes(&alice_dual_bytes, true).unwrap();
+    assert_eq!(
+        dual_info
+            .subkeys
+            .iter()
+            .find(|subkey| subkey.fingerprint == alice_sign_fp)
+            .unwrap()
+            .key_type,
+        wecanencrypt::KeyType::Signing,
+    );
+
     // Mallory 1: attaches Alice's signing subkey with KeyFlags::sign (no back-sig),
     // PLUS an unverified subkey with zero valid binding signatures.
     let mut sign_flags = KeyFlags::default();
@@ -1685,13 +1917,13 @@ fn f06_keystore_blocks_subkey_hijacking_and_unverified_subkey_indexing() {
         let store = KeyStore::open_in_memory().unwrap();
         let (fp_m1, fp_m2);
         if alice_first {
-            store.import_key(alice.public_key.as_bytes()).unwrap();
+            store.import_key(&alice_dual_bytes).unwrap();
             fp_m1 = store.import_key(&m1_bytes).unwrap();
             fp_m2 = store.import_key(&m2_bytes).unwrap();
         } else {
             fp_m1 = store.import_key(&m1_bytes).unwrap();
             fp_m2 = store.import_key(&m2_bytes).unwrap();
-            store.import_key(alice.public_key.as_bytes()).unwrap();
+            store.import_key(&alice_dual_bytes).unwrap();
         }
 
         // 1. Mallory 1's unverified subkey & missing-backsig signing subkey MUST NOT be indexed.
@@ -1748,6 +1980,14 @@ fn f06_keystore_blocks_subkey_hijacking_and_unverified_subkey_indexing() {
             vec![alice_fp.clone(), fp_m2.clone()],
             "Alice must be first, M2 second, and M1 excluded (alice_first={alice_first})"
         );
+        let all_by_kid = store.find_all_by_key_id(&alice_sign_kid).unwrap();
+        assert_eq!(
+            all_by_kid
+                .iter()
+                .map(|bytes| parse_key_bytes(bytes, true).unwrap().fingerprint)
+                .collect::<Vec<_>>(),
+            vec![alice_fp.clone(), fp_m2.clone()],
+        );
 
         // 4. Lookups for Alice's primary key MUST always return Alice first
         //    (primary row beats M2's subkey claim regardless of import order).
@@ -1770,7 +2010,7 @@ fn f06_keystore_blocks_subkey_hijacking_and_unverified_subkey_indexing() {
         let all_enc = store.find_all_by_subkey_fingerprint(&alice_enc_fp).unwrap();
         assert_eq!(all_enc.len(), 2);
         if alice_first {
-            store.import_key(alice.public_key.as_bytes()).unwrap();
+            store.import_key(&alice_dual_bytes).unwrap();
             let by_enc_fp = store
                 .find_by_subkey_fingerprint(&alice_enc_fp)
                 .unwrap()

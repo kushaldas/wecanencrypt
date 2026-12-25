@@ -24,7 +24,6 @@
 //! will need revisiting. See `future_todo.md`.
 
 use std::cell::RefCell;
-use std::io::Cursor;
 
 use openpgp_card::ocard::crypto::{CardUploadableKey, EccType, PrivateKeyMaterial};
 use openpgp_card::ocard::data::{Fingerprint, KeyGenerationTime};
@@ -34,10 +33,10 @@ use zeroize::Zeroizing;
 
 use crate::error::{Error, Result};
 use crate::internal::{
-    subkey_binding_can_encrypt, subkey_binding_can_sign, verified_usable_secret_subkey_binding,
+    subkey_binding_can_authenticate, subkey_binding_can_encrypt, subkey_binding_can_sign,
     verified_usable_secret_subkey_binding_budgeted, MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS,
 };
-use pgp::composed::{Deserializable, SignedSecretKey};
+use pgp::composed::SignedSecretKey;
 use pgp::types::{KeyDetails, Password, PlainSecretParams, PublicParams};
 
 use super::types::CardError;
@@ -206,6 +205,16 @@ pub fn upload_subkey_by_fingerprint(
         )
     };
 
+    let key_info = find_subkey_by_fingerprint(&secret_key, &password, fingerprint, slot)?;
+    upload_via_openpgp_card(key_info, slot, admin_pin, ident)
+}
+
+fn find_subkey_by_fingerprint(
+    secret_key: &SignedSecretKey,
+    password: &Password,
+    fingerprint: &str,
+    slot: CardKeySlot,
+) -> Result<KeyUploadInfo> {
     // Normalize fingerprint (remove spaces, lowercase)
     let fp_normalized: String = fingerprint
         .chars()
@@ -216,25 +225,50 @@ pub fn upload_subkey_by_fingerprint(
     // Check primary key first
     let primary_fp = hex::encode(secret_key.primary_key.fingerprint().as_bytes());
     if primary_fp == fp_normalized {
-        let key_info = extract_primary_key_info(&secret_key, &password)?;
-        return upload_via_openpgp_card(key_info, slot, admin_pin, ident);
+        return extract_primary_key_info(secret_key, password);
     }
 
-    // Search in subkeys
+    // Search in subkeys using the same binding policy as automatic upload.
+    let mut backsig_budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
     for subkey in &secret_key.secret_subkeys {
         let subkey_fp = hex::encode(subkey.key.fingerprint().as_bytes());
         if subkey_fp == fp_normalized {
+            let Some(binding) = verified_usable_secret_subkey_binding_budgeted(
+                secret_key.primary_key.public_key(),
+                subkey,
+                false,
+                &mut backsig_budget,
+            ) else {
+                return Err(Error::Crypto("Subkey has no usable binding".into()));
+            };
+            let pub_params = subkey.key.public_params();
+            let allowed = match slot {
+                CardKeySlot::Signing => {
+                    is_signing_algorithm(pub_params) && subkey_binding_can_sign(binding)
+                }
+                CardKeySlot::Authentication => {
+                    is_signing_algorithm(pub_params)
+                        && (subkey_binding_can_authenticate(binding)
+                            || subkey_binding_can_sign(binding))
+                }
+                CardKeySlot::Decryption => {
+                    is_encryption_algorithm(pub_params) && subkey_binding_can_encrypt(binding)
+                }
+            };
+            if !allowed {
+                return Err(Error::Crypto(
+                    "Subkey is not valid for this card slot".into(),
+                ));
+            }
             let timestamp = subkey.key.created_at().as_secs();
             let fp_bytes = subkey.key.fingerprint().as_bytes().to_vec();
 
-            let key_info = subkey
+            return Ok(subkey
                 .key
-                .unlock(&password, |pub_p, priv_key| {
+                .unlock(password, |pub_p, priv_key| {
                     extract_key_info(pub_p, priv_key, timestamp, fp_bytes.clone())
                 })
-                .map_err(|e| Error::Crypto(e.to_string()))??;
-
-            return upload_via_openpgp_card(key_info, slot, admin_pin, ident);
+                .map_err(|e| Error::Crypto(e.to_string()))??);
         }
     }
 
@@ -450,10 +484,7 @@ fn upload_via_openpgp_card(
 
 /// Parse a secret key from armored or binary format
 fn parse_secret_key(data: &[u8]) -> Result<SignedSecretKey> {
-    match SignedSecretKey::from_armor_single(Cursor::new(data)) {
-        Ok((key, _headers)) => Ok(key),
-        Err(_) => SignedSecretKey::from_bytes(data).map_err(|e| Error::Parse(e.to_string())),
-    }
+    crate::internal::parse_secret_key(data)
 }
 
 /// Find the appropriate key material for the requested slot
@@ -463,11 +494,50 @@ fn find_key_for_slot(
     slot: CardKeySlot,
 ) -> Result<KeyUploadInfo> {
     match slot {
-        CardKeySlot::Signing | CardKeySlot::Authentication => {
-            find_signing_key(secret_key, password)
-        }
+        CardKeySlot::Signing => find_signing_key(secret_key, password),
+        CardKeySlot::Authentication => find_authentication_key(secret_key, password),
         CardKeySlot::Decryption => find_encryption_key(secret_key, password),
     }
+}
+
+fn find_authentication_key(
+    secret_key: &SignedSecretKey,
+    password: &Password,
+) -> Result<KeyUploadInfo> {
+    let mut backsig_budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
+    for subkey in &secret_key.secret_subkeys {
+        let pub_params = subkey.key.public_params();
+        if !is_signing_algorithm(pub_params) {
+            continue;
+        }
+        let Some(binding) = verified_usable_secret_subkey_binding_budgeted(
+            secret_key.primary_key.public_key(),
+            subkey,
+            false,
+            &mut backsig_budget,
+        ) else {
+            continue;
+        };
+        if !subkey_binding_can_authenticate(binding) {
+            continue;
+        }
+
+        let timestamp = subkey.key.created_at().as_secs();
+        let fingerprint = subkey.key.fingerprint().as_bytes().to_vec();
+
+        let info = subkey
+            .key
+            .unlock(password, |pub_p, priv_key| {
+                extract_key_info(pub_p, priv_key, timestamp, fingerprint.clone())
+            })
+            .map_err(|e| Error::Crypto(e.to_string()))??;
+
+        return Ok(info);
+    }
+
+    // Fall back to a signing-capable key when no dedicated authentication
+    // subkey is present, preserving previous behavior for signing-only keys.
+    find_signing_key(secret_key, password)
 }
 
 fn is_signing_algorithm(params: &PublicParams) -> bool {
@@ -538,15 +608,17 @@ fn find_signing_key(secret_key: &SignedSecretKey, password: &Password) -> Result
 }
 
 fn find_encryption_key(secret_key: &SignedSecretKey, password: &Password) -> Result<KeyUploadInfo> {
+    let mut backsig_budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
     for subkey in &secret_key.secret_subkeys {
         let pub_params = subkey.key.public_params();
         if !is_encryption_algorithm(pub_params) {
             continue;
         }
-        let Some(binding) = verified_usable_secret_subkey_binding(
+        let Some(binding) = verified_usable_secret_subkey_binding_budgeted(
             secret_key.primary_key.public_key(),
             subkey,
             false,
+            &mut backsig_budget,
         ) else {
             continue;
         };
@@ -1045,5 +1117,84 @@ mod tests {
         prefixed.extend_from_slice(&[2u8; 32]);
         let out = ensure_curve25519_card_public_key_format(&prefixed).unwrap();
         assert_eq!(out, prefixed);
+    }
+
+    #[test]
+    fn upload_by_fingerprint_and_auto_select_support_authentication_subkey() {
+        let key = crate::create_key(
+            TEST_PASSWORD,
+            &["Card Auth <card-auth@example.com>"],
+            crate::CipherSuite::Cv25519,
+            None,
+            None,
+            None,
+            crate::SubkeyFlags::all(),
+            false,
+            true,
+        )
+        .expect("create key with all subkeys");
+        let secret_key = parse_secret_key(&key.secret_key).expect("parse generated secret key");
+        let password = Password::from(TEST_PASSWORD);
+
+        let auth_sub = secret_key
+            .secret_subkeys
+            .iter()
+            .find(|sk| {
+                sk.signatures
+                    .iter()
+                    .any(|sig| sig.key_flags().authentication() && !sig.key_flags().sign())
+            })
+            .expect("dedicated authentication subkey");
+        let enc_sub = secret_key
+            .secret_subkeys
+            .iter()
+            .find(|sk| {
+                sk.signatures
+                    .iter()
+                    .any(|sig| sig.key_flags().encrypt_comms())
+            })
+            .expect("encryption subkey");
+
+        let auth_fp_bytes = auth_sub.key.fingerprint().as_bytes().to_vec();
+        let auth_fp_hex = hex::encode(&auth_fp_bytes);
+        let enc_fp_hex = hex::encode(enc_sub.key.fingerprint().as_bytes());
+
+        // Uploading a dedicated authentication subkey to Authentication slot succeeds.
+        let by_fp = find_subkey_by_fingerprint(
+            &secret_key,
+            &password,
+            &auth_fp_hex,
+            CardKeySlot::Authentication,
+        )
+        .expect("authentication subkey must be allowed for Authentication slot");
+        assert_eq!(by_fp.fingerprint, auth_fp_bytes);
+
+        // Automatic Authentication slot selection picks the dedicated auth subkey.
+        let auto_auth = find_key_for_slot(&secret_key, &password, CardKeySlot::Authentication)
+            .expect("auto selection must find authentication subkey");
+        assert_eq!(auto_auth.fingerprint, auth_fp_bytes);
+
+        // Mismatched slots are rejected cleanly.
+        assert!(find_subkey_by_fingerprint(
+            &secret_key,
+            &password,
+            &auth_fp_hex,
+            CardKeySlot::Signing,
+        )
+        .is_err());
+        assert!(find_subkey_by_fingerprint(
+            &secret_key,
+            &password,
+            &auth_fp_hex,
+            CardKeySlot::Decryption,
+        )
+        .is_err());
+        assert!(find_subkey_by_fingerprint(
+            &secret_key,
+            &password,
+            &enc_fp_hex,
+            CardKeySlot::Authentication,
+        )
+        .is_err());
     }
 }
