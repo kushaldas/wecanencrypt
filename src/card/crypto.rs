@@ -17,8 +17,9 @@ use super::types::CardError;
 use crate::error::{Error, Result};
 use crate::internal::{
     authoritative_direct_signature, can_primary_certify, can_primary_sign,
-    most_recent_verified_binding_sig, parse_public_key, select_verified_renewal_backsig,
-    subkey_binding_can_encrypt, subkey_binding_can_sign, validate_primary_key_signing_usage,
+    most_recent_verified_binding_sig, most_recent_verified_binding_sig_with_backsig_budgeted,
+    parse_public_key, select_verified_renewal_backsig, subkey_binding_can_encrypt,
+    subkey_binding_can_sign, validate_primary_key_signing_usage,
     verified_usable_subkey_binding_budgeted, verify_self_certification, RenewalBacksigBudget,
     SigningKeyUsage, MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS, MAX_RENEWAL_BACKSIG_VERIFY_ATTEMPTS,
 };
@@ -29,7 +30,9 @@ use pgp::composed::{
 use pgp::crypto::aead::{AeadAlgorithm, ChunkSize};
 use pgp::crypto::hash::HashAlgorithm;
 use pgp::crypto::sym::SymmetricKeyAlgorithm;
-use pgp::packet::{Signature, SignatureConfig, SignatureType, Subpacket, SubpacketData};
+use pgp::packet::{
+    Signature, SignatureConfig, SignatureType, SignatureVersionSpecific, Subpacket, SubpacketData,
+};
 use pgp::types::{
     EskType, Fingerprint, KeyDetails, KeyVersion, Mpi, Password, PkeskBytes, PkeskVersion,
     PublicParams, SignatureBytes, Timestamp,
@@ -240,30 +243,7 @@ fn create_card_signature(
     pin: &[u8],
     ident: Option<&str>,
 ) -> Result<Signature> {
-    // Create signature config
-    let mut config =
-        SignatureConfig::v4(SignatureType::Binary, key_info.algorithm, key_info.hash_alg);
-
-    // Add subpackets
-    let now = Timestamp::now();
-    config.hashed_subpackets.push(
-        Subpacket::regular(SubpacketData::SignatureCreationTime(now))
-            .map_err(|e| Error::Crypto(e.to_string()))?,
-    );
-
-    // Add issuer fingerprint
-    config.hashed_subpackets.push(
-        Subpacket::regular(SubpacketData::IssuerFingerprint(
-            key_info.fingerprint.clone(),
-        ))
-        .map_err(|e| Error::Crypto(e.to_string()))?,
-    );
-
-    // Add issuer key ID
-    config.unhashed_subpackets.push(
-        Subpacket::regular(SubpacketData::IssuerKeyId(key_info.key_id))
-            .map_err(|e| Error::Crypto(e.to_string()))?,
-    );
+    let config = card_data_signature_config(key_info, pin, ident)?;
 
     // Diagnostic: dump sha256 of the data buffer + hash bytes the card will sign.
     // Captures the stdin-vs-hasher divergence reported on tumpa-cli BAD-sig
@@ -298,6 +278,55 @@ fn create_card_signature(
     // Build the signature
     Signature::from_config(config, signed_hash_value, signature_bytes)
         .map_err(|e| Error::Crypto(e.to_string()))
+}
+
+fn card_data_signature_config(
+    key_info: &SigningKeyInfo,
+    pin: &[u8],
+    ident: Option<&str>,
+) -> Result<SignatureConfig> {
+    let version = key_info
+        .fingerprint
+        .version()
+        .filter(|version| matches!(version, KeyVersion::V4 | KeyVersion::V6))
+        .ok_or_else(|| Error::Crypto("Unsupported card signing key version".into()))?;
+    let signer = CardSigningKey {
+        public_params: key_info.public_params.clone(),
+        fingerprint: key_info.fingerprint.clone(),
+        key_id: key_info.key_id,
+        algorithm: key_info.algorithm,
+        version,
+        created_at: Timestamp::now(),
+        hash_alg: key_info.hash_alg,
+        pin,
+        ident,
+    };
+    let mut config = SignatureConfig::from_key(&mut rng(), &signer, SignatureType::Binary)
+        .map_err(|e| Error::Crypto(e.to_string()))?;
+
+    // Add subpackets
+    let now = Timestamp::now();
+    config.hashed_subpackets.push(
+        Subpacket::regular(SubpacketData::SignatureCreationTime(now))
+            .map_err(|e| Error::Crypto(e.to_string()))?,
+    );
+
+    // Add issuer fingerprint
+    config.hashed_subpackets.push(
+        Subpacket::regular(SubpacketData::IssuerFingerprint(
+            key_info.fingerprint.clone(),
+        ))
+        .map_err(|e| Error::Crypto(e.to_string()))?,
+    );
+
+    if version == KeyVersion::V4 {
+        config.unhashed_subpackets.push(
+            Subpacket::regular(SubpacketData::IssuerKeyId(key_info.key_id))
+                .map_err(|e| Error::Crypto(e.to_string()))?,
+        );
+    }
+
+    Ok(config)
 }
 
 /// Log the inputs the card-sign path is about to hash.
@@ -350,7 +379,12 @@ fn compute_signature_hash(
         .new_hasher()
         .map_err(|e| Error::Crypto(e.to_string()))?;
 
-    // Hash the data first
+    // V6 data signatures hash their salt before the signed data.
+    if let SignatureVersionSpecific::V6 { salt } = &config.version_specific {
+        hasher.update(salt.as_ref());
+    }
+
+    // Hash the data
     config
         .hash_data_to_sign(&mut hasher, Cursor::new(data))
         .map_err(|e| Error::Crypto(e.to_string()))?;
@@ -509,6 +543,10 @@ pub fn decrypt_bytes_on_card(
     ident: Option<&str>,
 ) -> Result<Vec<u8>> {
     let public_key = parse_public_key(public_key)?;
+    crate::internal::validate_direct_signature_for_decryption(
+        &public_key.primary_key,
+        &public_key.details,
+    )?;
 
     // Parse the encrypted message (try armored first, then binary)
     let message = match Message::from_armor(Cursor::new(data)) {
@@ -523,7 +561,8 @@ pub fn decrypt_bytes_on_card(
     };
 
     // Find a matching PKESK for our encryption subkey
-    let enc_key_info = get_encryption_key_info(&public_key)?;
+    let card_fp = get_card_decryption_fingerprint(ident)?;
+    let enc_key_info = get_encryption_key_info(&public_key, &card_fp)?;
 
     let mut session_key: Option<PlainSessionKey> = None;
 
@@ -619,23 +658,25 @@ impl KeyDetails for EncryptionKeyInfo {
     }
 }
 
-/// Get encryption key info from the public key.
-fn get_encryption_key_info(public_key: &SignedPublicKey) -> Result<EncryptionKeyInfo> {
-    // First try to find an encryption-capable subkey
-    // Check both algorithm and key flags
+/// Get encryption key info for the key actually loaded in the card's decryption slot.
+fn get_encryption_key_info(
+    public_key: &SignedPublicKey,
+    card_fp: &str,
+) -> Result<EncryptionKeyInfo> {
     let mut backsig_budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
     for subkey in &public_key.public_subkeys {
         let key = &subkey.key;
-        // Check if algorithm supports encryption
-        if !can_encrypt_algorithm(key.public_params()) {
+        if !hex::encode(key.fingerprint().as_bytes()).eq_ignore_ascii_case(card_fp)
+            || !can_encrypt_algorithm(key.public_params())
+        {
             continue;
         }
-        // Allow expired encryption subkeys so historical ciphertexts remain
-        // decryptable on smartcards, matching software decryption semantics.
-        let Some(binding) = verified_usable_subkey_binding_budgeted(
+        // Historical ciphertext remains decryptable after subkey expiry or
+        // revocation, matching software decryption. The binding itself must
+        // still verify, including a back-signature for dual-use subkeys.
+        let Some(binding) = most_recent_verified_binding_sig_with_backsig_budgeted(
             &public_key.primary_key,
             subkey,
-            true,
             &mut backsig_budget,
         ) else {
             continue;
@@ -651,9 +692,11 @@ fn get_encryption_key_info(public_key: &SignedPublicKey) -> Result<EncryptionKey
         });
     }
 
-    // Fall back to primary key if it can encrypt
+    // The card may contain an encryption-capable primary key.
     let primary = &public_key.primary_key;
-    if can_encrypt_algorithm(primary.public_params()) {
+    if hex::encode(primary.fingerprint().as_bytes()).eq_ignore_ascii_case(card_fp)
+        && can_encrypt_algorithm(primary.public_params())
+    {
         return Ok(EncryptionKeyInfo {
             public_params: primary.public_params().clone(),
             fingerprint: primary.fingerprint(),
@@ -661,7 +704,27 @@ fn get_encryption_key_info(public_key: &SignedPublicKey) -> Result<EncryptionKey
         });
     }
 
-    Err(Error::Crypto("No encryption-capable key found".to_string()))
+    Err(Error::Crypto(
+        "No usable encryption key matches card decryption slot".to_string(),
+    ))
+}
+
+fn get_card_decryption_fingerprint(ident: Option<&str>) -> Result<String> {
+    let backend = get_card_backend(ident)?;
+    let mut card = Card::new(backend).map_err(|e| Error::Card(CardError::from(e)))?;
+    let mut tx = card
+        .transaction()
+        .map_err(|e| Error::Card(CardError::from(e)))?;
+    let fps = tx
+        .fingerprints()
+        .map_err(|e| Error::Card(CardError::from(e)))?;
+    fps.decryption()
+        .map(|fp| hex::encode(fp.as_bytes()))
+        .ok_or_else(|| {
+            Error::Card(CardError::InvalidData(
+                "No decryption key fingerprint on card".to_string(),
+            ))
+        })
 }
 
 /// Check if the algorithm supports encryption
@@ -2187,6 +2250,10 @@ where
     F: FnMut(&[String]) -> Option<Vec<u8>>,
 {
     let public_key = parse_public_key(public_key)?;
+    crate::internal::validate_direct_signature_for_decryption(
+        &public_key.primary_key,
+        &public_key.details,
+    )?;
 
     let message = match Message::from_armor(Cursor::new(data)) {
         Ok((msg, _headers)) => msg,
@@ -2198,7 +2265,8 @@ where
         _ => return Err(Error::Crypto("Message is not encrypted".to_string())),
     };
 
-    let enc_key_info = get_encryption_key_info(&public_key)?;
+    let card_fp = get_card_decryption_fingerprint(ident)?;
+    let enc_key_info = get_encryption_key_info(&public_key, &card_fp)?;
     let mut session_key: Option<PlainSessionKey> = None;
 
     for esk in &esk_packets {
@@ -2703,8 +2771,262 @@ mod tests {
             .key
             .fingerprint();
 
-        let info = get_encryption_key_info(&public)
+        let info = get_encryption_key_info(&public, &hex::encode(expected_enc_fp.as_bytes()))
             .expect("expired encryption subkey must remain usable for historical card decryption");
         assert_eq!(info.fingerprint, expected_enc_fp);
+    }
+
+    #[test]
+    fn card_decryption_selects_rotated_subkey_by_slot_fingerprint() {
+        use pgp::composed::SignedPublicSubKey;
+        use pgp::packet::KeyFlags;
+        use pgp::types::Password;
+
+        let created = jiff::civil::date(2010, 1, 1)
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+            .unwrap()
+            .timestamp();
+        let expired = jiff::civil::date(2011, 1, 1)
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+            .unwrap()
+            .timestamp();
+        let old = crate::create_key(
+            "",
+            &["Card Rotation <card-rotation@example.com>"],
+            crate::CipherSuite::Cv25519,
+            Some(created),
+            None,
+            Some(expired),
+            crate::SubkeyFlags::encryption_only(),
+            false,
+            true,
+        )
+        .unwrap();
+        let new = crate::create_key(
+            "",
+            &["New Material <new@example.com>"],
+            crate::CipherSuite::Cv25519,
+            None,
+            None,
+            None,
+            crate::SubkeyFlags::encryption_only(),
+            false,
+            true,
+        )
+        .unwrap();
+        let old_secret = crate::internal::parse_secret_key(&old.secret_key).unwrap();
+        let new_secret = crate::internal::parse_secret_key(&new.secret_key).unwrap();
+        let new_subkey = &new_secret.secret_subkeys[0].key;
+        let new_public = new_subkey.public_key();
+        let mut flags = KeyFlags::default();
+        flags.set_encrypt_comms(true);
+        let mut cfg = SignatureConfig::from_key(
+            &mut rand::rng(),
+            &old_secret.primary_key,
+            SignatureType::SubkeyBinding,
+        )
+        .unwrap();
+        cfg.hashed_subpackets = vec![
+            Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap(),
+            Subpacket::regular(SubpacketData::IssuerFingerprint(
+                old_secret.primary_key.fingerprint(),
+            ))
+            .unwrap(),
+            Subpacket::regular(SubpacketData::KeyFlags(flags)).unwrap(),
+        ];
+        let binding = cfg
+            .sign_subkey_binding(
+                &old_secret.primary_key,
+                old_secret.primary_key.public_key(),
+                &Password::empty(),
+                new_public,
+            )
+            .unwrap();
+        let mut public = old_secret.to_public_key();
+        public
+            .public_subkeys
+            .push(SignedPublicSubKey::new(new_public.clone(), vec![binding]));
+
+        let old_fp = hex::encode(public.public_subkeys[0].key.fingerprint().as_bytes());
+        let new_fp = hex::encode(new_public.fingerprint().as_bytes());
+        assert_eq!(
+            get_encryption_key_info(&public, &new_fp)
+                .unwrap()
+                .fingerprint,
+            new_public.fingerprint()
+        );
+        assert_eq!(
+            get_encryption_key_info(&public, &old_fp)
+                .unwrap()
+                .fingerprint,
+            public.public_subkeys[0].key.fingerprint()
+        );
+    }
+
+    #[test]
+    fn card_decryption_keeps_revoked_historical_subkey() {
+        use pgp::ser::Serialize;
+        use pgp::types::Password;
+
+        let key = crate::create_key(
+            "",
+            &["Archive <archive@example.org>"],
+            crate::CipherSuite::Cv25519,
+            None,
+            None,
+            None,
+            crate::SubkeyFlags::encryption_only(),
+            false,
+            true,
+        )
+        .unwrap();
+        let ciphertext =
+            crate::encrypt_bytes(key.public_key.as_bytes(), b"archive", false).unwrap();
+        let mut secret = crate::internal::parse_secret_key(&key.secret_key).unwrap();
+        let subkey = secret.secret_subkeys[0].key.public_key().clone();
+        let mut cfg = SignatureConfig::from_key(
+            &mut rand::rng(),
+            &secret.primary_key,
+            SignatureType::SubkeyRevocation,
+        )
+        .unwrap();
+        cfg.hashed_subpackets = vec![
+            Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap(),
+            Subpacket::regular(SubpacketData::IssuerFingerprint(
+                secret.primary_key.fingerprint(),
+            ))
+            .unwrap(),
+        ];
+        let revocation = cfg
+            .sign_subkey_binding(
+                &secret.primary_key,
+                secret.primary_key.public_key(),
+                &Password::empty(),
+                &subkey,
+            )
+            .unwrap();
+        secret.secret_subkeys[0].signatures.push(revocation);
+        let public = secret.to_public_key();
+        assert!(crate::internal::is_subkey_revoked(
+            &public.primary_key,
+            &public.public_subkeys[0],
+        ));
+
+        let fp = hex::encode(subkey.fingerprint().as_bytes());
+        assert_eq!(
+            get_encryption_key_info(&public, &fp).unwrap().fingerprint,
+            subkey.fingerprint()
+        );
+        assert_eq!(
+            crate::decrypt_bytes(&secret.to_bytes().unwrap(), &ciphertext, "").unwrap(),
+            b"archive"
+        );
+    }
+
+    #[test]
+    fn card_data_signatures_follow_v4_and_v6_key_versions() {
+        use pgp::packet::SignatureVersion;
+        use pgp::types::SigningKey;
+
+        for (generated, version) in [
+            (
+                crate::create_key(
+                    "",
+                    &["V4 <v4@example.org>"],
+                    crate::CipherSuite::Cv25519,
+                    None,
+                    None,
+                    None,
+                    crate::SubkeyFlags::all(),
+                    false,
+                    true,
+                )
+                .unwrap(),
+                SignatureVersion::V4,
+            ),
+            (
+                crate::create_key_v6(
+                    "",
+                    &["V6 <v6@example.org>"],
+                    crate::CipherSuite::Cv25519Modern,
+                    None,
+                    None,
+                    None,
+                    crate::SubkeyFlags::all(),
+                    false,
+                    false,
+                )
+                .unwrap(),
+                SignatureVersion::V6,
+            ),
+        ] {
+            let public = parse_public_key(generated.public_key.as_bytes()).unwrap();
+            let subkey = public
+                .public_subkeys
+                .iter()
+                .find(|sub| sub.signatures.iter().any(|sig| sig.key_flags().sign()))
+                .unwrap();
+            let info = SigningKeyInfo {
+                algorithm: subkey.key.algorithm(),
+                public_params: subkey.key.public_params().clone(),
+                fingerprint: subkey.key.fingerprint(),
+                key_id: subkey.key.legacy_key_id(),
+                hash_alg: select_hash_for_params(subkey.key.public_params()),
+            };
+            let config = card_data_signature_config(&info, b"", None).unwrap();
+            assert_eq!(config.version(), version);
+            assert_eq!(
+                config.unhashed_subpackets.len(),
+                usize::from(version == SignatureVersion::V4)
+            );
+
+            // Exercise the same digest and packet construction used after a
+            // card returns its raw signature, then verify the complete packet.
+            let secret = crate::internal::parse_secret_key(&generated.secret_key).unwrap();
+            let signer = secret
+                .secret_subkeys
+                .iter()
+                .find(|sub| sub.key.fingerprint() == info.fingerprint)
+                .unwrap();
+            let data = b"card detached signature digest";
+            let hash = compute_signature_hash(data, &config, info.hash_alg).unwrap();
+            let signature_bytes =
+                SigningKey::sign(&signer.key, &Password::empty(), info.hash_alg, &hash).unwrap();
+            let signature =
+                Signature::from_config(config, [hash[0], hash[1]], signature_bytes).unwrap();
+            signature
+                .verify(&signer.key.public_key(), Cursor::new(data))
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn card_decryption_rejects_v6_cert_without_direct_signature_before_card_access() {
+        use pgp::ser::Serialize;
+
+        let key = crate::create_key_v6(
+            "",
+            &["V6 <v6@example.org>"],
+            crate::CipherSuite::Cv25519Modern,
+            None,
+            None,
+            None,
+            crate::SubkeyFlags::encryption_only(),
+            false,
+            false,
+        )
+        .unwrap();
+        let mut public = parse_public_key(key.public_key.as_bytes()).unwrap();
+        public.details.direct_signatures.clear();
+        let bytes = public.to_bytes().unwrap();
+
+        assert!(matches!(
+            decrypt_bytes_on_card(b"not ciphertext", &bytes, b"", None),
+            Err(Error::InvalidInput(_))
+        ));
+        assert!(matches!(
+            decrypt_and_verify_on_card(b"not ciphertext", &bytes, b"", None, |_| None),
+            Err(Error::InvalidInput(_))
+        ));
     }
 }

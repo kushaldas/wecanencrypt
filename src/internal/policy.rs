@@ -292,6 +292,21 @@ pub(crate) fn select_verified_renewal_backsig<'a>(
 /// invalid hashed or unhashed entries.
 pub(crate) const MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS: usize = 32;
 
+#[cfg(all(test, feature = "card"))]
+std::thread_local! {
+    static POLICY_BACKSIG_VERIFY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(all(test, feature = "card"))]
+pub(crate) fn reset_policy_backsig_verify_calls() {
+    POLICY_BACKSIG_VERIFY_CALLS.with(|calls| calls.set(0));
+}
+
+#[cfg(all(test, feature = "card"))]
+pub(crate) fn policy_backsig_verify_calls() -> usize {
+    POLICY_BACKSIG_VERIFY_CALLS.with(|calls| calls.get())
+}
+
 /// Return the first embedded primary-key binding back-signature (type 0x19)
 /// on `binding` (scanning both hashed and unhashed subpacket areas) that
 /// cryptographically verifies from `subkey_key` over `primary`, decrementing
@@ -319,6 +334,8 @@ where
             return None;
         }
         *remaining_attempts -= 1;
+        #[cfg(all(test, feature = "card"))]
+        POLICY_BACKSIG_VERIFY_CALLS.with(|calls| calls.set(calls.get() + 1));
         if binding_hash_allowed(backsig, subkey_key)
             && crate::keyring::strip_all_unhashed_checked(backsig).is_some_and(|normalized| {
                 normalized
@@ -708,6 +725,32 @@ pub(crate) fn validate_direct_signature_for_decryption(
         return Err(Error::InvalidInput(
             "V6 certificate lacks a valid direct-key self-signature".into(),
         ));
+    }
+    Ok(())
+}
+
+/// Require a live primary certificate before exposing keys for new SSH or
+/// encryption operations. Historical decryption uses the separate policy.
+pub(crate) fn validate_live_public_primary(key: &SignedPublicKey) -> Result<()> {
+    if is_primary_key_revoked(key) {
+        return Err(Error::KeyRevoked);
+    }
+    validate_direct_signature(&key.primary_key, &key.details)?;
+    if get_key_expiration(key).is_some_and(|expiry| expiry < SystemTime::now()) {
+        return Err(Error::KeyExpired);
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_live_secret_primary(key: &SignedSecretKey) -> Result<()> {
+    if is_primary_secret_key_revoked(key) {
+        return Err(Error::KeyRevoked);
+    }
+    validate_direct_signature(key.primary_key.public_key(), &key.details)?;
+    if primary_expiration_from_details(key.primary_key.public_key(), &key.details)
+        .is_some_and(|expiry| expiry < SystemTime::now())
+    {
+        return Err(Error::KeyExpired);
     }
     Ok(())
 }

@@ -32,6 +32,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   historical expired-key decryption on smartcards, and queue unsupported V6
   certificates (including hybrid V6 PQC signing subkeys) for later PQC-enabled
   subkey re-indexing.
+- Refresh stored V4/V6 revocation and expiry summaries during the v8 subkey
+  migration, select the card's actual decryption key after subkey rotation,
+  and reuse the authentication upload verification budget on signing fallback.
+- Queue opaque V6 PQC encryption subkeys for later reindexing. Validate primary
+  key liveness for SSH, encryption, and card upload; validate primary card slot
+  algorithms; preserve historical card decryption after subkey revocation; and
+  use V6 signature packets for V6 card signing keys.
+- Derive the primary User ID flag from the latest live verified self-certification.
+
+### Changed
+
+- Optimize the crypto dependencies used by debug and test builds to keep V6
+  key generation and adversarial signature tests responsive.
 
 ## [0.19.2] - 2026-12-24
 

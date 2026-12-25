@@ -526,6 +526,50 @@ fn reopen_backfills_pqc_expiry_without_reimport() {
     }
 }
 
+#[cfg(feature = "keystore")]
+#[test]
+fn reopen_reindexes_deferred_hybrid_pqc_encryption_subkey() {
+    let key = create_key_v6_simple("", UID, CipherSuite::Ed25519MlKem768).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hybrid-pqc-encryption.db");
+    let store = KeyStore::open(&path).unwrap();
+    let fp = store.import_key(key.public_key.as_bytes()).unwrap();
+    let pqc_fp = store
+        .get_key_summary(&fp)
+        .unwrap()
+        .subkeys
+        .into_iter()
+        .find(|sub| sub.algorithm.as_deref() == Some(KeyAlgorithm::MlKem768X25519.name()))
+        .unwrap()
+        .fingerprint;
+    drop(store);
+
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute(
+        "UPDATE subkeys SET algorithm = 'Unknown' WHERE fingerprint = ?1
+         AND subkey_fingerprint = ?2",
+        rusqlite::params![&fp, &pqc_fp],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO pending_v6_expirations (fingerprint) VALUES (?1)",
+        [&fp],
+    )
+    .unwrap();
+    drop(db);
+
+    let store = KeyStore::open(&path).unwrap();
+    assert!(store
+        .get_key_summary(&fp)
+        .unwrap()
+        .subkeys
+        .iter()
+        .any(|sub| {
+            sub.fingerprint == pqc_fp
+                && sub.algorithm.as_deref() == Some(KeyAlgorithm::MlKem768X25519.name())
+        }));
+}
+
 /// Combine both KEMs in one V6 message. The anonymous recipient uses
 /// the Ed25519 migration suite, which still encrypts with a composite key.
 #[test]

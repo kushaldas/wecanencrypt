@@ -462,10 +462,12 @@ fn migrate_v5(conn: &Connection) -> rusqlite::Result<()> {
 /// - Any subkey rows previously wiped by a conflicting import are restored.
 /// - Any unverified subkeys (or signing subkeys lacking a verified 0x19
 ///   back-signature) are removed from the index.
+/// - Revocation status and V4/V6 expiry windows are refreshed under current
+///   signature policy before the rebuilt index is used for summary lookups.
 /// - Unreadable legacy blobs or keys whose primary parameters are unsupported
 ///   in this build (e.g. PQC keys without `--features pqc`) preserve their
 ///   existing migrated rows rather than failing the upgrade. Unsupported V6
-///   keys are queued for a later PQC-enabled backfill.
+///   primary and subkey algorithms are queued for a later PQC-enabled backfill.
 fn migrate_v8(conn: &Connection) -> rusqlite::Result<()> {
     // Legacy johnnycanencrypt databases (`oldjce.db`) carried a dead `subkeys`
     // table with a different column layout (no `subkey_fingerprint` column).
@@ -539,6 +541,7 @@ fn migrate_v8(conn: &Connection) -> rusqlite::Result<()> {
                     }
                     continue;
                 }
+                refresh_cached_key_policy(conn, &fp, &key)?;
                 index_key_subkeys(conn, &fp, &key)?;
             }
             Err(e) => {
@@ -547,6 +550,30 @@ fn migrate_v8(conn: &Connection) -> rusqlite::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Refresh summary policy fields and verified expiry windows from the same
+/// certificate that is used to rebuild the subkey index.
+fn refresh_cached_key_policy(
+    conn: &Connection,
+    fingerprint: &str,
+    key: &SignedPublicKey,
+) -> rusqlite::Result<()> {
+    let revocation = verified_primary_revocation(key);
+    let revocation_time = revocation.and_then(|sig| sig.created()).map(|created| {
+        let time: std::time::SystemTime = created.into();
+        system_time_to_datetime(time).to_string()
+    });
+    conn.execute(
+        "UPDATE keys SET is_revoked = ?1, revocation_time = ?2,
+             expiration_time = NULL WHERE fingerprint = ?3",
+        params![revocation.is_some() as i32, revocation_time, fingerprint],
+    )?;
+    if key.primary_key.version() == KeyVersion::V6 {
+        cache_v6_expirations(conn, fingerprint, key)
+    } else {
+        cache_v4_expirations(conn, fingerprint, key)
+    }
 }
 
 /// Replace all `subkeys` index rows for `fingerprint` from `key`.
@@ -640,23 +667,27 @@ pub(super) fn index_key_subkeys(
             continue;
         };
 
+        // A classical V6 primary can verify an opaque PQC encryption binding
+        // without using a back-signature. Queue every unsupported subkey so a
+        // later PQC-enabled open replaces its provisional Unknown index row.
+        if key.primary_key.version() == KeyVersion::V6
+            && matches!(
+                primary_subkey.key.public_params(),
+                PublicParams::Unknown { .. }
+            )
+        {
+            conn.execute(
+                "INSERT OR IGNORE INTO pending_v6_expirations (fingerprint) VALUES (?1)",
+                [fingerprint],
+            )?;
+        }
+
         if !subkey_binding_satisfies_backsig_budgeted(
             &key.primary_key,
             &primary_subkey.key,
             binding,
             &mut backsig_budget,
         ) {
-            if key.primary_key.version() == KeyVersion::V6
-                && matches!(
-                    primary_subkey.key.public_params(),
-                    PublicParams::Unknown { .. }
-                )
-            {
-                conn.execute(
-                    "INSERT OR IGNORE INTO pending_v6_expirations (fingerprint) VALUES (?1)",
-                    [fingerprint],
-                )?;
-            }
             // Signing subkey lacks a valid primary-key binding back-signature.
             continue;
         }
@@ -786,13 +817,15 @@ fn backfill_pending_v6_expirations(
         drop(rows);
         match parse_key(&bytes) {
             Ok((key, _)) => {
-                cache_v6_expirations(conn, &fp, &key)?;
-                if reindex_subkeys
-                    && !matches!(
-                        key.primary_key.public_params(),
-                        PublicParams::Unknown { .. }
-                    )
-                {
+                if matches!(
+                    key.primary_key.public_params(),
+                    PublicParams::Unknown { .. }
+                ) {
+                    cache_v6_expirations(conn, &fp, &key)?;
+                    continue;
+                }
+                refresh_cached_key_policy(conn, &fp, &key)?;
+                if reindex_subkeys {
                     index_key_subkeys(conn, &fp, &key)?;
                 }
             }

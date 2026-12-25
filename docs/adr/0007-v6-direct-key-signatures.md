@@ -37,6 +37,9 @@ whole-second wait. It rejects a V6 certificate without a verified direct-key
 self-signature before contacting the card, since renewing user ID certificates
 cannot establish V6 primary expiry. The renewed certificate retains every
 published direct-key signature, including historical and future-dated entries.
+Card data signatures use the signing key's V4 or V6 packet format and include
+an unhashed legacy issuer key ID only for V4. Card decryption follows the
+historical direct-key validation rule used by software decryption.
 
 Require a verified direct-key signature for V6 software message operations,
 including operations using a subkey. Keep parsing available for inspection.

@@ -1158,6 +1158,107 @@ fn hybrid_v6_with_unsupported_pqc_signing_subkey_queued_for_reindexing() {
     );
 }
 
+#[cfg(not(feature = "pqc"))]
+#[test]
+fn hybrid_v6_with_unsupported_pqc_encryption_subkey_queued_for_reindexing() {
+    use pgp::composed::{Deserializable, SignedPublicSubKey, SignedSecretKey};
+    use pgp::packet::{KeyFlags, SignatureConfig, SignatureType, Subpacket, SubpacketData};
+    use pgp::ser::Serialize;
+    use pgp::types::{KeyDetails, Password, PublicParams, Timestamp};
+
+    let alice = wecanencrypt::create_key_v6(
+        "",
+        &["Hybrid Encryption <hybrid-enc@example.org>"],
+        CipherSuite::Cv25519Modern,
+        None,
+        None,
+        None,
+        SubkeyFlags::encryption_only(),
+        false,
+        false,
+    )
+    .unwrap();
+    let alice_secret = SignedSecretKey::from_bytes(alice.secret_key.as_slice()).unwrap();
+    let (pqc_secret, _) = SignedSecretKey::from_armor_single(
+        include_bytes!("files/rfc9980/a3-secret.asc").as_slice(),
+    )
+    .unwrap();
+    let pqc_enc = pqc_secret.secret_subkeys[0].key.public_key().clone();
+    assert!(matches!(
+        pqc_enc.public_params(),
+        PublicParams::Unknown { .. }
+    ));
+
+    let mut flags = KeyFlags::default();
+    flags.set_encrypt_comms(true);
+    let mut cfg = SignatureConfig::from_key(
+        &mut rand::rng(),
+        &alice_secret.primary_key,
+        SignatureType::SubkeyBinding,
+    )
+    .unwrap();
+    cfg.hashed_subpackets = vec![
+        Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap(),
+        Subpacket::regular(SubpacketData::IssuerFingerprint(
+            alice_secret.primary_key.fingerprint(),
+        ))
+        .unwrap(),
+        Subpacket::regular(SubpacketData::KeyFlags(flags)).unwrap(),
+    ];
+    let binding = cfg
+        .sign_subkey_binding(
+            &alice_secret.primary_key,
+            alice_secret.primary_key.public_key(),
+            &Password::empty(),
+            &pqc_enc,
+        )
+        .unwrap();
+    let pqc_fp = hex::encode_upper(pqc_enc.fingerprint().as_bytes());
+    let mut hybrid = alice_secret.to_public_key();
+    hybrid
+        .public_subkeys
+        .push(SignedPublicSubKey::new(pqc_enc, vec![binding]));
+    let bytes = hybrid.to_bytes().unwrap();
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("hybrid-pqc-encryption.db");
+    let store = KeyStore::open(&path).unwrap();
+    let fp = store.import_key(&bytes).unwrap();
+    let summary = store.get_key_summary(&fp).unwrap();
+    assert!(summary.subkeys.iter().any(|sk| sk.fingerprint == pqc_fp
+        && sk
+            .algorithm
+            .as_deref()
+            .is_some_and(|algorithm| algorithm.starts_with("Unknown"))));
+    drop(store);
+
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let queued: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM pending_v6_expirations WHERE fingerprint = ?1",
+            [&fp],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(queued, 1, "opaque encryption subkey must queue reindexing");
+    db.execute("UPDATE schema_version SET version = 20261223", [])
+        .unwrap();
+    db.execute("DELETE FROM pending_v6_expirations", [])
+        .unwrap();
+    drop(db);
+
+    drop(KeyStore::open(&path).unwrap());
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let queued: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM pending_v6_expirations WHERE fingerprint = ?1",
+            [&fp],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(queued, 1, "v8 migration must requeue opaque encryption");
+}
+
 /// Port of JCE test_keystore.py::test_keystore_keyids
 #[test]
 fn test_keystore_keyids() {
@@ -2265,6 +2366,125 @@ fn f06_schema_v7_to_v8_migration_repairs_hijacked_subkeys_and_preserves_card_lin
         // Corrupt legacy row preserved gracefully.
         let corrupt_summary = store.get_key_summary(corrupt_fp).unwrap();
         assert_eq!(corrupt_summary.subkeys.len(), 1);
+    }
+}
+
+#[test]
+fn v8_upgrade_refreshes_revocation_and_expiry_caches() {
+    use pgp::composed::{Deserializable, SignedSecretKey};
+    use pgp::packet::{Subpacket, SubpacketData};
+    use pgp::ser::Serialize;
+    use pgp::types::KeyDetails;
+
+    let alice = create_key(
+        "",
+        &["Alice <alice@example.org>"],
+        CipherSuite::Cv25519,
+        None,
+        None,
+        None,
+        SubkeyFlags::encryption_only(),
+        false,
+        true,
+    )
+    .unwrap();
+    let bob = create_key(
+        "",
+        &["Bob <bob@example.org>"],
+        CipherSuite::Cv25519,
+        None,
+        None,
+        None,
+        SubkeyFlags::encryption_only(),
+        false,
+        true,
+    )
+    .unwrap();
+    let mut revoked = SignedSecretKey::from_bytes(
+        wecanencrypt::revoke_key(&alice.secret_key, "")
+            .unwrap()
+            .as_slice(),
+    )
+    .unwrap();
+    let bob_secret = SignedSecretKey::from_bytes(bob.secret_key.as_slice()).unwrap();
+    let revocation = &mut revoked.details.revocation_signatures[0];
+    revocation.unhashed_subpacket_remove(0).unwrap();
+    revocation
+        .unhashed_subpacket_push(
+            Subpacket::regular(SubpacketData::IssuerKeyId(
+                bob_secret.primary_key.legacy_key_id(),
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+    let revoked_bytes = revoked.to_public_key().to_bytes().unwrap();
+
+    let expires = jiff::civil::date(2030, 1, 1)
+        .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+        .unwrap()
+        .timestamp();
+    let v6 = wecanencrypt::create_key_v6(
+        "",
+        &["V6 <v6@example.org>"],
+        CipherSuite::Cv25519Modern,
+        None,
+        Some(expires),
+        None,
+        SubkeyFlags::encryption_only(),
+        false,
+        true,
+    )
+    .unwrap();
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("v8-policy-cache.db");
+    let store = KeyStore::open(&path).unwrap();
+    let v4_fp = store.import_key(&revoked_bytes).unwrap();
+    let v6_fp = store.import_key(v6.public_key.as_bytes()).unwrap();
+    let v4_live = store.get_key_info(&v4_fp).unwrap();
+    let v6_live = store.get_key_info(&v6_fp).unwrap();
+    assert!(v4_live.is_revoked);
+    assert!(v6_live.expiration_time.is_some());
+    drop(store);
+
+    // Model a v7 store whose summary columns and expiry windows were cached
+    // under older signature policy, with an empty pending V6 queue.
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute(
+        "UPDATE keys SET is_revoked = 0, revocation_time = NULL,
+                expiration_time = '1999-01-01T00:00:00Z' WHERE fingerprint = ?1",
+        [&v4_fp],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE keys SET expiration_time = '1999-01-01T00:00:00Z'
+                WHERE fingerprint = ?1",
+        [&v6_fp],
+    )
+    .unwrap();
+    db.execute(
+        "DELETE FROM v4_expirations WHERE fingerprint = ?1",
+        [&v4_fp],
+    )
+    .unwrap();
+    db.execute(
+        "DELETE FROM v6_expirations WHERE fingerprint = ?1",
+        [&v6_fp],
+    )
+    .unwrap();
+    db.execute("DELETE FROM pending_v6_expirations", [])
+        .unwrap();
+    db.execute("UPDATE schema_version SET version = 20261223", [])
+        .unwrap();
+    drop(db);
+
+    for _ in 0..2 {
+        let store = KeyStore::open(&path).unwrap();
+        let v4_summary = store.get_key_summary(&v4_fp).unwrap();
+        let v6_summary = store.get_key_summary(&v6_fp).unwrap();
+        assert_eq!(v4_summary.is_revoked, v4_live.is_revoked);
+        assert_eq!(v4_summary.expiration_time, v4_live.expiration_time);
+        assert_eq!(v6_summary.expiration_time, v6_live.expiration_time);
     }
 }
 

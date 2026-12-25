@@ -127,6 +127,23 @@ p256 = { version = "0.14", features = ["ecdsa"] }
 features = ["keystore", "network", "card", "dane", "pqc"]
 rustdoc-args = ["--cfg", "docsrs"]
 
+# Keep debug builds responsive when tests generate V6 keys or verify large
+# adversarial signature sets. The test profile inherits these dev overrides.
+[profile.test]
+opt-level = 2
+
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.rsa]
+opt-level = 3
+
+[profile.dev.package.crypto-bigint]
+opt-level = 3
+
+[profile.dev.package.pgp]
+opt-level = 3
+
 [[example]]
 name = "upexp"
 required-features = ["card-pcsc"]

@@ -768,7 +768,7 @@ pub(crate) fn collect_encryption_keys(
 
     for key_data in recipient_keys {
         let public_key = parse_public_key(key_data)?;
-        crate::internal::validate_direct_signature(&public_key.primary_key, &public_key.details)?;
+        crate::internal::validate_live_public_primary(&public_key)?;
         let primary_version = public_key.primary_key.version();
         match recipients_version {
             None => recipients_version = Some(primary_version),

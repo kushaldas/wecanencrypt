@@ -37,7 +37,7 @@ use crate::types::{RsaPublicKey, SigningPublicKey};
 /// ```
 pub fn get_ssh_pubkey(key_data: &[u8], comment: Option<&str>) -> Result<String> {
     let public_key = parse_public_key(key_data)?;
-    crate::internal::validate_direct_signature(&public_key.primary_key, &public_key.details)?;
+    crate::internal::validate_live_public_primary(&public_key)?;
 
     // Find an authentication-capable subkey
     let mut backsig_budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
@@ -256,7 +256,7 @@ fn write_ssh_mpint(buf: &mut Vec<u8>, data: &[u8]) {
 /// ```
 pub fn get_signing_pubkey(key_data: &[u8]) -> Result<SigningPublicKey> {
     let public_key = parse_public_key(key_data)?;
-    crate::internal::validate_direct_signature(&public_key.primary_key, &public_key.details)?;
+    crate::internal::validate_live_public_primary(&public_key)?;
 
     // Find a signing-capable subkey (with verified primary-key binding back-signature).
     let mut backsig_budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
@@ -462,10 +462,7 @@ pub fn ssh_sign_raw(
     hash_alg: SshHashAlgorithm,
 ) -> Result<SshSignResult> {
     let secret_key = parse_secret_key(secret_key)?;
-    crate::internal::validate_direct_signature(
-        secret_key.primary_key.public_key(),
-        &secret_key.details,
-    )?;
+    crate::internal::validate_live_secret_primary(&secret_key)?;
     let pw: Password = password.into();
 
     // Find the authentication subkey

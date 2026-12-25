@@ -157,7 +157,7 @@ pub fn upload_primary_key_to_card(
         )
     };
 
-    let key_info = extract_primary_key_info(&secret_key, &password)?;
+    let key_info = extract_primary_key_info_for_slot(&secret_key, &password, slot)?;
     upload_via_openpgp_card(key_info, slot, admin_pin, ident)
 }
 
@@ -215,6 +215,7 @@ fn find_subkey_by_fingerprint(
     fingerprint: &str,
     slot: CardKeySlot,
 ) -> Result<KeyUploadInfo> {
+    crate::internal::validate_live_secret_primary(secret_key)?;
     // Normalize fingerprint (remove spaces, lowercase)
     let fp_normalized: String = fingerprint
         .chars()
@@ -225,7 +226,7 @@ fn find_subkey_by_fingerprint(
     // Check primary key first
     let primary_fp = hex::encode(secret_key.primary_key.fingerprint().as_bytes());
     if primary_fp == fp_normalized {
-        return extract_primary_key_info(secret_key, password);
+        return extract_primary_key_info_for_slot(secret_key, password, slot);
     }
 
     // Search in subkeys using the same binding policy as automatic upload.
@@ -276,6 +277,25 @@ fn find_subkey_by_fingerprint(
         "No key found with fingerprint: {}",
         fingerprint
     )))
+}
+
+fn extract_primary_key_info_for_slot(
+    secret_key: &SignedSecretKey,
+    password: &Password,
+    slot: CardKeySlot,
+) -> Result<KeyUploadInfo> {
+    crate::internal::validate_live_secret_primary(secret_key)?;
+    let params = secret_key.primary_key.public_params();
+    let allowed = match slot {
+        CardKeySlot::Signing | CardKeySlot::Authentication => is_signing_algorithm(params),
+        CardKeySlot::Decryption => is_encryption_algorithm(params),
+    };
+    if !allowed {
+        return Err(Error::Crypto(
+            "Primary key is not valid for this card slot".into(),
+        ));
+    }
+    extract_primary_key_info(secret_key, password)
 }
 
 // ---------------------------------------------------------------------------
@@ -493,6 +513,7 @@ fn find_key_for_slot(
     password: &Password,
     slot: CardKeySlot,
 ) -> Result<KeyUploadInfo> {
+    crate::internal::validate_live_secret_primary(secret_key)?;
     match slot {
         CardKeySlot::Signing => find_signing_key(secret_key, password),
         CardKeySlot::Authentication => find_authentication_key(secret_key, password),
@@ -505,6 +526,7 @@ fn find_authentication_key(
     password: &Password,
 ) -> Result<KeyUploadInfo> {
     let mut backsig_budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
+    let mut signing_fallback = None;
     for subkey in &secret_key.secret_subkeys {
         let pub_params = subkey.key.public_params();
         if !is_signing_algorithm(pub_params) {
@@ -519,25 +541,33 @@ fn find_authentication_key(
             continue;
         };
         if !subkey_binding_can_authenticate(binding) {
+            if subkey_binding_can_sign(binding) && signing_fallback.is_none() {
+                signing_fallback = Some(subkey);
+            }
             continue;
         }
-
-        let timestamp = subkey.key.created_at().as_secs();
-        let fingerprint = subkey.key.fingerprint().as_bytes().to_vec();
-
-        let info = subkey
-            .key
-            .unlock(password, |pub_p, priv_key| {
-                extract_key_info(pub_p, priv_key, timestamp, fingerprint.clone())
-            })
-            .map_err(|e| Error::Crypto(e.to_string()))??;
-
-        return Ok(info);
+        return unlock_subkey_info(subkey, password);
     }
 
-    // Fall back to a signing-capable key when no dedicated authentication
-    // subkey is present, preserving previous behavior for signing-only keys.
-    find_signing_key(secret_key, password)
+    // Reuse the already verified candidate and the same operation budget.
+    if let Some(subkey) = signing_fallback {
+        return unlock_subkey_info(subkey, password);
+    }
+    find_signing_primary_key(secret_key, password)
+}
+
+fn unlock_subkey_info(
+    subkey: &pgp::composed::SignedSecretSubKey,
+    password: &Password,
+) -> Result<KeyUploadInfo> {
+    let timestamp = subkey.key.created_at().as_secs();
+    let fingerprint = subkey.key.fingerprint().as_bytes().to_vec();
+    Ok(subkey
+        .key
+        .unlock(password, |pub_p, priv_key| {
+            extract_key_info(pub_p, priv_key, timestamp, fingerprint.clone())
+        })
+        .map_err(|e| Error::Crypto(e.to_string()))??)
 }
 
 fn is_signing_algorithm(params: &PublicParams) -> bool {
@@ -576,19 +606,16 @@ fn find_signing_key(secret_key: &SignedSecretKey, password: &Password) -> Result
             continue;
         }
 
-        let timestamp = subkey.key.created_at().as_secs();
-        let fingerprint = subkey.key.fingerprint().as_bytes().to_vec();
-
-        let info = subkey
-            .key
-            .unlock(password, |pub_p, priv_key| {
-                extract_key_info(pub_p, priv_key, timestamp, fingerprint.clone())
-            })
-            .map_err(|e| Error::Crypto(e.to_string()))??;
-
-        return Ok(info);
+        return unlock_subkey_info(subkey, password);
     }
 
+    find_signing_primary_key(secret_key, password)
+}
+
+fn find_signing_primary_key(
+    secret_key: &SignedSecretKey,
+    password: &Password,
+) -> Result<KeyUploadInfo> {
     let primary = &secret_key.primary_key;
     let pub_params = primary.public_params();
     if is_signing_algorithm(pub_params) {
@@ -1196,5 +1223,202 @@ mod tests {
             CardKeySlot::Authentication,
         )
         .is_err());
+    }
+
+    #[test]
+    fn primary_upload_rejects_incompatible_slot_before_card_access() {
+        let key = crate::create_key(
+            "",
+            &["Card Primary <primary@example.org>"],
+            crate::CipherSuite::Cv25519,
+            None,
+            None,
+            None,
+            crate::SubkeyFlags::all(),
+            false,
+            true,
+        )
+        .unwrap();
+        let secret = parse_secret_key(&key.secret_key).unwrap();
+        let primary_fp = hex::encode(secret.primary_key.fingerprint().as_bytes());
+        let slot = CardKeySlot::Decryption;
+
+        assert!(matches!(
+            extract_primary_key_info_for_slot(&secret, &Password::empty(), slot),
+            Err(Error::Crypto(message)) if message.contains("not valid for this card slot")
+        ));
+        assert!(matches!(
+            upload_primary_key_to_card(&key.secret_key, b"", slot, b"12345678", None),
+            Err(Error::Crypto(message)) if message.contains("not valid for this card slot")
+        ));
+        assert!(matches!(
+            upload_subkey_by_fingerprint(
+                &key.secret_key,
+                b"",
+                &primary_fp,
+                slot,
+                b"12345678",
+                None,
+            ),
+            Err(Error::Crypto(message)) if message.contains("not valid for this card slot")
+        ));
+    }
+
+    #[test]
+    fn card_upload_rejects_revoked_or_expired_primary_before_card_access() {
+        let key = crate::create_key(
+            "",
+            &["Card Policy <card-policy@example.org>"],
+            crate::CipherSuite::Cv25519,
+            None,
+            None,
+            None,
+            crate::SubkeyFlags::all(),
+            false,
+            true,
+        )
+        .unwrap();
+        let revoked = crate::revoke_key(&key.secret_key, "").unwrap();
+        let revoked = parse_secret_key(&revoked).unwrap();
+        let primary_fp = hex::encode(revoked.primary_key.fingerprint().as_bytes());
+        assert!(matches!(
+            find_key_for_slot(&revoked, &Password::empty(), CardKeySlot::Signing),
+            Err(Error::KeyRevoked)
+        ));
+        assert!(matches!(
+            find_subkey_by_fingerprint(
+                &revoked,
+                &Password::empty(),
+                &primary_fp,
+                CardKeySlot::Signing,
+            ),
+            Err(Error::KeyRevoked)
+        ));
+
+        let created = jiff::civil::date(2020, 1, 1)
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+            .unwrap()
+            .timestamp();
+        let expired = jiff::civil::date(2021, 1, 1)
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+            .unwrap()
+            .timestamp();
+        let key = crate::create_key(
+            "",
+            &["Expired <expired@example.org>"],
+            crate::CipherSuite::Cv25519,
+            Some(created),
+            Some(expired),
+            None,
+            crate::SubkeyFlags::all(),
+            false,
+            true,
+        )
+        .unwrap();
+        let expired = parse_secret_key(&key.secret_key).unwrap();
+        assert!(matches!(
+            find_key_for_slot(&expired, &Password::empty(), CardKeySlot::Signing),
+            Err(Error::KeyExpired)
+        ));
+        assert!(matches!(
+            extract_primary_key_info_for_slot(&expired, &Password::empty(), CardKeySlot::Signing,),
+            Err(Error::KeyExpired)
+        ));
+    }
+
+    #[test]
+    fn authentication_fallback_uses_one_backsig_budget() {
+        use pgp::packet::{KeyFlags, SignatureConfig, SignatureType, Subpacket, SubpacketData};
+        use pgp::types::{KeyDetails, Timestamp};
+
+        let alice = crate::create_key(
+            "",
+            &["Alice <alice@example.org>"],
+            crate::CipherSuite::Cv25519,
+            None,
+            None,
+            None,
+            crate::SubkeyFlags::all(),
+            false,
+            true,
+        )
+        .unwrap();
+        let bob = crate::create_key(
+            "",
+            &["Bob <bob@example.org>"],
+            crate::CipherSuite::Cv25519,
+            None,
+            None,
+            None,
+            crate::SubkeyFlags::all(),
+            false,
+            true,
+        )
+        .unwrap();
+        let mut secret = parse_secret_key(&alice.secret_key).unwrap();
+        let bob_secret = parse_secret_key(&bob.secret_key).unwrap();
+        let sign_sub = secret
+            .secret_subkeys
+            .iter()
+            .find(|sub| sub.signatures.iter().any(|sig| sig.key_flags().sign()))
+            .unwrap();
+        let sign_pub = sign_sub.key.public_key().clone();
+        let sign_fp = sign_sub.key.fingerprint().as_bytes().to_vec();
+        let valid = crate::internal::subkey_binding_embedded_signatures(&sign_sub.signatures[0])
+            .next()
+            .unwrap()
+            .clone();
+        let bob_sign_sub = bob_secret
+            .secret_subkeys
+            .iter()
+            .find(|sub| sub.signatures.iter().any(|sig| sig.key_flags().sign()))
+            .unwrap();
+        let bogus =
+            crate::internal::subkey_binding_embedded_signatures(&bob_sign_sub.signatures[0])
+                .next()
+                .unwrap()
+                .clone();
+
+        let mut flags = KeyFlags::default();
+        flags.set_sign(true);
+        let mut cfg = SignatureConfig::from_key(
+            &mut rand::rng(),
+            &secret.primary_key,
+            SignatureType::SubkeyBinding,
+        )
+        .unwrap();
+        cfg.hashed_subpackets = vec![
+            Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap(),
+            Subpacket::regular(SubpacketData::IssuerFingerprint(
+                secret.primary_key.fingerprint(),
+            ))
+            .unwrap(),
+            Subpacket::regular(SubpacketData::KeyFlags(flags)).unwrap(),
+        ];
+        for backsig in std::iter::repeat_n(bogus, 31).chain(std::iter::once(valid)) {
+            cfg.hashed_subpackets.push(
+                Subpacket::regular(SubpacketData::EmbeddedSignature(Box::new(backsig))).unwrap(),
+            );
+        }
+        let binding = cfg
+            .sign_subkey_binding(
+                &secret.primary_key,
+                secret.primary_key.public_key(),
+                &Password::empty(),
+                &sign_pub,
+            )
+            .unwrap();
+        secret
+            .secret_subkeys
+            .retain(|sub| sub.key.public_key() == &sign_pub);
+        secret.secret_subkeys[0].signatures = vec![binding];
+
+        crate::internal::reset_policy_backsig_verify_calls();
+        let selected = find_authentication_key(&secret, &Password::empty()).unwrap();
+        assert_eq!(selected.fingerprint, sign_fp);
+        assert_eq!(
+            crate::internal::policy_backsig_verify_calls(),
+            MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS
+        );
     }
 }

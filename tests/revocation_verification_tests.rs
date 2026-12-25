@@ -707,6 +707,135 @@ fn revoked_primary_rejects_signing_subkey_signatures_across_verify_apis() {
     );
 }
 
+#[test]
+fn revoked_and_expired_primaries_reject_new_ssh_and_encryption_operations() {
+    use wecanencrypt::{create_key, create_key_v6, CipherSuite, SshHashAlgorithm, SubkeyFlags};
+
+    let active = [
+        create_key(
+            "",
+            &["V4 <v4@example.org>"],
+            CipherSuite::Cv25519,
+            None,
+            None,
+            None,
+            SubkeyFlags::all(),
+            false,
+            true,
+        )
+        .unwrap(),
+        create_key_v6(
+            "",
+            &["V6 <v6@example.org>"],
+            CipherSuite::Cv25519Modern,
+            None,
+            None,
+            None,
+            SubkeyFlags::all(),
+            false,
+            false,
+        )
+        .unwrap(),
+    ];
+    for key in active {
+        let revoked_secret = revoke_key(&key.secret_key, "").unwrap();
+        let revoked_public = parse_secret(&revoked_secret)
+            .to_public_key()
+            .to_bytes()
+            .unwrap();
+        assert!(matches!(
+            get_ssh_pubkey(&revoked_public, None),
+            Err(wecanencrypt::Error::KeyRevoked)
+        ));
+        assert!(matches!(
+            get_signing_pubkey(&revoked_public),
+            Err(wecanencrypt::Error::KeyRevoked)
+        ));
+        assert!(matches!(
+            wecanencrypt::ssh_sign_raw(&revoked_secret, b"data", "", SshHashAlgorithm::Sha256),
+            Err(wecanencrypt::Error::KeyRevoked)
+        ));
+        assert!(matches!(
+            encrypt_bytes(&revoked_public, b"data", false),
+            Err(wecanencrypt::Error::KeyRevoked)
+        ));
+        assert!(get_available_encryption_subkeys(&revoked_public)
+            .unwrap()
+            .is_empty());
+        assert!(get_available_signing_subkeys(&revoked_public)
+            .unwrap()
+            .is_empty());
+        assert!(get_available_authentication_subkeys(&revoked_public)
+            .unwrap()
+            .is_empty());
+    }
+
+    let created = jiff::civil::date(2020, 1, 1)
+        .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+        .unwrap()
+        .timestamp();
+    let expired = jiff::civil::date(2021, 1, 1)
+        .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+        .unwrap()
+        .timestamp();
+    let expired_keys = [
+        create_key(
+            "",
+            &["Expired V4 <v4@example.org>"],
+            CipherSuite::Cv25519,
+            Some(created),
+            Some(expired),
+            None,
+            SubkeyFlags::all(),
+            false,
+            true,
+        )
+        .unwrap(),
+        create_key_v6(
+            "",
+            &["Expired V6 <v6@example.org>"],
+            CipherSuite::Cv25519Modern,
+            Some(created),
+            Some(expired),
+            None,
+            SubkeyFlags::all(),
+            false,
+            true,
+        )
+        .unwrap(),
+    ];
+    for key in expired_keys {
+        let ssh_export = get_ssh_pubkey(key.public_key.as_bytes(), None);
+        assert!(
+            matches!(&ssh_export, Err(wecanencrypt::Error::KeyExpired)),
+            "SSH export result: {ssh_export:?}"
+        );
+        assert!(matches!(
+            get_signing_pubkey(key.public_key.as_bytes()),
+            Err(wecanencrypt::Error::KeyExpired)
+        ));
+        assert!(matches!(
+            wecanencrypt::ssh_sign_raw(&key.secret_key, b"data", "", SshHashAlgorithm::Sha256),
+            Err(wecanencrypt::Error::KeyExpired)
+        ));
+        assert!(matches!(
+            encrypt_bytes(key.public_key.as_bytes(), b"data", false),
+            Err(wecanencrypt::Error::KeyExpired)
+        ));
+        assert!(get_available_encryption_subkeys(key.public_key.as_bytes())
+            .unwrap()
+            .is_empty());
+        assert!(get_available_signing_subkeys(key.public_key.as_bytes())
+            .unwrap()
+            .is_empty());
+        assert!(
+            get_available_authentication_subkeys(key.public_key.as_bytes())
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
 /// A genuine self-signed SubkeyRevocation must prevent
 /// `sign_bytes_detached` from producing a signature issued by the
 /// revoked subkey. This exercises `is_secret_subkey_revoked` in

@@ -770,12 +770,15 @@ fn split_duplicate_subkey_packets_use_latest_binding_in_both_orders() {
                 assert!(err.to_string().contains("Subkey has no usable binding"));
             }
 
-            let store = wecanencrypt::KeyStore::open_in_memory().unwrap();
-            store.import_key(&public_bytes).unwrap();
-            assert!(store
-                .find_by_subkey_fingerprint(&subkey_fp)
-                .unwrap()
-                .is_none());
+            #[cfg(feature = "keystore")]
+            {
+                let store = wecanencrypt::KeyStore::open_in_memory().unwrap();
+                store.import_key(&public_bytes).unwrap();
+                assert!(store
+                    .find_by_subkey_fingerprint(&subkey_fp)
+                    .unwrap()
+                    .is_none());
+            }
         }
     }
 }
@@ -799,6 +802,7 @@ fn legacy_backsig_with_poisoned_unhashed_issuer_still_verifies() {
     let alice_sec = parse_secret(&alice.secret_key);
     let sign_sub = find_signing_subkey(&alice_sec);
     let subkey_pub = sign_sub.key.public_key().clone();
+    #[cfg(feature = "keystore")]
     let subkey_fp = hex::encode_upper(subkey_pub.fingerprint().as_bytes());
     let mut cfg =
         SignatureConfig::from_key(&mut rng(), &sign_sub.key, SignatureType::KeyBinding).unwrap();
@@ -845,12 +849,15 @@ fn legacy_backsig_with_poisoned_unhashed_issuer_still_verifies() {
 
     assert!(verify_bytes_detached(&bytes, msg, detached.as_bytes()).unwrap());
     assert!(has_available_signing_subkey(&bytes).unwrap());
-    let store = wecanencrypt::KeyStore::open_in_memory().unwrap();
-    store.import_key(&bytes).unwrap();
-    assert!(store
-        .find_by_subkey_fingerprint(&subkey_fp)
-        .unwrap()
-        .is_some());
+    #[cfg(feature = "keystore")]
+    {
+        let store = wecanencrypt::KeyStore::open_in_memory().unwrap();
+        store.import_key(&bytes).unwrap();
+        assert!(store
+            .find_by_subkey_fingerprint(&subkey_fp)
+            .unwrap()
+            .is_some());
+    }
 }
 
 #[test]
@@ -1017,12 +1024,15 @@ fn legacy_v4_revocations_with_poisoned_unhashed_issuer_still_apply() {
         ),
         "poisoned unhashed issuer on V4 key revocation must still reject signing"
     );
-    let store = wecanencrypt::KeyStore::open_in_memory().unwrap();
-    let fp = store.import_key(&revoked_bytes).unwrap();
-    assert!(
-        store.get_key_summary(&fp).unwrap().is_revoked,
-        "KeyStore summary must cache revocation despite poisoned unhashed issuer"
-    );
+    #[cfg(feature = "keystore")]
+    {
+        let store = wecanencrypt::KeyStore::open_in_memory().unwrap();
+        let fp = store.import_key(&revoked_bytes).unwrap();
+        assert!(
+            store.get_key_summary(&fp).unwrap().is_revoked,
+            "KeyStore summary must cache revocation despite poisoned unhashed issuer"
+        );
+    }
 
     // 2. Legacy V4 UID revocation with ONLY an unhashed IssuerKeyId,
     //    then poisoned with Bob's key ID.

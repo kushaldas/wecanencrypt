@@ -24,8 +24,8 @@ use zeroize::Zeroizing;
 use crate::error::{Error, Result};
 use crate::internal::{
     authoritative_direct_signature, binding_hash_allowed, extract_uid_email, fingerprint_to_hex,
-    most_recent_verified_subkey_binding, parse_key, parse_public_key, parse_secret_key,
-    public_key_to_armored, secret_key_to_bytes, v4_expiry_for_maintenance,
+    is_live_uid_certification, most_recent_verified_subkey_binding, parse_key, parse_public_key,
+    parse_secret_key, public_key_to_armored, secret_key_to_bytes, v4_expiry_for_maintenance,
     validate_secret_signing_usage, verify_key_self_sig, verify_self_certification, SigningKeyUsage,
 };
 use crate::types::{CertificationType, CipherSuite, GeneratedKey, SubkeyFlags};
@@ -569,8 +569,8 @@ pub fn export_public_for_autocrypt(key_data: &[u8], addr: &str) -> Result<Vec<u8
     // an extra UID with a different display name, an `add_uid` mistake,
     // etc. - so select deterministically among UIDs that have at least
     // one cryptographically valid self-cert:
-    //   1. prefer a matching UID where a verified self-cert carries the
-    //      PrimaryUserId subpacket (RFC 4880 §5.2.3.19);
+    //   1. prefer a matching UID whose latest live verified self-cert carries
+    //      the PrimaryUserId subpacket (RFC 4880 §5.2.3.19);
     //   2. otherwise the first matching UID in packet order.
     // The PrimaryUserId flag is only meaningful when it appears on a
     // signature the primary actually issued - an attacker who can splice
@@ -622,10 +622,25 @@ pub fn export_public_for_autocrypt(key_data: &[u8], addr: &str) -> Result<Vec<u8
         }));
     }
 
-    // Pick by primary-from-verified-sig, else first.
+    // A newer verified IsPrimary(false) overrides an older true claim. If a
+    // UID has no live self-certification, use its latest verified historical
+    // certification for the selection rule.
+    let now = Timestamp::now();
     let (picked_user, user_self_sigs) = candidates
         .iter()
-        .find(|(_, sigs)| sigs.iter().any(|s| s.is_primary()))
+        .find(|(user, sigs)| {
+            let latest = sigs
+                .iter()
+                .filter(|sig| is_uid_certification_signature(sig))
+                .filter(|sig| is_live_uid_certification(primary, user, sig, now))
+                .max_by_key(|sig| (sig.created(), !sig.is_primary()))
+                .or_else(|| {
+                    sigs.iter()
+                        .filter(|sig| is_uid_certification_signature(sig))
+                        .max_by_key(|sig| (sig.created(), !sig.is_primary()))
+                });
+            latest.is_some_and(Signature::is_primary)
+        })
         .cloned()
         .unwrap_or_else(|| candidates[0].clone());
     let matching_users = vec![SignedUser::new(picked_user.id.clone(), user_self_sigs)];
@@ -2056,6 +2071,128 @@ mod tests {
         // Deterministic pick: first matching UID in packet order wins when
         // no UID is flagged primary. The primary UID is the FIRST added.
         assert_eq!(info.user_ids[0].value, "Alice <alice@example.com>");
+    }
+
+    #[test]
+    fn autocrypt_export_uses_latest_verified_primary_uid_claim() {
+        use pgp::ser::Serialize;
+        use pgp::types::ExpirationDuration;
+        use std::num::NonZeroU32;
+
+        let created = jiff::civil::date(2020, 1, 1)
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+            .unwrap()
+            .timestamp();
+        let user_ids = [
+            "Alice <alice@example.com>",
+            "A. Liddell <alice@example.com>",
+        ];
+        for generated in [
+            crate::create_key(
+                "",
+                &user_ids,
+                CipherSuite::Cv25519,
+                Some(created),
+                None,
+                None,
+                SubkeyFlags::encryption_only(),
+                false,
+                true,
+            )
+            .unwrap(),
+            crate::create_key_v6(
+                "",
+                &user_ids,
+                CipherSuite::Cv25519Modern,
+                Some(created),
+                None,
+                None,
+                SubkeyFlags::encryption_only(),
+                false,
+                true,
+            )
+            .unwrap(),
+        ] {
+            let secret = parse_secret_key(&generated.secret_key).unwrap();
+            let mut public = secret.to_public_key();
+
+            let certify = |uid: &UserId, is_primary: bool, created_at: Timestamp, expired: bool| {
+                let mut config = SignatureConfig::from_key(
+                    &mut rng(),
+                    &secret.primary_key,
+                    SignatureType::CertPositive,
+                )
+                .unwrap();
+                config.hashed_subpackets = vec![
+                    Subpacket::regular(SubpacketData::SignatureCreationTime(created_at)).unwrap(),
+                    Subpacket::regular(SubpacketData::IssuerFingerprint(
+                        secret.primary_key.fingerprint(),
+                    ))
+                    .unwrap(),
+                    Subpacket::regular(SubpacketData::IsPrimary(is_primary)).unwrap(),
+                ];
+                if expired {
+                    config.hashed_subpackets.push(
+                        Subpacket::regular(SubpacketData::SignatureExpirationTime(
+                            ExpirationDuration::from_secs(NonZeroU32::new(1).unwrap()),
+                        ))
+                        .unwrap(),
+                    );
+                }
+                config
+                    .sign_certification(
+                        &secret.primary_key,
+                        secret.primary_key.public_key(),
+                        &Password::empty(),
+                        pgp::types::Tag::UserId,
+                        uid,
+                    )
+                    .unwrap()
+            };
+
+            let older = Timestamp::from_secs(1_640_995_200);
+            public.details.users[0].signatures =
+                vec![certify(&public.details.users[0].id, true, older, false)];
+            public.details.users[1].signatures =
+                vec![certify(&public.details.users[1].id, false, older, false)];
+
+            let demotion = certify(&public.details.users[0].id, false, Timestamp::now(), false);
+            let promotion = certify(&public.details.users[1].id, true, Timestamp::now(), false);
+            public.details.users[0].signatures.push(demotion);
+            public.details.users[1].signatures.push(promotion);
+            let public_bytes = public.to_bytes().unwrap();
+            let info = crate::parse_key_bytes(&public_bytes, false).unwrap();
+            assert!(!info.user_ids[0].is_primary);
+            assert!(info.user_ids[1].is_primary);
+
+            let autocrypt =
+                export_public_for_autocrypt(&public_bytes, "alice@example.com").unwrap();
+            let selected = crate::parse_key_bytes(&autocrypt, false).unwrap();
+            assert_eq!(selected.user_ids.len(), 1);
+            assert_eq!(selected.user_ids[0].value, user_ids[1]);
+
+            // With no live certifications, use the latest verified claim
+            // rather than reviving an older primary flag.
+            let mut historical = secret.to_public_key();
+            let later = Timestamp::from_secs(1_672_531_200);
+            historical.details.users[0].signatures = vec![
+                certify(&historical.details.users[0].id, true, older, true),
+                certify(&historical.details.users[0].id, false, later, true),
+            ];
+            historical.details.users[1].signatures = vec![
+                certify(&historical.details.users[1].id, false, older, true),
+                certify(&historical.details.users[1].id, true, later, true),
+            ];
+            let historical_export =
+                export_public_for_autocrypt(&historical.to_bytes().unwrap(), "alice@example.com")
+                    .unwrap();
+            let selected_historical = parse_public_key(&historical_export).unwrap();
+            assert_eq!(selected_historical.details.users.len(), 1);
+            assert_eq!(
+                selected_historical.details.users[0].id.id(),
+                user_ids[1].as_bytes()
+            );
+        }
     }
 
     /// Third-party key-revocation signatures (RFC 4880 §5.2.3.15:
