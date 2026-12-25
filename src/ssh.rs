@@ -13,7 +13,9 @@ use zeroize::Zeroizing;
 use crate::error::{Error, Result};
 use crate::internal::{
     can_primary_sign, parse_public_key, parse_secret_key, subkey_binding_can_authenticate,
-    verified_usable_secret_subkey_binding, verified_usable_subkey_binding,
+    verified_usable_secret_subkey_binding_matching_budgeted,
+    verified_usable_subkey_binding_budgeted, verified_usable_subkey_binding_matching_budgeted,
+    MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS,
 };
 use crate::types::{RsaPublicKey, SigningPublicKey};
 
@@ -36,15 +38,19 @@ use crate::types::{RsaPublicKey, SigningPublicKey};
 /// ```
 pub fn get_ssh_pubkey(key_data: &[u8], comment: Option<&str>) -> Result<String> {
     let public_key = parse_public_key(key_data)?;
-    crate::internal::validate_direct_signature(&public_key.primary_key, &public_key.details)?;
+    crate::internal::validate_live_public_primary(&public_key)?;
 
     // Find an authentication-capable subkey
+    let mut backsig_budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
     let auth_subkey = public_key.public_subkeys.iter().find(|sk| {
-        let Some(binding) = verified_usable_subkey_binding(&public_key.primary_key, sk, false)
-        else {
-            return false;
-        };
-        subkey_binding_can_authenticate(binding)
+        verified_usable_subkey_binding_matching_budgeted(
+            &public_key.primary_key,
+            sk,
+            false,
+            &mut backsig_budget,
+            subkey_binding_can_authenticate,
+        )
+        .is_some()
     });
 
     let params = match auth_subkey {
@@ -250,13 +256,19 @@ fn write_ssh_mpint(buf: &mut Vec<u8>, data: &[u8]) {
 /// ```
 pub fn get_signing_pubkey(key_data: &[u8]) -> Result<SigningPublicKey> {
     let public_key = parse_public_key(key_data)?;
-    crate::internal::validate_direct_signature(&public_key.primary_key, &public_key.details)?;
+    crate::internal::validate_live_public_primary(&public_key)?;
 
-    // Find a signing-capable subkey
+    // Find a signing-capable subkey (with verified primary-key binding back-signature).
+    let mut backsig_budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
     let sign_subkey = public_key.public_subkeys.iter().find(|sk| {
-        verified_usable_subkey_binding(&public_key.primary_key, sk, false)
-            .map(crate::internal::subkey_binding_can_sign)
-            .unwrap_or(false)
+        verified_usable_subkey_binding_budgeted(
+            &public_key.primary_key,
+            sk,
+            false,
+            &mut backsig_budget,
+        )
+        .map(crate::internal::subkey_binding_can_sign)
+        .unwrap_or(false)
     });
 
     if let Some(sk) = sign_subkey {
@@ -450,24 +462,21 @@ pub fn ssh_sign_raw(
     hash_alg: SshHashAlgorithm,
 ) -> Result<SshSignResult> {
     let secret_key = parse_secret_key(secret_key)?;
-    crate::internal::validate_direct_signature(
-        secret_key.primary_key.public_key(),
-        &secret_key.details,
-    )?;
+    crate::internal::validate_live_secret_primary(&secret_key)?;
     let pw: Password = password.into();
 
     // Find the authentication subkey
+    let mut backsig_budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
     for subkey in &secret_key.secret_subkeys {
-        let Some(binding) = verified_usable_secret_subkey_binding(
+        let Some(_binding) = verified_usable_secret_subkey_binding_matching_budgeted(
             secret_key.primary_key.public_key(),
             subkey,
             false,
+            &mut backsig_budget,
+            subkey_binding_can_authenticate,
         ) else {
             continue;
         };
-        if !subkey_binding_can_authenticate(binding) {
-            continue;
-        }
 
         // Unlock the subkey and perform raw signing
         let result = subkey.key.unlock(&pw, |pub_params, secret_params| {

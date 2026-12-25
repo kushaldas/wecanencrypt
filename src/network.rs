@@ -10,14 +10,9 @@
 //! worker thread when integrating with async applications.
 
 use crate::error::{Error, Result};
-use crate::internal::{
-    extract_uid_email, get_key_expiration, is_live_uid_certification, is_primary_key_revoked,
-    validate_direct_signature, verified_user_id_revocation,
-};
+use crate::internal::{extract_uid_email, is_live_uid_certification, verified_user_id_revocation};
 #[cfg(feature = "network")]
-use crate::internal::{
-    fingerprint_to_hex, keyid_to_hex, most_recent_verified_binding_sig, subkey_binding_can_sign,
-};
+use crate::internal::{fingerprint_to_hex, keyid_to_hex, most_recent_verified_binding_sig};
 use pgp::composed::{Deserializable, SignedPublicKey};
 use pgp::ser::Serialize;
 use pgp::types::{KeyDetails, Timestamp};
@@ -41,7 +36,14 @@ fn public_certificates(
             return Err(Error::Parse("Expected one public key armor block".into()));
         }
     }
-    Ok((keys.map(|key| key.map_err(Error::from)), headers.is_some()))
+    Ok((
+        keys.map(|key| {
+            let mut key = key.map_err(Error::from)?;
+            crate::internal::fold_public_subkeys(&mut key);
+            Ok(key)
+        }),
+        headers.is_some(),
+    ))
 }
 
 /// A directory can supply multiple certificates. Combine all updates for
@@ -75,10 +77,7 @@ fn directory_email_key(bodies: impl IntoIterator<Item = Vec<u8>>, email: &str) -
 /// another User ID's self-certification can determine the primary expiry.
 fn matches_email(key: &SignedPublicKey, email: &str) -> bool {
     let primary = &key.primary_key;
-    if is_primary_key_revoked(key)
-        || validate_direct_signature(primary, &key.details).is_err()
-        || get_key_expiration(key).is_some_and(|end| end <= std::time::SystemTime::now())
-    {
+    if crate::internal::validate_live_public_primary(key).is_err() {
         return false;
     }
     // A revocation may be attached to a separate copy of the same UID.
@@ -271,14 +270,12 @@ fn has_verified_lookup_binding(
     let Some(binding) = most_recent_verified_binding_sig(primary, subkey) else {
         return false;
     };
-    !subkey_binding_can_sign(binding)
-        || crate::internal::verified_subkey_backsig_budgeted(
-            primary,
-            &subkey.key,
-            binding,
-            remaining_backsig_attempts,
-        )
-        .is_some()
+    crate::internal::subkey_binding_satisfies_backsig_budgeted(
+        primary,
+        &subkey.key,
+        binding,
+        remaining_backsig_attempts,
+    )
 }
 
 /// A server may return the primary certificate for a subkey lookup. Require
@@ -940,6 +937,75 @@ mod tests {
             assert!(matches!(error, Error::Network(msg) if msg.contains("exceeds")));
             // An excessive declared length must fail before reading any bytes.
             assert_eq!(reader.position(), if length == Some(5) { 0 } else { 5 });
+        }
+    }
+
+    #[cfg(feature = "network")]
+    #[test]
+    fn lookup_rejects_newer_split_binding_without_backsig() {
+        use pgp::composed::SignedPublicSubKey;
+        use pgp::packet::{KeyFlags, SignatureConfig, SignatureType, Subpacket, SubpacketData};
+        use pgp::types::{KeyDetails, Password, Timestamp};
+
+        let alice = crate::create_key_simple("", &["alice@example.org"]).unwrap();
+        let secret = crate::internal::parse_secret_key(&alice.secret_key).unwrap();
+        let public = secret.to_public_key();
+        let sign_idx = public
+            .public_subkeys
+            .iter()
+            .position(|sk| sk.signatures.iter().any(|sig| sig.key_flags().sign()))
+            .unwrap();
+        let sign_subkey = public.public_subkeys[sign_idx].key.clone();
+        let mut flags = KeyFlags::default();
+        flags.set_sign(true);
+        let mut cfg = SignatureConfig::from_key(
+            &mut rand::rng(),
+            &secret.primary_key,
+            SignatureType::SubkeyBinding,
+        )
+        .unwrap();
+        cfg.hashed_subpackets = vec![
+            Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::from_secs(
+                Timestamp::now().as_secs() + 60,
+            )))
+            .unwrap(),
+            Subpacket::regular(SubpacketData::IssuerFingerprint(
+                secret.primary_key.fingerprint(),
+            ))
+            .unwrap(),
+            Subpacket::regular(SubpacketData::KeyFlags(flags)).unwrap(),
+        ];
+        let newer = cfg
+            .sign_subkey_binding(
+                &secret.primary_key,
+                secret.primary_key.public_key(),
+                &Password::empty(),
+                &sign_subkey,
+            )
+            .unwrap();
+        let duplicate = SignedPublicSubKey::new(sign_subkey.clone(), vec![newer]);
+
+        for newer_first in [false, true] {
+            let mut cert = public.clone();
+            if newer_first {
+                cert.public_subkeys.insert(sign_idx, duplicate.clone());
+            } else {
+                cert.public_subkeys.push(duplicate.clone());
+            }
+            let bytes = cert.to_bytes().unwrap();
+            let (mut parsed, _) = public_certificates(&bytes).unwrap();
+            let parsed = parsed.next().unwrap().unwrap();
+            let subkey = parsed
+                .public_subkeys
+                .iter()
+                .find(|sk| sk.key == sign_subkey)
+                .unwrap();
+            let mut budget = MAX_LOOKUP_BACKSIG_VERIFY_ATTEMPTS;
+            assert!(!has_verified_lookup_binding(
+                &parsed.primary_key,
+                subkey,
+                &mut budget,
+            ));
         }
     }
 

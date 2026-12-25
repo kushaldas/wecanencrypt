@@ -578,9 +578,11 @@ mod v4_expiry_selection {
     use pgp::ser::Serialize;
     use pgp::types::{ExpirationDuration, KeyDetails, Password, SignedUser, Tag, Timestamp};
     use wecanencrypt::{
-        add_uid, certify_key, create_key, create_key_simple, get_pub_key, parse_key_bytes,
-        sign_bytes, sign_bytes_detached, update_primary_expiry, verify_bytes_detached,
-        CertificationType, CipherSuite, Error, SubkeyFlags,
+        add_uid, certify_key, create_key, create_key_simple, encrypt_bytes,
+        encrypt_bytes_to_multiple_with_hidden, get_pub_key, get_ssh_pubkey, parse_key_bytes,
+        sign_and_encrypt_to_multiple, sign_bytes, sign_bytes_detached, ssh_sign_raw,
+        update_primary_expiry, verify_bytes_detached, CertificationType, CipherSuite, Error,
+        SshHashAlgorithm, SubkeyFlags,
     };
 
     const START: u32 = 1_700_000_000;
@@ -1195,6 +1197,7 @@ mod v4_expiry_selection {
             Some(30),
         )];
         let expired_no_key_exp_sec = expired_no_key_exp.to_bytes().unwrap();
+        let expired_no_key_exp_pub = expired_no_key_exp.to_public_key().to_bytes().unwrap();
         assert!(
             !parse_key_bytes(&expired_no_key_exp_sec, true)
                 .unwrap()
@@ -1202,6 +1205,42 @@ mod v4_expiry_selection {
         );
         assert!(matches!(
             sign_bytes_detached(&expired_no_key_exp_sec, b"expired cert", ""),
+            Err(Error::InvalidInput(_))
+        ));
+        assert!(matches!(
+            encrypt_bytes(&expired_no_key_exp_pub, b"new message", false),
+            Err(Error::InvalidInput(_))
+        ));
+        assert!(matches!(
+            encrypt_bytes_to_multiple_with_hidden(
+                &[],
+                &[&expired_no_key_exp_pub],
+                b"new message",
+                false,
+            ),
+            Err(Error::InvalidInput(_))
+        ));
+        assert!(matches!(
+            sign_and_encrypt_to_multiple(
+                &expired_no_key_exp_sec,
+                "",
+                &[target_pub.as_bytes()],
+                b"new message",
+                false,
+            ),
+            Err(Error::InvalidInput(_))
+        ));
+        assert!(matches!(
+            get_ssh_pubkey(&expired_no_key_exp_pub, None),
+            Err(Error::InvalidInput(_))
+        ));
+        assert!(matches!(
+            ssh_sign_raw(
+                &expired_no_key_exp_sec,
+                b"new message",
+                "",
+                SshHashAlgorithm::Sha256,
+            ),
             Err(Error::InvalidInput(_))
         ));
 
@@ -1229,6 +1268,7 @@ mod v4_expiry_selection {
         assert!(live_info.can_primary_sign);
         assert_eq!(live_info.expiration_time, None);
         let sig = sign_bytes_detached(&live_unlimited_sec, b"live unlimited", "").unwrap();
+        assert!(encrypt_bytes(&live_unlimited_pub, b"live unlimited", false).is_ok());
         assert!(
             verify_bytes_detached(&live_unlimited_pub, b"live unlimited", sig.as_bytes()).unwrap()
         );

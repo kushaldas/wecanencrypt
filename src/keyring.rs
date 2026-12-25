@@ -142,7 +142,8 @@ pub fn parse_keyring_bytes(data: &[u8]) -> Result<Vec<(KeyInfo, Vec<u8>)>> {
 
     for key_result in keys_iter {
         match key_result {
-            Ok(key) => {
+            Ok(mut key) => {
+                crate::internal::fold_public_subkeys(&mut key);
                 let bytes = key.to_bytes().map_err(|e| Error::Crypto(e.to_string()))?;
                 let info = parse_key_bytes(&bytes, true)?;
                 results.push((info, bytes));
@@ -242,7 +243,7 @@ fn parse_key_preserving_secret(data: &[u8]) -> Result<ParsedKey> {
 }
 
 /// Compare cryptographic key material independently of packet header framing.
-fn key_material_matches(a: &impl KeyDetails, b: &impl KeyDetails) -> bool {
+pub(crate) fn key_material_matches(a: &impl KeyDetails, b: &impl KeyDetails) -> bool {
     a.version() == b.version()
         && a.algorithm() == b.algorithm()
         && a.created_at() == b.created_at()
@@ -277,7 +278,7 @@ fn is_secret_stub(params: &SecretParams) -> bool {
 
 /// True when a secret key packet carries actual secret key material rather
 /// than a GNU dummy stub or an empty encrypted payload.
-fn has_usable_secret_material(params: &SecretParams) -> bool {
+pub(crate) fn has_usable_secret_material(params: &SecretParams) -> bool {
     match params {
         SecretParams::Plain(_) => true,
         SecretParams::Encrypted(enc) => !is_secret_stub(params) && !enc.data().is_empty(),
@@ -1447,12 +1448,17 @@ impl MergeVerifyBudget {
         #[cfg(test)]
         VERIFY_BACKSIG_CALLS.with(|c| c.set(c.get() + 1));
 
-        let ok = backsig.verify_primary_key_binding(subkey, primary).is_ok();
+        let Some(normalized) = strip_all_unhashed_checked(backsig) else {
+            return BacksigCheck::Invalid;
+        };
+        let ok = normalized
+            .verify_primary_key_binding(subkey, primary)
+            .is_ok();
         self.cached_backsig_subkeys.insert(subkey_fp);
         self.backsig_cache
             .entry(key)
             .or_default()
-            .push((strip_all_unhashed(backsig), ok));
+            .push((normalized, ok));
 
         if ok {
             BacksigCheck::Valid
@@ -1589,8 +1595,15 @@ fn append_unhashed_subpackets(sig: &mut Signature, to_push: Vec<Subpacket>) -> b
 /// [`same_signed_content`] ignores unhashed subpackets, stripping them
 /// preserves exact signed-content identity without retaining attacker-stuffed
 /// inner unhashed payloads in memory.
+#[cfg(test)]
 pub(crate) fn strip_all_unhashed(sig: &Signature) -> Signature {
     rebuild_signature_with_unhashed(sig, Vec::new()).unwrap_or_else(|| sig.clone())
+}
+
+/// A malformed signature cannot be verified with attacker-controlled issuer
+/// hints left in place.
+pub(crate) fn strip_all_unhashed_checked(sig: &Signature) -> Option<Signature> {
+    rebuild_signature_with_unhashed(sig, Vec::new())
 }
 
 /// Maximum cumulative serialized byte length permitted for a signature's
@@ -1684,7 +1697,7 @@ fn has_hashed_non_primary_issuer(sig: &Signature, primary: &PublicKey) -> bool {
 /// `verify_certification` run `match_identity()` across both hashed and
 /// unhashed subpackets, a mismatched unhashed issuer makes verification fail
 /// even when the cryptographic signature over the hashed payload is valid.
-fn has_non_matching_unhashed_issuer(sig: &Signature, primary: &PublicKey) -> bool {
+pub(crate) fn has_non_matching_unhashed_issuer(sig: &Signature, primary: &PublicKey) -> bool {
     let Some(config) = sig.config() else {
         return false;
     };

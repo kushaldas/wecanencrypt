@@ -12,12 +12,13 @@
 use std::io::{Cursor, Read};
 use std::path::Path;
 
-use pgp::composed::{Deserializable, Message, SignedPublicKey, SignedSecretKey};
+use pgp::composed::{Message, SignedPublicKey, SignedSecretKey};
 use pgp::types::{KeyDetails, Password};
 
 use crate::error::{Error, Result};
 use crate::internal::{
-    can_subkey_sign, is_subkey_revoked, parse_secret_key, verification_scope, VerificationScope,
+    can_subkey_sign_budgeted, is_subkey_revoked, parse_secret_key, verification_scope,
+    VerificationScope, MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS,
 };
 
 /// Decrypt bytes using a secret key.
@@ -313,6 +314,7 @@ where
 
     let mut all_unknown_issuers: Vec<String> = Vec::new();
     let mut saw_resolvable = false;
+    let mut backsig_budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
 
     for index in 0..n {
         let Some(sig) = reader.signature(index)? else {
@@ -374,9 +376,9 @@ where
             let sub_fp = hex::encode(sub.fingerprint().as_bytes()).to_uppercase();
             let sub_kid = hex::encode(sub.legacy_key_id()).to_uppercase();
             if issuer_matches(&issuer_ids, &sub_fp, &sub_kid)
-                && can_subkey_sign(&cert.primary_key, sub)
                 && !is_subkey_revoked(&cert.primary_key, sub)
                 && message.verify_nested_explicit(index, &sub.key).is_ok()
+                && can_subkey_sign_budgeted(&cert.primary_key, sub, &mut backsig_budget)
             {
                 return Ok(DecryptVerifySignature::Good {
                     verifier_fingerprint: sub_fp,
@@ -404,22 +406,7 @@ fn issuer_matches(issuer_ids: &[String], fingerprint: &str, key_id: &str) -> boo
 /// and secret-key forms (we only consume the public component for
 /// verification).
 fn parse_verifying_cert(cert_bytes: &[u8]) -> Result<SignedPublicKey> {
-    if let Ok((cert, _)) = SignedPublicKey::from_armor_single(Cursor::new(cert_bytes)) {
-        return Ok(cert);
-    }
-    if let Ok((cert, _)) = SignedPublicKey::from_reader_single(Cursor::new(cert_bytes)) {
-        return Ok(cert);
-    }
-    if let Ok((secret, _)) =
-        pgp::composed::SignedSecretKey::from_armor_single(Cursor::new(cert_bytes))
-    {
-        return Ok(secret.into());
-    }
-    let (secret, _) = pgp::composed::SignedSecretKey::from_reader_single(Cursor::new(cert_bytes))
-        .map_err(|e| {
-        Error::Parse(format!("failed to parse signer cert for verification: {e}"))
-    })?;
-    Ok(secret.into())
+    crate::internal::parse_public_key(cert_bytes)
 }
 
 /// Decrypt a file using a secret key.

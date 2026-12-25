@@ -114,6 +114,12 @@ consumer - `verify.rs`, `parse.rs`, `sign.rs`, `ssh.rs`, `encrypt.rs`,
 `key.rs`, `card/crypto.rs` - picks up the verified behaviour
 automatically by calling the same helper with the primary passed in.
 
+New SSH export/signing, encryption, and card upload operations also check the
+primary certificate's verified revocation and expiration before selecting a
+subkey. Historical software and card decryption keep access to previously
+encrypted data after subkey expiry or revocation; they still require a
+cryptographically verified binding.
+
 This is strictly stronger than adding parallel `verified_*` helpers
 that callers must opt into. Parallel helpers leave the unverified
 ones around as a footgun; every new call site is a fresh opportunity

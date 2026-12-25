@@ -987,6 +987,278 @@ fn v6_upgrade_defers_unsupported_pqc_expiry() {
     }
 }
 
+/// A v7 store may already have the pending table but no queued rows. The v8
+/// subkey migration must queue opaque V6 certificates for a later PQC build.
+#[cfg(not(feature = "pqc"))]
+#[test]
+fn v8_upgrade_queues_unsupported_v6_subkeys_even_with_empty_pending_table() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("v7-pqc.db");
+    let fp = "A3E2E14B6A493FF930FB27321F125E9A6880338BE9FB7DA3AE065EA65793242F";
+    let stale_subkey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    drop(KeyStore::open(&path).unwrap());
+    {
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute(
+            "INSERT INTO keys (fingerprint, key_data, is_secret) VALUES (?1, ?2, 1)",
+            rusqlite::params![fp, include_bytes!("files/rfc9980/a3-secret.asc").as_slice()],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO subkeys (fingerprint, subkey_fingerprint, key_id, key_type)
+             VALUES (?1, ?2, 'AAAAAAAAAAAAAAAA', 'signing')",
+            rusqlite::params![fp, stale_subkey],
+        )
+        .unwrap();
+        db.execute("UPDATE schema_version SET version = 20261223", [])
+            .unwrap();
+        db.execute("DELETE FROM pending_v6_expirations", [])
+            .unwrap();
+    }
+
+    for _ in 0..2 {
+        drop(KeyStore::open(&path).unwrap());
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let pending: String = db
+            .query_row(
+                "SELECT fingerprint FROM pending_v6_expirations",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(pending, fp);
+        let retained: String = db
+            .query_row(
+                "SELECT subkey_fingerprint FROM subkeys WHERE fingerprint = ?1",
+                [fp],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(retained, stale_subkey);
+    }
+}
+
+/// A V6 certificate with a classical primary (e.g. Ed25519) and an unsupported
+/// PQC signing subkey must still be queued in `pending_v6_expirations` in a
+/// non-PQC build on both `import_key` and `migrate_v8` so a later PQC-enabled
+/// open can verify the subkey's back-signature and index it.
+#[cfg(not(feature = "pqc"))]
+#[test]
+fn hybrid_v6_with_unsupported_pqc_signing_subkey_queued_for_reindexing() {
+    use pgp::composed::{Deserializable, SignedPublicKey, SignedPublicSubKey, SignedSecretKey};
+    use pgp::packet::{
+        KeyFlags, PublicSubkey, SignatureConfig, SignatureType, Subpacket, SubpacketData,
+    };
+    use pgp::ser::Serialize;
+    use pgp::types::{KeyDetails, Password, Timestamp};
+    use rand::rng;
+
+    let alice = wecanencrypt::create_key_v6(
+        TEST_PASSWORD,
+        &["Hybrid V6 <hybrid@example.org>"],
+        CipherSuite::Cv25519Modern,
+        None,
+        None,
+        None,
+        wecanencrypt::SubkeyFlags::encryption_only(),
+        false,
+        false,
+    )
+    .unwrap();
+    let alice_sec = SignedSecretKey::from_armor_single(alice.secret_key.as_slice())
+        .map(|(k, _)| k)
+        .or_else(|_| SignedSecretKey::from_bytes(alice.secret_key.as_slice()))
+        .unwrap();
+    let (pqc_sec, _) = SignedSecretKey::from_armor_single(
+        include_bytes!("files/rfc9980/a3-secret.asc").as_slice(),
+    )
+    .unwrap();
+    // Reuse the opaque PQC key material (PublicParams::Unknown without `pqc`) as a V6 subkey.
+    let pqc_pub = pqc_sec.primary_key.public_key();
+    let pqc_sub_pub = PublicSubkey::new(
+        pqc_pub.version(),
+        pqc_pub.algorithm(),
+        pqc_pub.created_at(),
+        pqc_pub.legacy_v3_expiration_days(),
+        pqc_pub.public_params().clone(),
+    )
+    .unwrap();
+
+    let mut sign_flags = KeyFlags::default();
+    sign_flags.set_sign(true);
+    let mut cfg = SignatureConfig::from_key(
+        &mut rng(),
+        &alice_sec.primary_key,
+        SignatureType::SubkeyBinding,
+    )
+    .unwrap();
+    cfg.hashed_subpackets = vec![
+        Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap(),
+        Subpacket::regular(SubpacketData::IssuerFingerprint(
+            alice_sec.primary_key.fingerprint(),
+        ))
+        .unwrap(),
+        Subpacket::regular(SubpacketData::KeyFlags(sign_flags)).unwrap(),
+    ];
+    let binding = cfg
+        .sign_subkey_binding(
+            &alice_sec.primary_key,
+            alice_sec.primary_key.public_key(),
+            &Password::from(TEST_PASSWORD),
+            &pqc_sub_pub,
+        )
+        .unwrap();
+
+    let mut hybrid_pub: SignedPublicKey = alice_sec.to_public_key();
+    hybrid_pub
+        .public_subkeys
+        .push(SignedPublicSubKey::new(pqc_sub_pub, vec![binding]));
+    let hybrid_bytes = hybrid_pub.to_bytes().unwrap();
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("hybrid-v6.db");
+    let store = KeyStore::open(&path).unwrap();
+    let fp = store.import_key(&hybrid_bytes).unwrap();
+    drop(store);
+
+    // 1. import_key queued the hybrid V6 key in pending_v6_expirations.
+    {
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let queued: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM pending_v6_expirations WHERE fingerprint = ?1",
+                [&fp],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            queued, 1,
+            "import_key must queue hybrid V6 key with unsupported PQC signing subkey"
+        );
+        // Simulate a v7 store with an empty pending queue before v8 migration.
+        db.execute("UPDATE schema_version SET version = 20261223", [])
+            .unwrap();
+        db.execute("DELETE FROM pending_v6_expirations", [])
+            .unwrap();
+    }
+
+    // 2. Re-opening triggers migrate_v8, which must re-queue the hybrid V6 key.
+    drop(KeyStore::open(&path).unwrap());
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let queued: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM pending_v6_expirations WHERE fingerprint = ?1",
+            [&fp],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        queued, 1,
+        "migrate_v8 must queue hybrid V6 key with unsupported PQC signing subkey"
+    );
+}
+
+#[cfg(not(feature = "pqc"))]
+#[test]
+fn hybrid_v6_with_unsupported_pqc_encryption_subkey_queued_for_reindexing() {
+    use pgp::composed::{Deserializable, SignedPublicSubKey, SignedSecretKey};
+    use pgp::packet::{KeyFlags, SignatureConfig, SignatureType, Subpacket, SubpacketData};
+    use pgp::ser::Serialize;
+    use pgp::types::{KeyDetails, Password, PublicParams, Timestamp};
+
+    let alice = wecanencrypt::create_key_v6(
+        "",
+        &["Hybrid Encryption <hybrid-enc@example.org>"],
+        CipherSuite::Cv25519Modern,
+        None,
+        None,
+        None,
+        SubkeyFlags::encryption_only(),
+        false,
+        false,
+    )
+    .unwrap();
+    let alice_secret = SignedSecretKey::from_bytes(alice.secret_key.as_slice()).unwrap();
+    let (pqc_secret, _) = SignedSecretKey::from_armor_single(
+        include_bytes!("files/rfc9980/a3-secret.asc").as_slice(),
+    )
+    .unwrap();
+    let pqc_enc = pqc_secret.secret_subkeys[0].key.public_key().clone();
+    assert!(matches!(
+        pqc_enc.public_params(),
+        PublicParams::Unknown { .. }
+    ));
+
+    let mut flags = KeyFlags::default();
+    flags.set_encrypt_comms(true);
+    let mut cfg = SignatureConfig::from_key(
+        &mut rand::rng(),
+        &alice_secret.primary_key,
+        SignatureType::SubkeyBinding,
+    )
+    .unwrap();
+    cfg.hashed_subpackets = vec![
+        Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap(),
+        Subpacket::regular(SubpacketData::IssuerFingerprint(
+            alice_secret.primary_key.fingerprint(),
+        ))
+        .unwrap(),
+        Subpacket::regular(SubpacketData::KeyFlags(flags)).unwrap(),
+    ];
+    let binding = cfg
+        .sign_subkey_binding(
+            &alice_secret.primary_key,
+            alice_secret.primary_key.public_key(),
+            &Password::empty(),
+            &pqc_enc,
+        )
+        .unwrap();
+    let pqc_fp = hex::encode_upper(pqc_enc.fingerprint().as_bytes());
+    let mut hybrid = alice_secret.to_public_key();
+    hybrid
+        .public_subkeys
+        .push(SignedPublicSubKey::new(pqc_enc, vec![binding]));
+    let bytes = hybrid.to_bytes().unwrap();
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("hybrid-pqc-encryption.db");
+    let store = KeyStore::open(&path).unwrap();
+    let fp = store.import_key(&bytes).unwrap();
+    let summary = store.get_key_summary(&fp).unwrap();
+    assert!(summary.subkeys.iter().any(|sk| sk.fingerprint == pqc_fp
+        && sk
+            .algorithm
+            .as_deref()
+            .is_some_and(|algorithm| algorithm.starts_with("Unknown"))));
+    drop(store);
+
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let queued: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM pending_v6_expirations WHERE fingerprint = ?1",
+            [&fp],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(queued, 1, "opaque encryption subkey must queue reindexing");
+    db.execute("UPDATE schema_version SET version = 20261223", [])
+        .unwrap();
+    db.execute("DELETE FROM pending_v6_expirations", [])
+        .unwrap();
+    drop(db);
+
+    drop(KeyStore::open(&path).unwrap());
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let queued: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM pending_v6_expirations WHERE fingerprint = ?1",
+            [&fp],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(queued, 1, "v8 migration must requeue opaque encryption");
+}
+
 /// Port of JCE test_keystore.py::test_keystore_keyids
 #[test]
 fn test_keystore_keyids() {
@@ -1501,4 +1773,780 @@ fn v4_upgrade_recalculates_cached_expirations_and_handles_duplicate_uids() {
             Some(corrupt_cached.parse().unwrap())
         );
     }
+}
+
+#[test]
+fn f06_keystore_blocks_subkey_hijacking_and_unverified_subkey_indexing() {
+    use pgp::composed::{Deserializable, SignedPublicKey, SignedPublicSubKey, SignedSecretKey};
+    use pgp::packet::{
+        KeyFlags, PublicSubkey, Signature, SignatureConfig, SignatureType, Subpacket, SubpacketData,
+    };
+    use pgp::ser::Serialize;
+    use pgp::types::{KeyDetails, Password, Timestamp};
+    use rand::rng;
+    use wecanencrypt::{decrypt_and_verify, sign_and_encrypt_to_multiple, DecryptVerifySignature};
+
+    let alice = create_key(
+        TEST_PASSWORD,
+        &["Alice <alice@example.org>"],
+        CipherSuite::Cv25519,
+        None,
+        None,
+        None,
+        SubkeyFlags::all(),
+        false,
+        true,
+    )
+    .unwrap();
+    let bob = create_key(
+        TEST_PASSWORD,
+        &["Bob <bob@example.org>"],
+        CipherSuite::Cv25519,
+        None,
+        None,
+        None,
+        SubkeyFlags::encryption_only(),
+        false,
+        true,
+    )
+    .unwrap();
+    let mallory_sign_spoof_base = create_key(
+        TEST_PASSWORD,
+        &["Mallory SpoofSign <m1@example.org>"],
+        CipherSuite::Cv25519,
+        None,
+        None,
+        None,
+        SubkeyFlags::encryption_only(),
+        false,
+        true,
+    )
+    .unwrap();
+    let mallory_enc_spoof_base = create_key(
+        TEST_PASSWORD,
+        &["Mallory SpoofEnc <m2@example.org>"],
+        CipherSuite::Cv25519,
+        None,
+        None,
+        None,
+        SubkeyFlags::encryption_only(),
+        false,
+        true,
+    )
+    .unwrap();
+    let victim_unverified = create_key(
+        TEST_PASSWORD,
+        &["Unverified <u@example.org>"],
+        CipherSuite::Cv25519,
+        None,
+        None,
+        None,
+        SubkeyFlags::all(),
+        false,
+        true,
+    )
+    .unwrap();
+
+    let alice_sec = SignedSecretKey::from_bytes(alice.secret_key.as_slice()).unwrap();
+    let m1_sec =
+        SignedSecretKey::from_bytes(mallory_sign_spoof_base.secret_key.as_slice()).unwrap();
+    let m2_sec = SignedSecretKey::from_bytes(mallory_enc_spoof_base.secret_key.as_slice()).unwrap();
+    let unv_sec = SignedSecretKey::from_bytes(victim_unverified.secret_key.as_slice()).unwrap();
+
+    let alice_sign_pub = alice_sec
+        .secret_subkeys
+        .iter()
+        .find(|sk| {
+            sk.signatures
+                .iter()
+                .any(|s| s.typ() == Some(SignatureType::SubkeyBinding) && s.key_flags().sign())
+        })
+        .unwrap()
+        .key
+        .public_key()
+        .clone();
+    let alice_enc_pub = alice_sec
+        .secret_subkeys
+        .iter()
+        .find(|sk| {
+            sk.signatures.iter().any(|s| {
+                s.typ() == Some(SignatureType::SubkeyBinding)
+                    && (s.key_flags().encrypt_comms() || s.key_flags().encrypt_storage())
+            })
+        })
+        .unwrap()
+        .key
+        .public_key()
+        .clone();
+    let unv_sub_pub = unv_sec.secret_subkeys[0].key.public_key().clone();
+
+    let alice_fp = alice.fingerprint.clone();
+    let alice_primary_kid = hex::encode_upper(alice_sec.primary_key.legacy_key_id());
+    let alice_sign_fp = hex::encode_upper(alice_sign_pub.fingerprint().as_bytes());
+    let alice_sign_kid = hex::encode_upper(alice_sign_pub.legacy_key_id());
+    let alice_enc_fp = hex::encode_upper(alice_enc_pub.fingerprint().as_bytes());
+    let unv_sub_fp = hex::encode_upper(unv_sub_pub.fingerprint().as_bytes());
+
+    let bind = |mallory: &SignedSecretKey, subkey: &PublicSubkey, flags: KeyFlags| -> Signature {
+        let mut cfg = SignatureConfig::from_key(
+            &mut rng(),
+            &mallory.primary_key,
+            SignatureType::SubkeyBinding,
+        )
+        .unwrap();
+        cfg.hashed_subpackets = vec![
+            Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap(),
+            Subpacket::regular(SubpacketData::IssuerFingerprint(
+                mallory.primary_key.fingerprint(),
+            ))
+            .unwrap(),
+            Subpacket::regular(SubpacketData::KeyFlags(flags)).unwrap(),
+        ];
+        cfg.sign_subkey_binding(
+            &mallory.primary_key,
+            mallory.primary_key.public_key(),
+            &Password::from(TEST_PASSWORD),
+            subkey,
+        )
+        .unwrap()
+    };
+
+    // A genuine signing binding may also grant encryption. Its signing
+    // precedence must survive the dual-use flag combination.
+    let mut alice_dual: SignedPublicKey = alice_sec.to_public_key();
+    let signing = alice_dual
+        .public_subkeys
+        .iter_mut()
+        .find(|sk| sk.key == alice_sign_pub)
+        .unwrap();
+    let backsig = signing
+        .signatures
+        .iter()
+        .flat_map(|sig| sig.config().into_iter())
+        .flat_map(|cfg| cfg.hashed_subpackets().chain(cfg.unhashed_subpackets()))
+        .find_map(|sp| match &sp.data {
+            SubpacketData::EmbeddedSignature(sig) => Some(sig.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let mut dual_flags = KeyFlags::default();
+    dual_flags.set_sign(true);
+    dual_flags.set_encrypt_comms(true);
+    let mut dual_cfg = SignatureConfig::from_key(
+        &mut rng(),
+        &alice_sec.primary_key,
+        SignatureType::SubkeyBinding,
+    )
+    .unwrap();
+    dual_cfg.hashed_subpackets = vec![
+        Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::from_secs(
+            Timestamp::now().as_secs() + 60,
+        )))
+        .unwrap(),
+        Subpacket::regular(SubpacketData::IssuerFingerprint(
+            alice_sec.primary_key.fingerprint(),
+        ))
+        .unwrap(),
+        Subpacket::regular(SubpacketData::KeyFlags(dual_flags)).unwrap(),
+        Subpacket::regular(SubpacketData::EmbeddedSignature(backsig)).unwrap(),
+    ];
+    signing.signatures.push(
+        dual_cfg
+            .sign_subkey_binding(
+                &alice_sec.primary_key,
+                alice_sec.primary_key.public_key(),
+                &Password::from(TEST_PASSWORD),
+                &alice_sign_pub,
+            )
+            .unwrap(),
+    );
+    let alice_dual_bytes = alice_dual.to_bytes().unwrap();
+    let dual_info = parse_key_bytes(&alice_dual_bytes, true).unwrap();
+    assert_eq!(
+        dual_info
+            .subkeys
+            .iter()
+            .find(|subkey| subkey.fingerprint == alice_sign_fp)
+            .unwrap()
+            .key_type,
+        wecanencrypt::KeyType::Signing,
+    );
+
+    // Mallory 1: attaches Alice's signing subkey with KeyFlags::sign (no back-sig),
+    // PLUS an unverified subkey with zero valid binding signatures.
+    let mut sign_flags = KeyFlags::default();
+    sign_flags.set_sign(true);
+    let mut m1_pub: SignedPublicKey = m1_sec.to_public_key();
+    m1_pub.public_subkeys.push(SignedPublicSubKey::new(
+        alice_sign_pub.clone(),
+        vec![bind(&m1_sec, &alice_sign_pub, sign_flags)],
+    ));
+    m1_pub
+        .public_subkeys
+        .push(SignedPublicSubKey::new(unv_sub_pub.clone(), vec![]));
+    let m1_bytes = m1_pub.to_bytes().unwrap();
+
+    // Mallory 2: attaches Alice's signing subkey, Alice's encryption subkey, AND Alice's
+    // primary key as encryption subkeys (valid primary binding, no back-sig required).
+    let mut enc_flags = KeyFlags::default();
+    enc_flags.set_encrypt_comms(true);
+    let alice_primary_as_sub = PublicSubkey::new(
+        alice_sec.primary_key.version(),
+        alice_sec.primary_key.algorithm(),
+        alice_sec.primary_key.created_at(),
+        None,
+        alice_sec.primary_key.public_params().clone(),
+    )
+    .unwrap();
+    let mut m2_pub: SignedPublicKey = m2_sec.to_public_key();
+    m2_pub.public_subkeys.push(SignedPublicSubKey::new(
+        alice_sign_pub.clone(),
+        vec![bind(&m2_sec, &alice_sign_pub, enc_flags.clone())],
+    ));
+    m2_pub.public_subkeys.push(SignedPublicSubKey::new(
+        alice_enc_pub.clone(),
+        vec![bind(&m2_sec, &alice_enc_pub, enc_flags.clone())],
+    ));
+    m2_pub.public_subkeys.push(SignedPublicSubKey::new(
+        alice_primary_as_sub.clone(),
+        vec![bind(&m2_sec, &alice_primary_as_sub, enc_flags)],
+    ));
+    let m2_bytes = m2_pub.to_bytes().unwrap();
+
+    // Test BOTH import orders: Alice first, and Mallory first.
+    for alice_first in [true, false] {
+        let store = KeyStore::open_in_memory().unwrap();
+        let (fp_m1, fp_m2);
+        if alice_first {
+            store.import_key(&alice_dual_bytes).unwrap();
+            fp_m1 = store.import_key(&m1_bytes).unwrap();
+            fp_m2 = store.import_key(&m2_bytes).unwrap();
+        } else {
+            fp_m1 = store.import_key(&m1_bytes).unwrap();
+            fp_m2 = store.import_key(&m2_bytes).unwrap();
+            store.import_key(&alice_dual_bytes).unwrap();
+        }
+
+        // 1. Mallory 1's unverified subkey & missing-backsig signing subkey MUST NOT be indexed.
+        let m1_summary = store.get_key_summary(&fp_m1).unwrap();
+        assert!(
+            !m1_summary
+                .subkeys
+                .iter()
+                .any(|s| s.fingerprint == alice_sign_fp || s.fingerprint == unv_sub_fp),
+            "unverified or missing-backsig subkeys must not be indexed in subkeys table"
+        );
+        assert!(store
+            .find_by_subkey_fingerprint(&unv_sub_fp)
+            .unwrap()
+            .is_none());
+
+        // 2. Alice's summary MUST retain primary + signing subkey + encryption subkey (never wiped!).
+        let alice_summary = store.get_key_summary(&alice_fp).unwrap();
+        let alice_indexed_fps: std::collections::HashSet<_> = alice_summary
+            .subkeys
+            .iter()
+            .map(|s| s.fingerprint.as_str())
+            .collect();
+        assert!(alice_indexed_fps.contains(alice_fp.as_str()));
+        assert!(alice_indexed_fps.contains(alice_sign_fp.as_str()));
+        assert!(alice_indexed_fps.contains(alice_enc_fp.as_str()));
+
+        // 3. Lookups for Alice's signing subkey MUST always return Alice first
+        //    (back-signature-verified 'signing' beats 'encryption', regardless of import order).
+        let by_sign_fp = store
+            .find_by_subkey_fingerprint(&alice_sign_fp)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            parse_key_bytes(&by_sign_fp, true).unwrap().fingerprint,
+            alice_fp
+        );
+
+        let by_sign_kid = store.find_by_key_id(&alice_sign_kid).unwrap().unwrap();
+        assert_eq!(
+            parse_key_bytes(&by_sign_kid, true).unwrap().fingerprint,
+            alice_fp
+        );
+
+        let all_sign = store
+            .find_all_by_subkey_fingerprint(&alice_sign_fp)
+            .unwrap();
+        let all_sign_fps: Vec<String> = all_sign
+            .iter()
+            .map(|b| parse_key_bytes(b, true).unwrap().fingerprint)
+            .collect();
+        assert_eq!(
+            all_sign_fps,
+            vec![alice_fp.clone(), fp_m2.clone()],
+            "Alice must be first, M2 second, and M1 excluded (alice_first={alice_first})"
+        );
+        let all_by_kid = store.find_all_by_key_id(&alice_sign_kid).unwrap();
+        assert_eq!(
+            all_by_kid
+                .iter()
+                .map(|bytes| parse_key_bytes(bytes, true).unwrap().fingerprint)
+                .collect::<Vec<_>>(),
+            vec![alice_fp.clone(), fp_m2.clone()],
+        );
+
+        // 4. Lookups for Alice's primary key MUST always return Alice first
+        //    (primary row beats M2's subkey claim regardless of import order).
+        let by_primary_fp = store
+            .find_by_subkey_fingerprint(&alice_fp)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            parse_key_bytes(&by_primary_fp, true).unwrap().fingerprint,
+            alice_fp
+        );
+        let by_primary_kid = store.find_by_key_id(&alice_primary_kid).unwrap().unwrap();
+        assert_eq!(
+            parse_key_bytes(&by_primary_kid, true).unwrap().fingerprint,
+            alice_fp
+        );
+
+        // 5. Lookups for Alice's encryption subkey return both candidates; when Alice was
+        //    imported first, Alice stays first even after refreshing/re-importing Alice.
+        let all_enc = store.find_all_by_subkey_fingerprint(&alice_enc_fp).unwrap();
+        assert_eq!(all_enc.len(), 2);
+        if alice_first {
+            store.import_key(&alice_dual_bytes).unwrap();
+            let by_enc_fp = store
+                .find_by_subkey_fingerprint(&alice_enc_fp)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                parse_key_bytes(&by_enc_fp, true).unwrap().fingerprint,
+                alice_fp,
+                "re-importing Alice must not lose rowid precedence to later-imported M2"
+            );
+        }
+
+        // 6. End-to-end F-01 + F-06 check: decrypt_and_verify resolving signers via KeyStore
+        //    must attribute Alice's real signed message to Alice, never Mallory.
+        let ct = sign_and_encrypt_to_multiple(
+            &alice.secret_key,
+            TEST_PASSWORD,
+            &[bob.public_key.as_bytes()],
+            b"end-to-end keystore verify",
+            false,
+        )
+        .unwrap();
+        let dv = decrypt_and_verify(&bob.secret_key, &ct, TEST_PASSWORD, |issuer_ids| {
+            for id in issuer_ids {
+                if id.len() >= 40 {
+                    if let Ok(Some(k)) = store.find_by_subkey_fingerprint(id) {
+                        return Some(k);
+                    }
+                } else if let Ok(Some(k)) = store.find_by_key_id(id) {
+                    return Some(k);
+                }
+            }
+            None
+        })
+        .unwrap();
+        assert_eq!(
+            dv.signature,
+            DecryptVerifySignature::Good {
+                verifier_fingerprint: alice_sign_fp.clone(),
+            }
+        );
+    }
+}
+
+#[test]
+fn f06_schema_v7_to_v8_migration_repairs_hijacked_subkeys_and_preserves_card_links() {
+    use pgp::composed::{Deserializable, SignedPublicKey, SignedPublicSubKey, SignedSecretKey};
+    use pgp::packet::{KeyFlags, SignatureConfig, SignatureType, Subpacket, SubpacketData};
+    use pgp::ser::Serialize;
+    use pgp::types::{KeyDetails, Password, Timestamp};
+    use rand::rng;
+    use wecanencrypt::create_key_v6;
+
+    let alice_v4 = create_key(
+        TEST_PASSWORD,
+        &["Alice V4 <alice@example.org>"],
+        CipherSuite::Cv25519,
+        None,
+        None,
+        None,
+        SubkeyFlags::all(),
+        false,
+        true,
+    )
+    .unwrap();
+    let bob_v6 = create_key_v6(
+        "",
+        &["Bob V6 <bob@example.org>"],
+        CipherSuite::Cv25519Modern,
+        None,
+        None,
+        None,
+        SubkeyFlags::all(),
+        false,
+        false,
+    )
+    .unwrap();
+    let mallory_base = create_key(
+        TEST_PASSWORD,
+        &["Mallory <mallory@example.org>"],
+        CipherSuite::Cv25519,
+        None,
+        None,
+        None,
+        SubkeyFlags::encryption_only(),
+        false,
+        true,
+    )
+    .unwrap();
+
+    let alice_sec = SignedSecretKey::from_bytes(alice_v4.secret_key.as_slice()).unwrap();
+    let mallory_sec = SignedSecretKey::from_bytes(mallory_base.secret_key.as_slice()).unwrap();
+    let alice_sign_pub = alice_sec
+        .secret_subkeys
+        .iter()
+        .find(|sk| {
+            sk.signatures
+                .iter()
+                .any(|s| s.typ() == Some(SignatureType::SubkeyBinding) && s.key_flags().sign())
+        })
+        .unwrap()
+        .key
+        .public_key()
+        .clone();
+    let alice_sign_fp = hex::encode_upper(alice_sign_pub.fingerprint().as_bytes());
+    let alice_sign_kid = hex::encode_upper(alice_sign_pub.legacy_key_id());
+
+    // Mallory attaches Alice's signing subkey with KeyFlags::sign and NO back-signature.
+    let mut sign_flags = KeyFlags::default();
+    sign_flags.set_sign(true);
+    let mut cfg = SignatureConfig::from_key(
+        &mut rng(),
+        &mallory_sec.primary_key,
+        SignatureType::SubkeyBinding,
+    )
+    .unwrap();
+    cfg.hashed_subpackets = vec![
+        Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap(),
+        Subpacket::regular(SubpacketData::IssuerFingerprint(
+            mallory_sec.primary_key.fingerprint(),
+        ))
+        .unwrap(),
+        Subpacket::regular(SubpacketData::KeyFlags(sign_flags)).unwrap(),
+    ];
+    let bad_binding = cfg
+        .sign_subkey_binding(
+            &mallory_sec.primary_key,
+            mallory_sec.primary_key.public_key(),
+            &Password::from(TEST_PASSWORD),
+            &alice_sign_pub,
+        )
+        .unwrap();
+    let mut mallory_pub: SignedPublicKey = mallory_sec.to_public_key();
+    mallory_pub.public_subkeys.push(SignedPublicSubKey::new(
+        alice_sign_pub.clone(),
+        vec![bad_binding],
+    ));
+    let mallory_bytes = mallory_pub.to_bytes().unwrap();
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("migrate_v8.db");
+    let store = KeyStore::open(&path).unwrap();
+    let fp_alice = store.import_key(alice_v4.public_key.as_bytes()).unwrap();
+    let fp_bob = store.import_key(bob_v6.public_key.as_bytes()).unwrap();
+    let fp_mallory = store.import_key(&mallory_bytes).unwrap();
+    store
+        .save_card_key(
+            &fp_alice,
+            "0006:12345678",
+            "12345678",
+            Some("Yubico"),
+            "signature",
+            &alice_sign_fp,
+        )
+        .unwrap();
+    drop(store);
+
+    // Simulate a pre-v8 (20261223) database where `subkeys` still had global
+    // `subkey_fingerprint UNIQUE`, Mallory had hijacked Alice's signing subkey row
+    // (wiping Alice's row), and a corrupt legacy key row also exists.
+    let corrupt_fp = "AABBCCDDEEFF00112233445566778899AABBCCDD";
+    {
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute("PRAGMA foreign_keys = ON", []).unwrap();
+        db.execute_batch(
+            "DROP TABLE subkeys;
+             CREATE TABLE subkeys (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 fingerprint TEXT NOT NULL,
+                 subkey_fingerprint TEXT NOT NULL UNIQUE,
+                 key_id TEXT NOT NULL,
+                 key_type TEXT NOT NULL,
+                 algorithm TEXT,
+                 bit_length INTEGER,
+                 FOREIGN KEY (fingerprint) REFERENCES keys(fingerprint) ON DELETE CASCADE
+             );
+             CREATE INDEX idx_subkeys_key_id ON subkeys(key_id);
+             UPDATE schema_version SET version = 20261223;",
+        )
+        .unwrap();
+        // Seed hijacked state: Mallory owns alice_sign_fp; Alice has NO subkey rows at all.
+        db.execute(
+            "INSERT INTO subkeys (fingerprint, subkey_fingerprint, key_id, key_type, algorithm, bit_length)
+             VALUES (?1, ?2, ?3, 'signing', 'EdDSA', 255)",
+            rusqlite::params![&fp_mallory, &alice_sign_fp, &alice_sign_kid],
+        )
+        .unwrap();
+        // Seed corrupt legacy row + its existing subkeys row to ensure graceful preservation.
+        db.execute(
+            "INSERT INTO keys (fingerprint, key_data, is_secret) VALUES (?1, ?2, 0)",
+            rusqlite::params![corrupt_fp, b"corrupt-blob".as_slice()],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO subkeys (fingerprint, subkey_fingerprint, key_id, key_type)
+             VALUES (?1, ?1, '8899AABBCCDD0011', 'certification')",
+            [corrupt_fp],
+        )
+        .unwrap();
+    }
+
+    // Reopen twice to verify both upgrade repair and idempotency.
+    for _ in 0..2 {
+        let store = KeyStore::open(&path).unwrap();
+
+        // Alice's signing subkey row was restored and Mallory's spoofed row purged.
+        let found = store
+            .find_by_subkey_fingerprint(&alice_sign_fp)
+            .unwrap()
+            .unwrap();
+        assert_eq!(parse_key_bytes(&found, true).unwrap().fingerprint, fp_alice);
+        assert_eq!(
+            store
+                .find_all_by_subkey_fingerprint(&alice_sign_fp)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let mallory_summary = store.get_key_summary(&fp_mallory).unwrap();
+        assert!(
+            !mallory_summary
+                .subkeys
+                .iter()
+                .any(|s| s.fingerprint == alice_sign_fp),
+            "v8 backfill must purge Mallory's missing-backsig signing subkey"
+        );
+
+        // V4 Alice and V6 Bob summaries match live get_key_info subkey sets.
+        for fp in [&fp_alice, &fp_bob] {
+            let summary = store.get_key_summary(fp).unwrap();
+            let info = store.get_key_info(fp).unwrap();
+            let summary_fps: std::collections::HashSet<_> = summary
+                .subkeys
+                .iter()
+                .map(|s| s.fingerprint.as_str())
+                .collect();
+            assert!(summary_fps.contains(fp.as_str()));
+            for sk in &info.subkeys {
+                assert!(
+                    summary_fps.contains(sk.fingerprint.as_str()),
+                    "summary missing verified subkey {} for {fp}",
+                    sk.fingerprint
+                );
+            }
+        }
+
+        // Card association survived v8 migration untouched.
+        let cards = store.get_card_keys(&fp_alice).unwrap();
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].card_ident, "0006:12345678");
+
+        // Corrupt legacy row preserved gracefully.
+        let corrupt_summary = store.get_key_summary(corrupt_fp).unwrap();
+        assert_eq!(corrupt_summary.subkeys.len(), 1);
+    }
+}
+
+#[test]
+fn v8_upgrade_refreshes_revocation_and_expiry_caches() {
+    use pgp::composed::{Deserializable, SignedSecretKey};
+    use pgp::packet::{Subpacket, SubpacketData};
+    use pgp::ser::Serialize;
+    use pgp::types::KeyDetails;
+
+    let alice = create_key(
+        "",
+        &["Alice <alice@example.org>"],
+        CipherSuite::Cv25519,
+        None,
+        None,
+        None,
+        SubkeyFlags::encryption_only(),
+        false,
+        true,
+    )
+    .unwrap();
+    let bob = create_key(
+        "",
+        &["Bob <bob@example.org>"],
+        CipherSuite::Cv25519,
+        None,
+        None,
+        None,
+        SubkeyFlags::encryption_only(),
+        false,
+        true,
+    )
+    .unwrap();
+    let mut revoked = SignedSecretKey::from_bytes(
+        wecanencrypt::revoke_key(&alice.secret_key, "")
+            .unwrap()
+            .as_slice(),
+    )
+    .unwrap();
+    let bob_secret = SignedSecretKey::from_bytes(bob.secret_key.as_slice()).unwrap();
+    let revocation = &mut revoked.details.revocation_signatures[0];
+    revocation.unhashed_subpacket_remove(0).unwrap();
+    revocation
+        .unhashed_subpacket_push(
+            Subpacket::regular(SubpacketData::IssuerKeyId(
+                bob_secret.primary_key.legacy_key_id(),
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+    let revoked_bytes = revoked.to_public_key().to_bytes().unwrap();
+
+    let expires = jiff::civil::date(2030, 1, 1)
+        .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+        .unwrap()
+        .timestamp();
+    let v6 = wecanencrypt::create_key_v6(
+        "",
+        &["V6 <v6@example.org>"],
+        CipherSuite::Cv25519Modern,
+        None,
+        Some(expires),
+        None,
+        SubkeyFlags::encryption_only(),
+        false,
+        true,
+    )
+    .unwrap();
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("v8-policy-cache.db");
+    let store = KeyStore::open(&path).unwrap();
+    let v4_fp = store.import_key(&revoked_bytes).unwrap();
+    let v6_fp = store.import_key(v6.public_key.as_bytes()).unwrap();
+    let v4_live = store.get_key_info(&v4_fp).unwrap();
+    let v6_live = store.get_key_info(&v6_fp).unwrap();
+    assert!(v4_live.is_revoked);
+    assert!(v6_live.expiration_time.is_some());
+    drop(store);
+
+    // Model a v7 store whose summary columns and expiry windows were cached
+    // under older signature policy, with an empty pending V6 queue.
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute(
+        "UPDATE keys SET is_revoked = 0, revocation_time = NULL,
+                expiration_time = '1999-01-01T00:00:00Z' WHERE fingerprint = ?1",
+        [&v4_fp],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE keys SET expiration_time = '1999-01-01T00:00:00Z'
+                WHERE fingerprint = ?1",
+        [&v6_fp],
+    )
+    .unwrap();
+    db.execute(
+        "DELETE FROM v4_expirations WHERE fingerprint = ?1",
+        [&v4_fp],
+    )
+    .unwrap();
+    db.execute(
+        "DELETE FROM v6_expirations WHERE fingerprint = ?1",
+        [&v6_fp],
+    )
+    .unwrap();
+    db.execute("DELETE FROM pending_v6_expirations", [])
+        .unwrap();
+    db.execute("UPDATE schema_version SET version = 20261223", [])
+        .unwrap();
+    drop(db);
+
+    for _ in 0..2 {
+        let store = KeyStore::open(&path).unwrap();
+        let v4_summary = store.get_key_summary(&v4_fp).unwrap();
+        let v6_summary = store.get_key_summary(&v6_fp).unwrap();
+        assert_eq!(v4_summary.is_revoked, v4_live.is_revoked);
+        assert_eq!(v4_summary.expiration_time, v4_live.expiration_time);
+        assert_eq!(v6_summary.expiration_time, v6_live.expiration_time);
+    }
+}
+
+#[test]
+fn f06_duplicate_subkey_packets_and_self_subkey_handled_cleanly() {
+    use pgp::composed::{Deserializable, SignedPublicKey, SignedPublicSubKey, SignedSecretKey};
+    use pgp::packet::PublicSubkey;
+    use pgp::ser::Serialize;
+    use pgp::types::KeyDetails;
+
+    let alice = create_key(
+        TEST_PASSWORD,
+        &["Alice Dup <dup-sub@example.org>"],
+        CipherSuite::Cv25519,
+        None,
+        None,
+        None,
+        SubkeyFlags::all(),
+        false,
+        true,
+    )
+    .unwrap();
+    let alice_sec = SignedSecretKey::from_bytes(alice.secret_key.as_slice()).unwrap();
+    let mut alice_pub: SignedPublicKey = alice_sec.to_public_key();
+    let first_sub_key = alice_pub.public_subkeys[0].key.clone();
+    let first_sub_fp = hex::encode_upper(first_sub_key.fingerprint().as_bytes());
+
+    // Prepend an empty duplicate packet for the same subkey BEFORE the valid one,
+    // plus a malformed self-subkey packet with the primary key's own parameters.
+    let self_sub = PublicSubkey::new(
+        alice_pub.primary_key.version(),
+        alice_pub.primary_key.algorithm(),
+        alice_pub.primary_key.created_at(),
+        None,
+        alice_pub.primary_key.public_params().clone(),
+    )
+    .unwrap();
+    alice_pub
+        .public_subkeys
+        .insert(0, SignedPublicSubKey::new(first_sub_key, vec![]));
+    alice_pub
+        .public_subkeys
+        .push(SignedPublicSubKey::new(self_sub, vec![]));
+
+    let store = KeyStore::open_in_memory().unwrap();
+    let fp = store.import_key(&alice_pub.to_bytes().unwrap()).unwrap();
+    assert_eq!(fp, alice.fingerprint);
+
+    // Primary row must remain 'certification' and the split subkey must still be indexed once.
+    let summary = store.get_key_summary(&fp).unwrap();
+    let primary_rows: Vec<_> = summary
+        .subkeys
+        .iter()
+        .filter(|s| s.fingerprint == fp)
+        .collect();
+    assert_eq!(primary_rows.len(), 1);
+    assert_eq!(primary_rows[0].key_type, "certification");
+
+    let sub_rows: Vec<_> = summary
+        .subkeys
+        .iter()
+        .filter(|s| s.fingerprint == first_sub_fp)
+        .collect();
+    assert_eq!(sub_rows.len(), 1);
 }

@@ -16,7 +16,8 @@ use pgp::packet::Signature;
 
 use crate::error::{Error, Result};
 use crate::internal::{
-    can_subkey_sign, is_subkey_revoked, parse_public_key, verification_scope, VerificationScope,
+    can_subkey_sign_budgeted, is_subkey_revoked, parse_public_key, verification_scope,
+    VerificationScope, MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS,
 };
 
 /// Verify a signed message (inline or cleartext signature).
@@ -123,12 +124,23 @@ pub fn verify_bytes_detached(signer_key: &[u8], data: &[u8], signature: &[u8]) -
         }
     };
 
-    Ok(verify_data_signature(&public_key, &sig.signature, data))
+    let mut backsig_budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
+    Ok(verify_data_signature(
+        &public_key,
+        &sig.signature,
+        data,
+        &mut backsig_budget,
+    ))
 }
 
 /// Bind the policy decision to the exact signature being checked, including
 /// when a cleartext message contains multiple signatures.
-fn verify_data_signature(key: &SignedPublicKey, sig: &Signature, data: &[u8]) -> bool {
+fn verify_data_signature(
+    key: &SignedPublicKey,
+    sig: &Signature,
+    data: &[u8],
+    backsig_budget: &mut usize,
+) -> bool {
     let Some(scope) = verification_scope(key, sig) else {
         return false;
     };
@@ -136,9 +148,9 @@ fn verify_data_signature(key: &SignedPublicKey, sig: &Signature, data: &[u8]) ->
         return true;
     }
     key.public_subkeys.iter().any(|subkey| {
-        can_subkey_sign(&key.primary_key, subkey)
-            && !is_subkey_revoked(&key.primary_key, subkey)
+        !is_subkey_revoked(&key.primary_key, subkey)
             && sig.verify(&subkey.key, data).is_ok()
+            && can_subkey_sign_budgeted(&key.primary_key, subkey, backsig_budget)
     })
 }
 
@@ -228,9 +240,10 @@ fn verify_cleartext(public_key: &SignedPublicKey, signed_message: &[u8]) -> Resu
 
 fn verified_cleartext(key: &SignedPublicKey, msg: &CleartextSignedMessage) -> Option<String> {
     let text = msg.signed_text();
+    let mut backsig_budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
     msg.signatures()
         .iter()
-        .any(|sig| verify_data_signature(key, sig, text.as_bytes()))
+        .any(|sig| verify_data_signature(key, sig, text.as_bytes(), &mut backsig_budget))
         .then_some(text)
 }
 
@@ -299,9 +312,10 @@ fn verify_inline_message(key: &SignedPublicKey, message: &Message<'_>) -> Result
     if scope == VerificationScope::PrimaryAndSubkeys && message.verify(&key.primary_key).is_ok() {
         return Ok(true);
     }
+    let mut backsig_budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
     Ok(key.public_subkeys.iter().any(|subkey| {
-        can_subkey_sign(&key.primary_key, subkey)
-            && !is_subkey_revoked(&key.primary_key, subkey)
+        !is_subkey_revoked(&key.primary_key, subkey)
             && message.verify(&subkey.key).is_ok()
+            && can_subkey_sign_budgeted(&key.primary_key, subkey, &mut backsig_budget)
     }))
 }

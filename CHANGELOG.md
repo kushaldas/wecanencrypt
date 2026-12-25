@@ -7,6 +7,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- Require a cryptographically verified embedded primary-key binding
+  back-signature (type `0x19`, RFC 4880 §5.2.3.26 / RFC 9580 §5.2.3.34) on
+  signing-capable subkey bindings across verification (`verify_*`,
+  `decrypt_and_verify`), signing, SSH signing-key export, key parsing,
+  subkey expiry renewal, card signing/upload, and keystore indexing, with a
+  finite per-operation verification budget across all hashed and unhashed
+  `EmbeddedSignature` subpackets.
+- Harden `KeyStore` subkey indexing against cross-key subkey hijacking:
+  migrate the `subkeys` table (schema v8, `20261224`) from global
+  `subkey_fingerprint UNIQUE` to `UNIQUE(fingerprint, subkey_fingerprint)`
+  with a dedicated `idx_subkeys_subkey_fingerprint` index, index only
+  cryptographically verified subkey bindings (including signing
+  back-signatures), repair/re-index existing stores on upgrade, and add
+  `KeyStore::find_all_by_key_id` and `KeyStore::find_all_by_subkey_fingerprint`
+  with deterministic primary/signing-first ordering.
+- Evaluate the latest binding across duplicate subkey packets, ignore
+  unauthenticated unhashed issuer hints when verifying self-signatures and
+  back-signatures, and share one verification budget across all candidates and
+  message signatures. Classify verified dual-use bindings as signing keys in
+  both metadata and the index, preserve authentication-subkey upload and
+  historical expired-key decryption on smartcards, and queue unsupported V6
+  certificates (including hybrid V6 PQC signing subkeys) for later PQC-enabled
+  subkey re-indexing.
+- Refresh stored V4/V6 revocation and expiry summaries during the v8 subkey
+  migration, select the card's actual decryption key after subkey rotation,
+  and reuse the authentication upload verification budget on signing fallback.
+- Queue opaque V6 PQC encryption subkeys for later reindexing. Validate primary
+  key liveness for SSH, encryption, and card upload; validate primary card slot
+  algorithms; preserve historical card decryption after subkey revocation; and
+  use V6 signature packets for V6 card signing keys.
+- Reject V4 certificates with no live primary self-signature on new encryption,
+  SSH, network discovery, and card upload operations. Share one back-signature
+  verification budget across every recipient and signer in software and card
+  sign-and-encrypt operations, including visible and hidden recipient lists.
+- Check the latest verified subkey binding's required key flags before spending
+  the shared back-signature budget, so signing-only RSA subkeys cannot block
+  encryption, authentication, or card decryption-slot selection.
+- Derive the primary User ID flag from the latest live verified self-certification.
+
+### Changed
+
+- Optimize the crypto dependencies used by debug and test builds to keep V6
+  key generation and adversarial signature tests responsive.
+
 ## [0.19.2] - 2026-12-24
 
 ### Fixed

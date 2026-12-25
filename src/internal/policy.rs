@@ -209,7 +209,8 @@ impl RenewalBacksigBudget {
         RENEWAL_BACKSIG_VERIFY_CALLS.with(|c| c.set(c.get() + 1));
         // rPGP consults issuer hints during verification. Strip unauthenticated
         // hints so variants with identical signed content have one outcome.
-        let normalized = crate::keyring::strip_all_unhashed(backsig);
+        let normalized = crate::keyring::strip_all_unhashed_checked(backsig)
+            .ok_or(RenewalBacksigError::CachedInvalid)?;
         let ok = normalized.verify_primary_key_binding(subkey, primary);
         self.cache
             .entry(cache_key)
@@ -280,6 +281,32 @@ pub(crate) fn select_verified_renewal_backsig<'a>(
     }
 }
 
+/// Maximum embedded back-signature cryptographic verification attempts allowed
+/// across a single operation (including every candidate subkey and every
+/// message signature in verification, or every subkey in key selection,
+/// parsing, and keystore indexing).
+///
+/// Bounds worst-case CPU work against untrusted certificates that stuff many
+/// invalid `EmbeddedSignature` subpackets into a signing-subkey binding while
+/// allowing valid back-signatures that follow a small number of earlier
+/// invalid hashed or unhashed entries.
+pub(crate) const MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS: usize = 32;
+
+#[cfg(all(test, feature = "card"))]
+std::thread_local! {
+    static POLICY_BACKSIG_VERIFY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(all(test, feature = "card"))]
+pub(crate) fn reset_policy_backsig_verify_calls() {
+    POLICY_BACKSIG_VERIFY_CALLS.with(|calls| calls.set(0));
+}
+
+#[cfg(all(test, feature = "card"))]
+pub(crate) fn policy_backsig_verify_calls() -> usize {
+    POLICY_BACKSIG_VERIFY_CALLS.with(|calls| calls.get())
+}
+
 /// Return the first embedded primary-key binding back-signature (type 0x19)
 /// on `binding` (scanning both hashed and unhashed subpacket areas) that
 /// cryptographically verifies from `subkey_key` over `primary`, decrementing
@@ -291,9 +318,8 @@ pub(crate) fn select_verified_renewal_backsig<'a>(
 /// inspects entries across both areas so an invalid earlier `EmbeddedSignature`
 /// (including one inside the hashed subpacket area that unhashed sanitization
 /// cannot remove) cannot shadow a valid back-signature, while bounding
-/// worst-case CPU work against untrusted keyserver responses that prepend many
+/// worst-case CPU work against untrusted certificates that prepend many
 /// invalid unhashed back-signatures.
-#[cfg(feature = "network")]
 pub(crate) fn verified_subkey_backsig_budgeted<'a, K>(
     primary: &pgp::packet::PublicKey,
     subkey_key: &K,
@@ -308,14 +334,40 @@ where
             return None;
         }
         *remaining_attempts -= 1;
-        if backsig
-            .verify_primary_key_binding(subkey_key, primary)
-            .is_ok()
+        #[cfg(all(test, feature = "card"))]
+        POLICY_BACKSIG_VERIFY_CALLS.with(|calls| calls.set(calls.get() + 1));
+        if binding_hash_allowed(backsig, subkey_key)
+            && crate::keyring::strip_all_unhashed_checked(backsig).is_some_and(|normalized| {
+                normalized
+                    .verify_primary_key_binding(subkey_key, primary)
+                    .is_ok()
+            })
         {
             return Some(backsig);
         }
     }
     None
+}
+
+/// Check whether a verified `SubkeyBinding` satisfies RFC 4880 §5.2.3.26 /
+/// RFC 9580 §5.2.3.34: whenever `KeyFlags::sign` is set, the binding MUST
+/// carry a cryptographically verified embedded primary-key binding
+/// back-signature (type 0x19) from `subkey_key` over `primary`.
+///
+/// Non-signing bindings (encryption-only, authentication-only, etc.) do not
+/// require a back-signature and return `true`.
+pub(crate) fn subkey_binding_satisfies_backsig_budgeted<K>(
+    primary: &pgp::packet::PublicKey,
+    subkey_key: &K,
+    binding: &Signature,
+    remaining_attempts: &mut usize,
+) -> bool
+where
+    K: VerifyingKey + Serialize,
+{
+    !subkey_binding_can_sign(binding)
+        || verified_subkey_backsig_budgeted(primary, subkey_key, binding, remaining_attempts)
+            .is_some()
 }
 
 /// Share binding policy between key selection, metadata and renewal.
@@ -342,6 +394,25 @@ pub(crate) fn most_recent_verified_binding_sig<'a>(
     subkey: &'a SignedPublicSubKey,
 ) -> Option<&'a pgp::packet::Signature> {
     most_recent_verified_subkey_binding(primary, &subkey.signatures, &subkey.key)
+}
+
+/// Find the most recent cryptographically verified binding signature for a
+/// public subkey, additionally requiring a verified primary-key binding
+/// back-signature (type 0x19) when the latest binding grants signing use.
+///
+/// Evaluates the back-signature requirement against the *latest* verified
+/// binding only so an older binding cannot supply a missing back-signature.
+pub(crate) fn most_recent_verified_binding_sig_with_backsig_budgeted<'a>(
+    primary: &pgp::packet::PublicKey,
+    subkey: &'a SignedPublicSubKey,
+    remaining_attempts: &mut usize,
+) -> Option<&'a pgp::packet::Signature> {
+    let binding = most_recent_verified_binding_sig(primary, subkey)?;
+    if !subkey_binding_satisfies_backsig_budgeted(primary, &subkey.key, binding, remaining_attempts)
+    {
+        return None;
+    }
+    Some(binding)
 }
 
 /// Find the most recent cryptographically verified binding signature for a
@@ -394,13 +465,38 @@ fn subkey_binding_is_expired_from_creation(binding: &Signature, creation_time: S
 }
 
 /// Return the most recent verified binding only if the subkey is usable
-/// under the current revocation and expiration policy.
-pub(crate) fn verified_usable_subkey_binding<'a>(
+/// under the current revocation, expiration, and signing back-signature
+/// policy, using a caller-supplied back-signature attempt budget.
+pub(crate) fn verified_usable_subkey_binding_budgeted<'a>(
     primary: &pgp::packet::PublicKey,
     subkey: &'a SignedPublicSubKey,
     allow_expired: bool,
+    remaining_attempts: &mut usize,
+) -> Option<&'a Signature> {
+    verified_usable_subkey_binding_matching_budgeted(
+        primary,
+        subkey,
+        allow_expired,
+        remaining_attempts,
+        |_| true,
+    )
+}
+
+/// Filter the latest cryptographically verified binding before spending the
+/// embedded back-signature budget. In particular, a signing-only RSA subkey
+/// must not exhaust the budget ahead of an encryption-capable subkey.
+pub(crate) fn verified_usable_subkey_binding_matching_budgeted<'a>(
+    primary: &pgp::packet::PublicKey,
+    subkey: &'a SignedPublicSubKey,
+    allow_expired: bool,
+    remaining_attempts: &mut usize,
+    matches_usage: impl FnOnce(&Signature) -> bool,
 ) -> Option<&'a Signature> {
     let binding = most_recent_verified_binding_sig(primary, subkey)?;
+
+    if !matches_usage(binding) {
+        return None;
+    }
 
     if is_subkey_revoked(primary, subkey) {
         return None;
@@ -411,17 +507,45 @@ pub(crate) fn verified_usable_subkey_binding<'a>(
         return None;
     }
 
+    if !subkey_binding_satisfies_backsig_budgeted(primary, &subkey.key, binding, remaining_attempts)
+    {
+        return None;
+    }
+
     Some(binding)
 }
 
 /// Return the most recent verified binding only if the secret subkey is usable
-/// under the current revocation and expiration policy.
-pub(crate) fn verified_usable_secret_subkey_binding<'a>(
+/// under the current revocation, expiration, and signing back-signature
+/// policy, using a caller-supplied back-signature attempt budget.
+pub(crate) fn verified_usable_secret_subkey_binding_budgeted<'a>(
     primary: &pgp::packet::PublicKey,
     subkey: &'a SignedSecretSubKey,
     allow_expired: bool,
+    remaining_attempts: &mut usize,
+) -> Option<&'a Signature> {
+    verified_usable_secret_subkey_binding_matching_budgeted(
+        primary,
+        subkey,
+        allow_expired,
+        remaining_attempts,
+        |_| true,
+    )
+}
+
+/// Secret-key counterpart of the filtered public binding check.
+pub(crate) fn verified_usable_secret_subkey_binding_matching_budgeted<'a>(
+    primary: &pgp::packet::PublicKey,
+    subkey: &'a SignedSecretSubKey,
+    allow_expired: bool,
+    remaining_attempts: &mut usize,
+    matches_usage: impl FnOnce(&Signature) -> bool,
 ) -> Option<&'a Signature> {
     let binding = most_recent_verified_secret_binding_sig(primary, subkey)?;
+
+    if !matches_usage(binding) {
+        return None;
+    }
 
     if is_secret_subkey_revoked(primary, subkey) {
         return None;
@@ -432,22 +556,38 @@ pub(crate) fn verified_usable_secret_subkey_binding<'a>(
         return None;
     }
 
+    if !subkey_binding_satisfies_backsig_budgeted(
+        primary,
+        subkey.key.public_key(),
+        binding,
+        remaining_attempts,
+    ) {
+        return None;
+    }
+
     Some(binding)
 }
 
 /// Check if a subkey has the signing capability flag in its most recent
-/// verified binding signature.
+/// verified binding signature AND carries a cryptographically verified
+/// primary-key binding back-signature (type 0x19) from the subkey over the
+/// primary key, using a caller-supplied back-signature attempt budget.
 ///
-/// Per RFC 4880 §5.2.3.3, the most recent binding signature is
-/// authoritative for subkey key flags. The binding signature must verify
-/// against the primary key before its flags are trusted.
-pub(crate) fn can_subkey_sign(
+/// Per RFC 4880 §5.2.3.3 & §5.2.3.26 (RFC 9580 §5.2.3.34), the most recent
+/// binding signature is authoritative for subkey key flags, and any
+/// signing-capable subkey binding must be countersigned by the subkey itself
+/// to prevent cross-key subkey spoofing.
+pub(crate) fn can_subkey_sign_budgeted(
     primary: &pgp::packet::PublicKey,
     subkey: &SignedPublicSubKey,
+    remaining_attempts: &mut usize,
 ) -> bool {
-    most_recent_verified_binding_sig(primary, subkey)
-        .map(subkey_binding_can_sign)
-        .unwrap_or(false)
+    let Some(binding) = most_recent_verified_binding_sig(primary, subkey) else {
+        return false;
+    };
+    subkey_binding_can_sign(binding)
+        && verified_subkey_backsig_budgeted(primary, &subkey.key, binding, remaining_attempts)
+            .is_some()
 }
 
 fn is_certification_signature(sig: &pgp::packet::Signature) -> bool {
@@ -474,6 +614,39 @@ fn is_signature_live_at(sig: &Signature, at: Timestamp) -> bool {
     signature_window(sig).is_some_and(|window| window.contains(&i64::from(at.as_secs())))
 }
 
+/// Verify a direct-key signature (0x1F) or key revocation (0x20) against
+/// `primary`, ignoring tampered *unhashed* issuer hints while keeping
+/// authenticated hashed issuer subpackets and cryptographic verification intact.
+pub(crate) fn verify_key_self_sig(sig: &Signature, primary: &pgp::packet::PublicKey) -> bool {
+    if !crate::keyring::has_non_matching_unhashed_issuer(sig, primary) {
+        return sig.verify_key(primary).is_ok();
+    }
+    crate::keyring::strip_all_unhashed_checked(sig)
+        .is_some_and(|normalized| normalized.verify_key(primary).is_ok())
+}
+
+/// Verify a UID or User Attribute self-certification or self-revocation
+/// against `primary`, ignoring tampered *unhashed* issuer hints while keeping
+/// authenticated hashed issuer subpackets and cryptographic verification intact.
+pub(crate) fn verify_self_certification<C>(
+    sig: &Signature,
+    primary: &pgp::packet::PublicKey,
+    tag: Tag,
+    component: &C,
+) -> bool
+where
+    C: Serialize,
+{
+    if !crate::keyring::has_non_matching_unhashed_issuer(sig, primary) {
+        return sig.verify_certification(primary, tag, component).is_ok();
+    }
+    crate::keyring::strip_all_unhashed_checked(sig).is_some_and(|normalized| {
+        normalized
+            .verify_certification(primary, tag, component)
+            .is_ok()
+    })
+}
+
 /// A live self-certification must cover this exact User ID and primary key.
 pub(crate) fn is_live_uid_certification(
     primary: &pgp::packet::PublicKey,
@@ -483,9 +656,7 @@ pub(crate) fn is_live_uid_certification(
 ) -> bool {
     is_certification_signature(sig)
         && is_signature_live_at(sig, at)
-        && sig
-            .verify_certification(primary, Tag::UserId, &user.id)
-            .is_ok()
+        && verify_self_certification(sig, primary, Tag::UserId, &user.id)
 }
 
 /// For each distinct raw UID, return the most recent cryptographically verified
@@ -546,7 +717,7 @@ fn verified_direct_signature<'a>(
         .iter()
         .filter(|sig| sig.typ() == Some(SignatureType::Key))
         .filter(|sig| is_signature_live_at(sig, at))
-        .filter(|sig| sig.verify_key(primary).is_ok())
+        .filter(|sig| verify_key_self_sig(sig, primary))
         .max_by_key(|sig| direct_signature_order(sig))
 }
 
@@ -564,25 +735,9 @@ pub(crate) fn authoritative_direct_signature<'a>(
             .direct_signatures
             .iter()
             .filter(|sig| sig.typ() == Some(SignatureType::Key))
-            .filter(|sig| sig.verify_key(primary).is_ok())
+            .filter(|sig| verify_key_self_sig(sig, primary))
             .max_by_key(|sig| direct_signature_order(sig))
     })
-}
-
-/// A V6 certificate requires a valid direct-key self-signature, even when
-/// the operation uses a subkey. V4 certificates can rely on UID bindings.
-pub(crate) fn validate_direct_signature(
-    primary: &pgp::packet::PublicKey,
-    details: &pgp::composed::SignedKeyDetails,
-) -> Result<()> {
-    if primary.version() == KeyVersion::V6
-        && verified_direct_signature(primary, details, Timestamp::now()).is_none()
-    {
-        return Err(Error::InvalidInput(
-            "V6 certificate lacks a valid direct-key self-signature".into(),
-        ));
-    }
-    Ok(())
 }
 
 /// Decryption of previously received ciphertexts must keep working after a
@@ -600,6 +755,28 @@ pub(crate) fn validate_direct_signature_for_decryption(
         ));
     }
     Ok(())
+}
+
+/// Require a live primary certificate before exposing keys for new SSH,
+/// encryption, network discovery, or card upload operations. A missing live
+/// self-signature is not the same as a live signature with no key expiration.
+/// Historical decryption uses the separate policy.
+pub(crate) fn validate_live_public_primary(key: &SignedPublicKey) -> Result<()> {
+    if is_primary_key_revoked(key) {
+        return Err(Error::KeyRevoked);
+    }
+    validate_data_signing_at(&key.primary_key, &key.details, SystemTime::now())
+}
+
+pub(crate) fn validate_live_secret_primary(key: &SignedSecretKey) -> Result<()> {
+    if is_primary_secret_key_revoked(key) {
+        return Err(Error::KeyRevoked);
+    }
+    validate_data_signing_at(
+        key.primary_key.public_key(),
+        &key.details,
+        SystemTime::now(),
+    )
 }
 
 fn can_details_sign_at(
@@ -671,7 +848,7 @@ pub(crate) fn is_primary_secret_key_revoked(key: &SignedSecretKey) -> bool {
         .revocation_signatures
         .iter()
         .filter(|sig| sig.typ() == Some(SignatureType::KeyRevocation))
-        .any(|sig| sig.verify_key(primary_pub).is_ok())
+        .any(|sig| verify_key_self_sig(sig, primary_pub))
 }
 
 /// Signing permissions on a non-revoked certificate. Individual subkeys
@@ -735,9 +912,7 @@ pub(crate) fn v4_expiry_windows<'a>(
                 continue;
             };
             if is_certification_signature(sig)
-                && sig
-                    .verify_certification(primary, Tag::UserId, &user.id)
-                    .is_ok()
+                && verify_self_certification(sig, primary, Tag::UserId, &user.id)
             {
                 certifications.push((window, user.id.id(), sig));
             }
@@ -777,13 +952,11 @@ pub(crate) fn v4_expiry_windows<'a>(
     let direct = details
         .direct_signatures
         .iter()
-        .filter(|sig| sig.typ() == Some(SignatureType::Key) && sig.verify_key(primary).is_ok());
+        .filter(|sig| sig.typ() == Some(SignatureType::Key) && verify_key_self_sig(sig, primary));
     let attributes = details.user_attributes.iter().flat_map(|attr| {
         attr.signatures.iter().filter(move |sig| {
             is_certification_signature(sig)
-                && sig
-                    .verify_certification(primary, Tag::UserAttribute, &attr.attr)
-                    .is_ok()
+                && verify_self_certification(sig, primary, Tag::UserAttribute, &attr.attr)
         })
     });
     let fallback_start = windows.len();
@@ -857,7 +1030,9 @@ fn primary_expiration_from_details_at(
 
 /// Compute primary-key expiration from key details and creation time.
 ///
-/// This is the single source of truth for primary-key expiry calculation.
+/// This is the single source of truth for primary-key expiry metadata.
+/// Callers authorizing new operations must also require a live self-signature
+/// through [`validate_live_public_primary`] or [`validate_live_secret_primary`].
 /// Both `SignedPublicKey` and `SignedSecretKey` share `details: SignedKeyDetails`,
 /// so callers can pass `&key.details` regardless of key type.
 ///
@@ -997,7 +1172,7 @@ pub(crate) fn verified_primary_revocation(
         .revocation_signatures
         .iter()
         .filter(|sig| sig.typ() == Some(SignatureType::KeyRevocation))
-        .find(|sig| sig.verify_key(&key.primary_key).is_ok())
+        .find(|sig| verify_key_self_sig(sig, &key.primary_key))
 }
 
 /// Return the first `CertRevocation` signature on `user` that
@@ -1015,10 +1190,7 @@ pub(crate) fn verified_user_id_revocation<'a>(
     user.signatures
         .iter()
         .filter(|sig| sig.typ() == Some(SignatureType::CertRevocation))
-        .find(|sig| {
-            sig.verify_certification(primary, Tag::UserId, &user.id)
-                .is_ok()
-        })
+        .find(|sig| verify_self_certification(sig, primary, Tag::UserId, &user.id))
 }
 
 #[cfg(test)]

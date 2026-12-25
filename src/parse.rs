@@ -10,14 +10,16 @@
 use std::path::Path;
 
 use pgp::composed::SignedPublicKey;
-use pgp::types::KeyDetails;
+use pgp::types::{KeyDetails, Timestamp};
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::internal::{
     classify_key_algorithm, fingerprint_to_hex, get_algorithm_name, get_key_bit_size,
-    is_subkey_revoked, keyid_to_hex, most_recent_verified_binding_sig, parse_key,
+    is_live_uid_certification, is_subkey_revoked, keyid_to_hex,
+    most_recent_verified_binding_sig_with_backsig_budgeted, parse_key,
     subkey_binding_expiration_time, system_time_to_datetime, verified_primary_revocation,
-    verified_usable_subkey_binding, verified_user_id_revocation,
+    verified_usable_subkey_binding_budgeted, verified_usable_subkey_binding_matching_budgeted,
+    verified_user_id_revocation, MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS,
 };
 use crate::types::{
     AvailableSubkey, KeyCipherDetails, KeyInfo, KeyType, SubkeyInfo, UIDCertification, UserIDInfo,
@@ -114,6 +116,22 @@ fn extract_key_info(
 ) -> Result<KeyInfo> {
     // Get user IDs with certification details
     let primary_fp = fingerprint_to_hex(&public_key.primary_key);
+    let now = Timestamp::now();
+    let mut latest_self_cert_by_uid: std::collections::HashMap<&[u8], &pgp::packet::Signature> =
+        std::collections::HashMap::new();
+    for user in &public_key.details.users {
+        for sig in &user.signatures {
+            if !is_live_uid_certification(&public_key.primary_key, user, sig, now) {
+                continue;
+            }
+            let cert = latest_self_cert_by_uid.entry(user.id.id()).or_insert(sig);
+            // A same-second conflict is resolved conservatively and without
+            // depending on packet order: the non-primary claim wins.
+            if (sig.created(), !sig.is_primary()) > (cert.created(), !cert.is_primary()) {
+                *cert = sig;
+            }
+        }
+    }
     let user_ids: Vec<UserIDInfo> = public_key
         .details
         .users
@@ -176,8 +194,9 @@ fn extract_key_info(
                 })
                 .collect();
 
-            // Check if this UID is marked as primary via the PrimaryUserId subpacket
-            let is_primary = u.is_primary();
+            let is_primary = latest_self_cert_by_uid
+                .get(u.id.id())
+                .is_some_and(|sig| sig.is_primary());
 
             UserIDInfo {
                 value,
@@ -236,6 +255,7 @@ fn extract_key_info(
 /// Extract information about all subkeys.
 fn extract_subkey_info(public_key: &SignedPublicKey, allow_expired: bool) -> Vec<SubkeyInfo> {
     let mut subkeys = Vec::new();
+    let mut backsig_budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
 
     for subkey in &public_key.public_subkeys {
         let key_id = keyid_to_hex(&subkey.key);
@@ -244,17 +264,21 @@ fn extract_subkey_info(public_key: &SignedPublicKey, allow_expired: bool) -> Vec
 
         // Read metadata from the most recent verified subkey-binding signature
         // (RFC 4880 §11.1: the latest binding sig is authoritative for
-        // the binding's properties). `signatures.first()` returns
-        // whatever happens to be first in the packet stream, which after
-        // a `merge_signatures` re-import is the OLDEST binding (existing
-        // sigs are kept first, new sigs appended) - making a renewed key
-        // look as if its original (long-since-expired) binding still
-        // governs the subkey. Aligns with `verified_usable_subkey_binding`
-        // which already uses the most-recent-binding rule.
+        // the binding's properties), including the embedded primary-key
+        // binding back-signature (0x19) required for signing subkeys.
         let binding = if allow_expired {
-            most_recent_verified_binding_sig(&public_key.primary_key, subkey)
+            most_recent_verified_binding_sig_with_backsig_budgeted(
+                &public_key.primary_key,
+                subkey,
+                &mut backsig_budget,
+            )
         } else {
-            verified_usable_subkey_binding(&public_key.primary_key, subkey, false)
+            verified_usable_subkey_binding_budgeted(
+                &public_key.primary_key,
+                subkey,
+                false,
+                &mut backsig_budget,
+            )
         };
 
         // Only include if valid or allowing expired.
@@ -301,10 +325,10 @@ fn determine_key_type(binding: Option<&pgp::packet::Signature>) -> KeyType {
     // a re-binding.
     if let Some(sig) = binding {
         let flags = sig.key_flags();
-        if flags.encrypt_comms() || flags.encrypt_storage() {
-            return KeyType::Encryption;
-        } else if flags.sign() {
+        if flags.sign() {
             return KeyType::Signing;
+        } else if flags.encrypt_comms() || flags.encrypt_storage() {
+            return KeyType::Encryption;
         } else if flags.authentication() {
             return KeyType::Authentication;
         } else if flags.certify() {
@@ -405,23 +429,26 @@ where
     F: Fn(&pgp::packet::KeyFlags) -> bool,
 {
     let (public_key, _) = parse_key(data)?;
-    crate::internal::validate_direct_signature(&public_key.primary_key, &public_key.details)?;
+    match crate::internal::validate_live_public_primary(&public_key) {
+        Ok(()) => {}
+        Err(Error::KeyExpired | Error::KeyRevoked) => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    }
     let mut available = Vec::new();
+    let mut backsig_budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
 
     for subkey in &public_key.public_subkeys {
-        // Verify the binding once. It is then reused for validity, key flags,
-        // and expiration instead of repeating the public-key operation.
-        let Some(binding) = verified_usable_subkey_binding(&public_key.primary_key, subkey, false)
-        else {
+        // Check the requested flags on the latest verified binding before
+        // spending the shared back-signature budget on unrelated subkeys.
+        let Some(binding) = verified_usable_subkey_binding_matching_budgeted(
+            &public_key.primary_key,
+            subkey,
+            false,
+            &mut backsig_budget,
+            |binding| predicate(&binding.key_flags()),
+        ) else {
             continue;
         };
-
-        let flags = binding.key_flags();
-        let matches_predicate = predicate(&flags);
-
-        if !matches_predicate {
-            continue;
-        }
 
         let key_type = determine_key_type(Some(binding));
 
@@ -486,5 +513,80 @@ pub fn has_available_signing_subkey(data: &[u8]) -> Result<bool> {
 
 #[cfg(test)]
 mod tests {
-    // Tests would require key fixtures
+    use super::*;
+    use pgp::packet::{SignatureConfig, SignatureType, Subpacket, SubpacketData};
+    use pgp::ser::Serialize;
+    use pgp::types::{Password, Tag};
+
+    #[test]
+    fn primary_uid_requires_latest_live_verified_self_certification() {
+        let created = jiff::civil::date(2020, 1, 1)
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+            .unwrap()
+            .timestamp();
+        let alice = crate::create_key(
+            "",
+            &["Alice <alice@example.org>", "Other <other@example.org>"],
+            crate::CipherSuite::Cv25519,
+            Some(created),
+            None,
+            None,
+            crate::SubkeyFlags::encryption_only(),
+            false,
+            true,
+        )
+        .unwrap();
+        let bob = crate::create_key(
+            "",
+            &["Bob <bob@example.org>"],
+            crate::CipherSuite::Cv25519,
+            None,
+            None,
+            None,
+            crate::SubkeyFlags::encryption_only(),
+            false,
+            true,
+        )
+        .unwrap();
+        let alice_secret = crate::internal::parse_secret_key(&alice.secret_key).unwrap();
+        let bob_secret = crate::internal::parse_secret_key(&bob.secret_key).unwrap();
+        let mut public = alice_secret.to_public_key();
+
+        let certification = |signer: &pgp::packet::SecretKey,
+                             uid: &pgp::packet::UserId,
+                             primary: bool| {
+            let mut cfg =
+                SignatureConfig::from_key(&mut rand::rng(), signer, SignatureType::CertPositive)
+                    .unwrap();
+            cfg.hashed_subpackets = vec![
+                Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap(),
+                Subpacket::regular(SubpacketData::IssuerFingerprint(signer.fingerprint())).unwrap(),
+                Subpacket::regular(SubpacketData::IsPrimary(primary)).unwrap(),
+            ];
+            cfg.sign_certification(
+                signer,
+                alice_secret.primary_key.public_key(),
+                &Password::empty(),
+                Tag::UserId,
+                uid,
+            )
+            .unwrap()
+        };
+
+        let forged = certification(&bob_secret.primary_key, &public.details.users[1].id, true);
+        public.details.users[1].signatures.push(forged);
+        let info = parse_key_bytes(&public.to_bytes().unwrap(), true).unwrap();
+        assert!(info.user_ids[0].is_primary);
+        assert!(!info.user_ids[1].is_primary);
+
+        let newer = certification(
+            &alice_secret.primary_key,
+            &public.details.users[0].id,
+            false,
+        );
+        public.details.users[0].signatures.push(newer);
+        let info = parse_key_bytes(&public.to_bytes().unwrap(), true).unwrap();
+        assert!(!info.user_ids[0].is_primary);
+        assert!(!info.user_ids[1].is_primary);
+    }
 }

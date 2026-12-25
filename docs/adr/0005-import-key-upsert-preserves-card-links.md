@@ -87,13 +87,32 @@ this introduces no new floor.
 
 ### Scope: only the `keys` write changes
 
-The sibling `INSERT OR REPLACE INTO subkeys` inside the same function is
-deliberately left as-is. `subkeys` has no child tables cascading off
-it, and `import_key` rebuilds it wholesale anyway, so REPLACE there
-deletes nothing that is not immediately rewritten. `save_card_key`'s own
-`INSERT OR REPLACE INTO card_keys` (keyed on `(card_ident, slot)`) is
-also untouched - its REPLACE updates a `last_seen` timestamp and has no
-cascading children, which is the intended behaviour.
+The sibling `INSERT OR REPLACE INTO subkeys` inside the same function was
+initially left as-is (`subkeys` has no child tables cascading off it).
+Schema v8 (`20261224`) subsequently replaced `subkeys.subkey_fingerprint UNIQUE`
+with `UNIQUE(fingerprint, subkey_fingerprint)` and switched `subkeys` writes
+to `ON CONFLICT(fingerprint, subkey_fingerprint) DO UPDATE` inside
+`schema::index_key_subkeys` (indexing only cryptographically verified subkey
+bindings, including signing back-signatures) so importing a conflicting
+certificate cannot delete or hijack another certificate's `subkeys` rows.
+When a verified binding has both signing and encryption flags, indexing it as
+`signing` preserves signing precedence in all four key ID and fingerprint
+lookups and matches live key metadata. The binding decision uses the latest
+verified signature across all packets for the same subkey. The v8 upgrade
+also refreshes verified revocation status and V4/V6 expiry windows from each
+supported, parseable certificate before rebuilding its subkey rows. This
+keeps summary queries consistent with live parsing after a policy change.
+Unreadable and unsupported keys retain their cached values until they can
+be processed.
+
+Unsupported V6 primary keys encountered during the v8 rebuild, as well as
+classical V6 certificates carrying an unsupported PQC signing or encryption
+subkey, enter
+`pending_v6_expirations`, even if an earlier v7 open left that queue empty, so
+a later PQC-enabled open can rebuild their indexes.
+`save_card_key`'s own `INSERT OR REPLACE INTO card_keys` (keyed on
+`(card_ident, slot)`) is untouched - its REPLACE updates a `last_seen`
+timestamp and has no cascading children, which is the intended behaviour.
 
 ### Regression test
 
