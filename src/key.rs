@@ -27,10 +27,10 @@ use crate::internal::{
     equivalent_binding_for_renewal, extract_uid_email, fingerprint_to_hex, is_primary_key_revoked,
     is_secret_subkey_revoked, is_subkey_revoked, keyid_to_hex, most_recent_verified_subkey_binding,
     normalize_subkey_fingerprint_selectors, parse_key, parse_public_key, parse_secret_key,
-    public_key_to_armored, secret_key_to_bytes, subkey_matches_fingerprint_selector,
-    uid_renewal_template, uid_self_cert_order, v4_expiry_for_maintenance,
-    validate_secret_signing_usage, verified_uid_states_at, verify_key_self_sig,
-    verify_self_certification, verify_subkey_binding_sig, SigningKeyUsage,
+    public_key_to_armored, renewal_binding_timestamp_after, secret_key_to_bytes,
+    subkey_matches_fingerprint_selector, uid_renewal_template, uid_self_cert_order,
+    v4_expiry_for_maintenance, validate_secret_signing_usage, verified_uid_states_at,
+    verify_key_self_sig, verify_self_certification, verify_subkey_binding_sig, SigningKeyUsage,
 };
 use crate::types::{CertificationType, CipherSuite, GeneratedKey, SubkeyFlags};
 
@@ -817,9 +817,10 @@ fn renew_subkey_binding(
 ) -> Result<Signature> {
     use pgp::ser::Serialize as _;
 
+    let renewal_time = renewal_binding_timestamp_after(binding)?;
     let mut config = SignatureConfig::from_key(&mut rng(), primary, SignatureType::SubkeyBinding)?;
     config.hashed_subpackets = vec![
-        Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now()))?,
+        Subpacket::regular(SubpacketData::SignatureCreationTime(renewal_time))?,
         Subpacket::regular(SubpacketData::IssuerFingerprint(primary.fingerprint()))?,
         Subpacket::regular(SubpacketData::KeyFlags(binding.key_flags()))?,
         Subpacket::regular(SubpacketData::KeyExpirationTime(expiry))?,

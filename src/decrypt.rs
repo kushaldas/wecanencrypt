@@ -18,7 +18,7 @@ use pgp::types::{KeyDetails, Password};
 use crate::error::{Error, Result};
 use crate::internal::{
     can_subkey_sign_at_budgeted, check_message_signature_count, decompress_message_bounded,
-    is_subkey_revoked, message_payload_limit, parse_secret_key, read_message_bounded,
+    is_subkey_revoked_budgeted, message_payload_limit, parse_secret_key, read_message_bounded,
     verification_scope, VerificationScope,
 };
 
@@ -302,6 +302,13 @@ where
     let mut all_unknown_issuers: Vec<String> = Vec::new();
     let mut saw_resolvable = false;
     let mut policy_budget = crate::internal::PolicyVerifyBudget::default();
+    let mut primary_caches =
+        std::collections::HashMap::<[u8; 32], crate::internal::PrimaryVerificationCache>::new();
+    // The resolver may return the same certificate for every co-signature.
+    // Key by certificate content as a fingerprint alone does not capture
+    // added or removed revocation packets.
+    let mut revocations =
+        std::collections::HashMap::<([u8; 32], pgp::types::Fingerprint), bool>::new();
 
     for index in 0..n {
         let Some(sig) = reader.signature(index)? else {
@@ -337,10 +344,13 @@ where
 
         saw_resolvable = true;
 
+        use sha2::Digest as _;
+        let cert_digest: [u8; 32] = sha2::Sha256::digest(&cert_bytes).into();
         let cert = parse_verifying_cert(&cert_bytes)?;
 
         // Apply the same certificate and binding checks as detached verification.
-        let Some(scope) = verification_scope(&cert, sig) else {
+        let primary_cache = primary_caches.entry(cert_digest).or_default();
+        let Some(scope) = verification_scope(&cert, sig, &mut policy_budget, primary_cache)? else {
             continue;
         };
 
@@ -363,8 +373,19 @@ where
         for sub in &cert.public_subkeys {
             let sub_fp = hex::encode(sub.fingerprint().as_bytes()).to_uppercase();
             let sub_kid = hex::encode(sub.legacy_key_id()).to_uppercase();
-            if issuer_matches(&issuer_ids, &sub_fp, &sub_kid)
-                && !is_subkey_revoked(&cert.primary_key, sub)
+            if !issuer_matches(&issuer_ids, &sub_fp, &sub_kid) {
+                continue;
+            }
+            let cache_key = (cert_digest, sub.fingerprint());
+            let revoked = if let Some(&revoked) = revocations.get(&cache_key) {
+                revoked
+            } else {
+                let revoked =
+                    is_subkey_revoked_budgeted(&cert.primary_key, sub, &mut policy_budget)?;
+                revocations.insert(cache_key, revoked);
+                revoked
+            };
+            if !revoked
                 && policy_budget.take_data_attempt()
                 && message.verify_nested_explicit(index, &sub.key).is_ok()
                 && can_subkey_sign_at_budgeted(

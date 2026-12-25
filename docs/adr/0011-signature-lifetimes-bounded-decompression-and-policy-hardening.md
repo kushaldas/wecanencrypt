@@ -93,12 +93,16 @@ In `src/internal/policy.rs`:
   `now` and falls back to the latest verified non-future binding
   (`created <= now`) only when all bindings have expired. Future-dated
   bindings are never selected.
-- **`PolicyVerifyBudget`** shares a 1,024-attempt outer `SubkeyBinding` limit
-  a separate 32-attempt embedded back-signature limit, and a 512-attempt
-  data-signature limit across
-  all candidate subkeys and co-signatures in one operation. The binding
-  selector verifies eligible packets newest first and fails closed at the
-  limit.
+- **`PolicyVerifyBudget`** shares a 1,024-attempt outer `SubkeyBinding` limit,
+  a separate 32-attempt embedded back-signature limit, a 1,024-attempt
+  primary and subkey revocation limit, a 1,024-attempt primary signing-policy
+  limit, and a 512-attempt data-signature limit across all candidate subkeys
+  and co-signatures in one operation. The binding selector verifies eligible
+  packets newest first and fails closed at the limit. Message verification
+  caches primary and subkey revocation results and
+  primary signing policy by timestamp across co-signatures. Verification inside
+  encrypted messages uses certificate content and subkey fingerprint as the
+  cache key.
 - **Usability split:**
   - New operations (`allow_expired = false`: encryption, signing, SSH,
     available-subkey listing, card upload) require
@@ -110,9 +114,14 @@ In `src/internal/policy.rs`:
     `most_recent_verified_subkey_binding` so expired keys remain decryptable
     and renewable.
 - **`can_subkey_sign_at_budgeted`** checks the binding live at the data
-  signature's creation time. Software and card renewal retain older binding
-  packets, so a newer Sign binding cannot authorize an older signature that
-  was made under an authentication-only or expired binding.
+  signature's creation time, including the binding's `KeyExpirationTime`
+  measured from the subkey packet's creation. Software and card renewal retain
+  older binding packets, so a newer Sign binding cannot authorize an older
+  signature that was made under an authentication-only or expired binding.
+  Renewals use a creation time strictly after the selected prior binding,
+  making the new lifetime effective even when renewal starts in the same
+  clock second. An explicit expiry update may still retire a subkey by setting
+  its key expiration in the past.
 
 ### 2. Data-signature liveness across all verification paths
 

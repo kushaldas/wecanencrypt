@@ -93,6 +93,57 @@ pub(crate) fn is_subkey_revoked(
     any_verified_subkey_revocation(primary, &subkey.signatures, &subkey.key)
 }
 
+/// Verify a subkey's revocations under the caller's shared work limit.
+/// Exhaustion is an error: an unchecked revocation must never be treated as
+/// proof that the subkey is unrevoked.
+pub(crate) fn is_subkey_revoked_budgeted(
+    primary: &pgp::packet::PublicKey,
+    subkey: &SignedPublicSubKey,
+    budget: &mut PolicyVerifyBudget,
+) -> Result<bool> {
+    for sig in subkey
+        .signatures
+        .iter()
+        .filter(|sig| sig.typ() == Some(SignatureType::SubkeyRevocation))
+    {
+        if budget.revocation_attempts == 0 {
+            return Err(Error::InvalidInput(
+                "OpenPGP subkey revocation verification budget exhausted".into(),
+            ));
+        }
+        budget.revocation_attempts -= 1;
+        if verify_subkey_binding_sig(sig, primary, &subkey.key) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Bound primary revocation checks in message verification. The caller caches
+/// this verdict for the certificate across all co-signatures.
+fn is_primary_key_revoked_budgeted(
+    key: &SignedPublicKey,
+    budget: &mut PolicyVerifyBudget,
+) -> Result<bool> {
+    for sig in key
+        .details
+        .revocation_signatures
+        .iter()
+        .filter(|sig| sig.typ() == Some(SignatureType::KeyRevocation))
+    {
+        if budget.revocation_attempts == 0 {
+            return Err(Error::InvalidInput(
+                "OpenPGP primary revocation verification budget exhausted".into(),
+            ));
+        }
+        budget.revocation_attempts -= 1;
+        if verify_key_self_sig(sig, &key.primary_key) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Check if a secret subkey carries a cryptographically valid
 /// self-revocation from the primary key.
 ///
@@ -335,6 +386,31 @@ pub(crate) fn equivalent_binding_for_renewal<'a>(
         .unwrap_or_else(|| Error::Crypto("No verified back-signature for subkey renewal".into())))
 }
 
+/// A retained binding created in this second wins a same-second tie when it
+/// has a shorter lifetime. Wait for the next clock second so the new binding
+/// signature is strictly newer and already effective when returned. The caller
+/// may still choose a past key expiration to retire a subkey. A future binding
+/// cannot be superseded by a currently live signature, so fail instead of
+/// waiting for it.
+pub(crate) fn renewal_binding_timestamp_after(binding: &Signature) -> Result<Timestamp> {
+    let created = binding
+        .created()
+        .ok_or_else(|| Error::Crypto("Binding lacks a creation time".into()))?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let now = Timestamp::now();
+        if now > created {
+            return Ok(now);
+        }
+        if now < created || std::time::Instant::now() >= deadline {
+            return Err(Error::InvalidInput(
+                "Clock did not advance beyond the existing subkey binding".into(),
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 /// Maximum embedded back-signature cryptographic verification attempts allowed
 /// across a single operation (including every candidate subkey and every
 /// message signature in verification, or every subkey in key selection,
@@ -354,11 +430,16 @@ pub(crate) const MAX_POLICY_BINDING_VERIFY_ATTEMPTS: usize = 1_024;
 
 /// Shared across every data signature and candidate key in one message.
 pub(crate) const MAX_POLICY_DATA_VERIFY_ATTEMPTS: usize = 512;
+pub(crate) const MAX_POLICY_REVOCATION_VERIFY_ATTEMPTS: usize = 1_024;
+/// Shared across cached primary policy timestamps in one message.
+pub(crate) const MAX_POLICY_PRIMARY_VERIFY_ATTEMPTS: usize = 1_024;
 
 pub(crate) struct PolicyVerifyBudget {
     pub(crate) binding_attempts: usize,
     pub(crate) backsig_attempts: usize,
     data_attempts: usize,
+    revocation_attempts: usize,
+    primary_attempts: usize,
 }
 
 impl PolicyVerifyBudget {
@@ -377,6 +458,8 @@ impl Default for PolicyVerifyBudget {
             binding_attempts: MAX_POLICY_BINDING_VERIFY_ATTEMPTS,
             backsig_attempts: MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS,
             data_attempts: MAX_POLICY_DATA_VERIFY_ATTEMPTS,
+            revocation_attempts: MAX_POLICY_REVOCATION_VERIFY_ATTEMPTS,
+            primary_attempts: MAX_POLICY_PRIMARY_VERIFY_ATTEMPTS,
         }
     }
 }
@@ -669,9 +752,17 @@ fn subkey_binding_expiration_from_creation(
         .map(|s| creation_time + std::time::Duration::from_secs(s.into()))
 }
 
-fn subkey_binding_is_expired_from_creation(binding: &Signature, creation_time: SystemTime) -> bool {
-    subkey_binding_expiration_from_creation(binding, creation_time)
-        .is_some_and(|expiry| expiry < SystemTime::now())
+/// KeyExpirationTime is measured from the subkey packet's creation, not the
+/// binding signature's creation. Its validity interval is half-open.
+fn subkey_binding_key_live_at(
+    binding: &Signature,
+    creation_time: SystemTime,
+    at: Timestamp,
+) -> bool {
+    let at: SystemTime = at.into();
+    at >= creation_time
+        && subkey_binding_expiration_from_creation(binding, creation_time)
+            .is_none_or(|expiry| at < expiry)
 }
 
 /// Return the most recent verified binding only if the subkey is usable
@@ -719,7 +810,7 @@ pub(crate) fn verified_usable_subkey_binding_matching_budgeted<'a>(
     }
 
     let creation_time: SystemTime = subkey.key.created_at().into();
-    if !allow_expired && subkey_binding_is_expired_from_creation(binding, creation_time) {
+    if !allow_expired && !subkey_binding_key_live_at(binding, creation_time, Timestamp::now()) {
         return None;
     }
 
@@ -779,7 +870,7 @@ pub(crate) fn verified_usable_secret_subkey_binding_matching_budgeted<'a>(
     }
 
     let creation_time: SystemTime = subkey.key.created_at().into();
-    if !allow_expired && subkey_binding_is_expired_from_creation(binding, creation_time) {
+    if !allow_expired && !subkey_binding_key_live_at(binding, creation_time, Timestamp::now()) {
         return None;
     }
 
@@ -811,7 +902,9 @@ pub(crate) fn can_subkey_sign_at_budgeted(
     else {
         return false;
     };
-    subkey_binding_can_sign(binding)
+    let creation_time: SystemTime = subkey.key.created_at().into();
+    subkey_binding_key_live_at(binding, creation_time, at)
+        && subkey_binding_can_sign(binding)
         && equivalent_binding_with_valid_backsig_budgeted(
             primary,
             &subkey.signatures,
@@ -1248,6 +1341,56 @@ pub(crate) enum VerificationScope {
     SubkeysOnly,
 }
 
+/// A certificate's revocation state is fixed during one verification call;
+/// signing flags also depend on the data signature's creation time.
+#[derive(Default)]
+pub(crate) struct PrimaryVerificationCache {
+    revoked: Option<bool>,
+    signing_at: std::collections::HashMap<u32, Option<bool>>,
+}
+
+fn primary_signing_at_budgeted(
+    key: &SignedPublicKey,
+    at: Timestamp,
+    budget: &mut PolicyVerifyBudget,
+    cache: &mut PrimaryVerificationCache,
+) -> Result<Option<bool>> {
+    if let Some(&cached) = cache.signing_at.get(&at.as_secs()) {
+        return Ok(cached);
+    }
+    let candidates = if key.primary_key.version() == KeyVersion::V6 {
+        key.details
+            .direct_signatures
+            .iter()
+            .filter(|sig| sig.typ() == Some(SignatureType::Key) && is_signature_live_at(sig, at))
+            .count()
+    } else {
+        key.details
+            .users
+            .iter()
+            .flat_map(|user| &user.signatures)
+            .filter(|sig| {
+                is_certification_signature(sig) || sig.typ() == Some(SignatureType::CertRevocation)
+            })
+            .filter(|sig| sig.created().is_none_or(|created| created <= at))
+            .count()
+    };
+    if candidates > budget.primary_attempts {
+        return Err(Error::InvalidInput(
+            "OpenPGP primary signing policy verification budget exhausted".into(),
+        ));
+    }
+    budget.primary_attempts -= candidates;
+    let allowed = if key.primary_key.version() == KeyVersion::V6 {
+        verified_direct_signature(&key.primary_key, &key.details, at)
+            .map(|direct| direct.key_flags().sign())
+    } else {
+        Some(can_details_sign_at(&key.primary_key, &key.details, at))
+    };
+    cache.signing_at.insert(at.as_secs(), allowed);
+    Ok(allowed)
+}
+
 /// Evaluate data-signature liveness and certificate signing scope.
 ///
 /// Rejects expired or future-dated data signatures (RFC 4880 §5.2.3.10 /
@@ -1257,29 +1400,41 @@ pub(crate) enum VerificationScope {
 pub(crate) fn verification_scope(
     key: &SignedPublicKey,
     sig: &Signature,
-) -> Option<VerificationScope> {
+    budget: &mut PolicyVerifyBudget,
+    cache: &mut PrimaryVerificationCache,
+) -> Result<Option<VerificationScope>> {
     let now = Timestamp::now();
     if !is_signature_live_at(sig, now) {
-        return None;
+        return Ok(None);
     }
-    if is_primary_key_revoked(key) {
-        return None;
-    }
-    let primary_can_sign = if key.primary_key.version() == KeyVersion::V6 {
-        verified_direct_signature(&key.primary_key, &key.details, sig.created()?)?
-            .key_flags()
-            .sign()
-    } else {
-        can_primary_sign(key)
-            || sig
-                .created()
-                .is_some_and(|at| can_details_sign_at(&key.primary_key, &key.details, at))
+    let revoked = match cache.revoked {
+        Some(revoked) => revoked,
+        None => {
+            let revoked = is_primary_key_revoked_budgeted(key, budget)?;
+            cache.revoked = Some(revoked);
+            revoked
+        }
     };
-    Some(if primary_can_sign {
+    if revoked {
+        return Ok(None);
+    }
+    let Some(created) = sig.created() else {
+        return Ok(None);
+    };
+    let primary_can_sign = if key.primary_key.version() == KeyVersion::V6 {
+        let Some(can_sign) = primary_signing_at_budgeted(key, created, budget, cache)? else {
+            return Ok(None);
+        };
+        can_sign
+    } else {
+        primary_signing_at_budgeted(key, now, budget, cache)?.unwrap_or(false)
+            || primary_signing_at_budgeted(key, created, budget, cache)?.unwrap_or(false)
+    };
+    Ok(Some(if primary_can_sign {
         VerificationScope::PrimaryAndSubkeys
     } else {
         VerificationScope::SubkeysOnly
-    })
+    }))
 }
 
 /// Key validity is relative to primary creation, independently of the

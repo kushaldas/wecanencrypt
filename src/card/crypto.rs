@@ -20,11 +20,11 @@ use crate::internal::{
     decompress_message_bounded, equivalent_binding_for_renewal, is_certification_signature,
     is_subkey_revoked, keyid_to_hex, message_payload_limit, most_recent_verified_binding_sig,
     most_recent_verified_binding_sig_with_backsig_budgeted, normalize_subkey_fingerprint_selectors,
-    parse_public_key, read_message_bounded, select_verified_renewal_backsig,
-    subkey_binding_can_encrypt, subkey_binding_can_sign, subkey_matches_fingerprint_selector,
-    uid_renewal_template, validate_primary_key_signing_usage, verified_uid_states_at,
-    verified_usable_subkey_binding_budgeted, verify_self_certification, RenewalBacksigBudget,
-    SigningKeyUsage, MAX_RENEWAL_BACKSIG_VERIFY_ATTEMPTS,
+    parse_public_key, read_message_bounded, renewal_binding_timestamp_after,
+    select_verified_renewal_backsig, subkey_binding_can_encrypt, subkey_binding_can_sign,
+    subkey_matches_fingerprint_selector, uid_renewal_template, validate_primary_key_signing_usage,
+    verified_uid_states_at, verified_usable_subkey_binding_budgeted, verify_self_certification,
+    RenewalBacksigBudget, SigningKeyUsage, MAX_RENEWAL_BACKSIG_VERIFY_ATTEMPTS,
 };
 use pgp::composed::{
     CleartextSignedMessage, DetachedSignature, Esk, Message, MessageBuilder, PlainSessionKey,
@@ -1617,9 +1617,6 @@ pub fn update_subkeys_expiry_on_card(
 
     let password = pgp::types::Password::from(""); // Not used for card signing
 
-    let now_ts = Timestamp::now();
-    let now_secs: u64 = now_ts.as_secs() as u64;
-
     // Share one finite embedded back-signature verification budget across all
     // subkeys renewed in this call, matching software `update_subkeys_expiry`.
     let mut backsig_budget = RenewalBacksigBudget::new(MAX_RENEWAL_BACKSIG_VERIFY_ATTEMPTS);
@@ -1634,15 +1631,6 @@ pub fn update_subkeys_expiry_on_card(
             subkey_matches_fingerprint_selector(&subkey_fp, &subkey_key_id, &normalized_fps);
 
         if should_update {
-            // Calculate duration from subkey creation to (now + expirytime)
-            let creation_secs: u64 = subkey.key.created_at().as_secs() as u64;
-            let expiry_secs = now_secs
-                .saturating_sub(creation_secs)
-                .saturating_add(expirytime);
-            let expiry_duration =
-                ExpirationDuration::try_from(std::time::Duration::from_secs(expiry_secs))
-                    .map_err(|e| Error::InvalidInput(e.to_string()))?;
-
             // Select the most recent cryptographically verified binding signature.
             let existing_binding_sig = most_recent_verified_binding_sig(
                 &public_key.primary_key,
@@ -1659,6 +1647,16 @@ pub fn update_subkeys_expiry_on_card(
                 existing_binding_sig,
                 &mut backsig_budget,
             )?;
+            let now_ts = renewal_binding_timestamp_after(existing_binding_sig)?;
+            // Calculate duration from subkey creation to (now + expirytime)
+            // after any same-second wait, so the requested lifetime is exact.
+            let creation_secs: u64 = subkey.key.created_at().as_secs() as u64;
+            let expiry_secs = u64::from(now_ts.as_secs())
+                .saturating_sub(creation_secs)
+                .saturating_add(expirytime);
+            let expiry_duration =
+                ExpirationDuration::try_from(std::time::Duration::from_secs(expiry_secs))
+                    .map_err(|e| Error::InvalidInput(e.to_string()))?;
 
             let (new_hashed_subpackets, new_unhashed_subpackets) =
                 build_card_subkey_renewal_subpackets(

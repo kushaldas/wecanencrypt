@@ -523,6 +523,153 @@ fn software_renewal_retains_historical_signing_authority() {
 }
 
 #[test]
+fn historical_signatures_respect_subkey_key_expiration() {
+    let now = Timestamp::now().as_secs();
+    let created = jiff::Timestamp::from_second(i64::from(now - 7_200)).unwrap();
+    for is_v6 in [false, true] {
+        let key = if is_v6 {
+            create_key_v6(
+                PW,
+                &["Lifetime <lifetime@example.org>"],
+                CipherSuite::Cv25519Modern,
+                Some(created),
+                None,
+                None,
+                SubkeyFlags::signing_only(),
+                false,
+                true,
+            )
+            .unwrap()
+        } else {
+            create_key(
+                PW,
+                &["Lifetime <lifetime@example.org>"],
+                CipherSuite::Cv25519,
+                Some(created),
+                None,
+                None,
+                SubkeyFlags::signing_only(),
+                false,
+                true,
+            )
+            .unwrap()
+        };
+        let mut sec = parse_sec(&key.secret_key);
+        if is_v6 {
+            // The generator timestamps direct-key signatures at generation;
+            // install a valid older one for this historical verification case.
+            let mut cfg =
+                SignatureConfig::from_key(&mut rand::rng(), &sec.primary_key, SignatureType::Key)
+                    .unwrap();
+            let mut primary_flags = KeyFlags::default();
+            primary_flags.set_certify(true);
+            cfg.hashed_subpackets = vec![
+                Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::from_secs(
+                    now - 7_100,
+                )))
+                .unwrap(),
+                Subpacket::regular(SubpacketData::IssuerFingerprint(
+                    sec.primary_key.fingerprint(),
+                ))
+                .unwrap(),
+                Subpacket::regular(SubpacketData::KeyFlags(primary_flags)).unwrap(),
+            ];
+            sec.details.direct_signatures = vec![cfg
+                .sign_key(
+                    &sec.primary_key,
+                    &Password::from(PW),
+                    sec.primary_key.public_key(),
+                )
+                .unwrap()];
+        }
+        let mut flags = KeyFlags::default();
+        flags.set_sign(true);
+        sec.secret_subkeys[0].signatures = vec![make_subkey_binding(
+            &sec,
+            0,
+            Timestamp::from_secs(now - 7_000),
+            None,
+            Some(3_600),
+            flags,
+            true,
+        )];
+        let signed = |at| {
+            DetachedSignature::new(make_data_sig_with_times(
+                &sec,
+                Some(0),
+                b"historical key lifetime",
+                Timestamp::from_secs(at),
+                None,
+            ))
+            .to_bytes()
+            .unwrap()
+        };
+        let before = signed(now - 5_400);
+        let at_expiry = signed(now - 3_600);
+        let after = signed(now - 1_800);
+        assert!(
+            verify_bytes_detached(&sec_to_pub_bytes(&sec), b"historical key lifetime", &before)
+                .unwrap(),
+            "baseline historical signature must verify, v6={is_v6}"
+        );
+        let fp = hex::encode_upper(sec.secret_subkeys[0].key.fingerprint().as_bytes());
+        let expiry = jiff::Timestamp::from_second(i64::from(now + 86_400)).unwrap();
+        let renewed = update_subkeys_expiry(&sec.to_bytes().unwrap(), &[&fp], expiry, PW).unwrap();
+        let public = get_pub_key(&renewed).unwrap();
+        assert!(
+            verify_bytes_detached(public.as_bytes(), b"historical key lifetime", &before).unwrap(),
+            "historical signature must survive renewal, v6={is_v6}"
+        );
+        assert!(
+            !verify_bytes_detached(public.as_bytes(), b"historical key lifetime", &at_expiry)
+                .unwrap()
+        );
+        assert!(
+            !verify_bytes_detached(public.as_bytes(), b"historical key lifetime", &after).unwrap()
+        );
+    }
+}
+
+#[test]
+fn immediate_subkey_renewal_becomes_authoritative() {
+    let now = Timestamp::now().as_secs();
+    let old_expiry = jiff::Timestamp::from_second(i64::from(now + 3_600)).unwrap();
+    let new_expiry = jiff::Timestamp::from_second(i64::from(now + 86_400)).unwrap();
+    let key = create_key(
+        PW,
+        &["Immediate <immediate@example.org>"],
+        CipherSuite::Cv25519,
+        None,
+        None,
+        Some(old_expiry),
+        SubkeyFlags::signing_only(),
+        false,
+        true,
+    )
+    .unwrap();
+    let original = parse_sec(&key.secret_key);
+    let old_created = original.secret_subkeys[0]
+        .signatures
+        .iter()
+        .filter_map(Signature::created)
+        .max()
+        .unwrap();
+    let fp = hex::encode_upper(original.secret_subkeys[0].key.fingerprint().as_bytes());
+    let renewed = update_subkeys_expiry(&key.secret_key, &[&fp], new_expiry, PW).unwrap();
+    let parsed = parse_sec(&renewed);
+    let newest = parsed.secret_subkeys[0]
+        .signatures
+        .iter()
+        .max_by_key(|sig| sig.created())
+        .unwrap();
+    assert!(newest.created().unwrap() > old_created);
+    assert_eq!(
+        parse_key_bytes(&renewed, true).unwrap().subkeys[0].expiration_time,
+        Some(new_expiry)
+    );
+}
+
+#[test]
 fn equivalent_binding_copies_find_unhashed_backsig_in_either_order() {
     let now = Timestamp::now().as_secs();
     let created = jiff::Timestamp::from_second(i64::from(now - 7_200)).unwrap();
@@ -1375,6 +1522,172 @@ fn invalid_inline_cosignature_flood_is_bounded() {
     signed[offset] ^= 1;
     assert!(!verify_bytes(key.public_key.as_bytes(), &signed).unwrap());
     assert!(verify_and_extract_bytes(key.public_key.as_bytes(), &signed).is_err());
+}
+
+#[test]
+fn cosignatures_share_bounded_subkey_revocation_checks() {
+    let key = create_key_simple(PW, &["Revocations <revocations@example.org>"]).unwrap();
+    let foreign = create_key_simple(PW, &["Foreign <foreign@example.org>"]).unwrap();
+    let sec = parse_sec(&key.secret_key);
+    let foreign = parse_sec(&foreign.secret_key);
+    let signing = &sec.secret_subkeys[1].key;
+    let mut cfg = SignatureConfig::from_key(
+        &mut rand::rng(),
+        &foreign.primary_key,
+        SignatureType::SubkeyRevocation,
+    )
+    .unwrap();
+    cfg.hashed_subpackets = vec![
+        Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap(),
+        Subpacket::regular(SubpacketData::IssuerFingerprint(
+            foreign.primary_key.fingerprint(),
+        ))
+        .unwrap(),
+    ];
+    let bogus = cfg
+        .sign_subkey_binding(
+            &foreign.primary_key,
+            foreign.primary_key.public_key(),
+            &Password::from(PW),
+            signing.public_key(),
+        )
+        .unwrap();
+    let payload = b"revocation cache regression";
+    let mut rng = rand::rng();
+    let mut builder = MessageBuilder::from_bytes("", payload.to_vec());
+    for _ in 0..3 {
+        builder.sign(signing, Password::from(PW), HashAlgorithm::Sha256);
+    }
+    let mut signed = builder.to_vec(&mut rng).unwrap();
+    let offset = signed
+        .windows(payload.len())
+        .position(|window| window == payload)
+        .unwrap();
+    signed[offset] ^= 1;
+
+    let mut under_limit = sec.clone();
+    under_limit.secret_subkeys[1]
+        .signatures
+        .extend(std::iter::repeat_n(bogus.clone(), 1_000));
+    assert!(!verify_bytes(&sec_to_pub_bytes(&under_limit), &signed).unwrap());
+
+    let valid = sign_bytes_detached(&key.secret_key, payload, PW).unwrap();
+    let mut over_limit = sec.clone();
+    over_limit.secret_subkeys[1]
+        .signatures
+        .extend(std::iter::repeat_n(bogus, 1_025));
+    assert!(matches!(
+        verify_bytes_detached(&sec_to_pub_bytes(&over_limit), payload, valid.as_bytes()),
+        Err(Error::InvalidInput(_))
+    ));
+
+    // Primary revocations are checked by verification_scope before trying
+    // either primary or subkeys, and need the same shared limit and cache.
+    let mut cfg = SignatureConfig::from_key(
+        &mut rand::rng(),
+        &foreign.primary_key,
+        SignatureType::KeyRevocation,
+    )
+    .unwrap();
+    cfg.hashed_subpackets = vec![
+        Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap(),
+        Subpacket::regular(SubpacketData::IssuerFingerprint(
+            foreign.primary_key.fingerprint(),
+        ))
+        .unwrap(),
+    ];
+    let bogus_primary = cfg
+        .sign_key(
+            &foreign.primary_key,
+            &Password::from(PW),
+            sec.primary_key.public_key(),
+        )
+        .unwrap();
+    let mut under_limit = sec.clone();
+    under_limit
+        .details
+        .revocation_signatures
+        .extend(std::iter::repeat_n(bogus_primary.clone(), 1_000));
+    assert!(!verify_bytes(&sec_to_pub_bytes(&under_limit), &signed).unwrap());
+
+    let mut over_limit = sec;
+    over_limit
+        .details
+        .revocation_signatures
+        .extend(std::iter::repeat_n(bogus_primary, 1_025));
+    assert!(matches!(
+        verify_bytes_detached(&sec_to_pub_bytes(&over_limit), payload, valid.as_bytes()),
+        Err(Error::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn cosignatures_share_bounded_primary_policy_checks() {
+    let key = create_key_v6_simple(
+        PW,
+        &["Policy <policy@example.org>"],
+        CipherSuite::Cv25519Modern,
+    )
+    .unwrap();
+    let foreign = create_key_v6_simple(
+        PW,
+        &["Foreign <foreign@example.org>"],
+        CipherSuite::Cv25519Modern,
+    )
+    .unwrap();
+    let sec = parse_sec(&key.secret_key);
+    let foreign = parse_sec(&foreign.secret_key);
+    let mut cfg =
+        SignatureConfig::from_key(&mut rand::rng(), &foreign.primary_key, SignatureType::Key)
+            .unwrap();
+    cfg.hashed_subpackets = vec![
+        Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap(),
+        Subpacket::regular(SubpacketData::IssuerFingerprint(
+            foreign.primary_key.fingerprint(),
+        ))
+        .unwrap(),
+    ];
+    let bogus = cfg
+        .sign_key(
+            &foreign.primary_key,
+            &Password::from(PW),
+            sec.primary_key.public_key(),
+        )
+        .unwrap();
+    let payload = b"primary policy cache regression";
+    let mut rng = rand::rng();
+    let mut builder = MessageBuilder::from_bytes("", payload.to_vec());
+    for _ in 0..3 {
+        builder.sign(
+            &sec.secret_subkeys[1].key,
+            Password::from(PW),
+            HashAlgorithm::Sha256,
+        );
+    }
+    let mut signed = builder.to_vec(&mut rng).unwrap();
+    let offset = signed
+        .windows(payload.len())
+        .position(|window| window == payload)
+        .unwrap();
+    signed[offset] ^= 1;
+
+    let mut under_limit = sec.clone();
+    under_limit
+        .details
+        .direct_signatures
+        .extend(std::iter::repeat_n(bogus.clone(), 1_000));
+    assert!(!verify_bytes(&sec_to_pub_bytes(&under_limit), &signed).unwrap());
+
+    let valid = sign_bytes_detached(&key.secret_key, payload, PW).unwrap();
+    let mut over_limit = sec;
+    over_limit
+        .details
+        .direct_signatures
+        .extend(std::iter::repeat_n(bogus, 1_025));
+    assert!(matches!(
+        verify_bytes_detached(&sec_to_pub_bytes(&over_limit), payload, valid.as_bytes()),
+        Err(Error::InvalidInput(_))
+    ));
 }
 
 #[test]

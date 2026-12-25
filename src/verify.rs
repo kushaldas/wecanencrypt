@@ -17,8 +17,9 @@ use pgp::packet::Signature;
 use crate::error::{Error, Result};
 use crate::internal::{
     can_subkey_sign_at_budgeted, check_message_input_metadata, check_message_signature_count,
-    decompress_message_bounded, drain_message_bounded, is_subkey_revoked, message_payload_limit,
-    parse_public_key, read_message_bounded, verification_scope, VerificationScope,
+    decompress_message_bounded, drain_message_bounded, is_subkey_revoked_budgeted,
+    message_payload_limit, parse_public_key, read_message_bounded, verification_scope,
+    VerificationScope,
 };
 
 /// Verify a signed message (inline or cleartext signature).
@@ -47,8 +48,10 @@ pub fn verify_bytes(signer_key: &[u8], signed_message: &[u8]) -> Result<bool> {
     let public_key = parse_public_key(signer_key)?;
 
     // Try cleartext signature first
-    if let Ok(result) = verify_cleartext(&public_key, signed_message) {
-        return Ok(result);
+    match verify_cleartext(&public_key, signed_message) {
+        Ok(result) => return Ok(result),
+        Err(Error::InvalidInput(reason)) => return Err(Error::InvalidInput(reason)),
+        Err(_) => {}
     }
 
     // Try inline signed message (drains bounded without buffering payload)
@@ -126,12 +129,30 @@ pub fn verify_bytes_detached(signer_key: &[u8], data: &[u8], signature: &[u8]) -
     };
 
     let mut policy_budget = crate::internal::PolicyVerifyBudget::default();
-    Ok(verify_data_signature(
+    let mut primary_cache = crate::internal::PrimaryVerificationCache::default();
+    let mut revocations = vec![None; public_key.public_subkeys.len()];
+    verify_data_signature(
         &public_key,
         &sig.signature,
         data,
         &mut policy_budget,
-    ))
+        &mut primary_cache,
+        &mut revocations,
+    )
+}
+
+fn cached_subkey_revocation(
+    key: &SignedPublicKey,
+    index: usize,
+    cache: &mut [Option<bool>],
+    budget: &mut crate::internal::PolicyVerifyBudget,
+) -> Result<bool> {
+    if let Some(revoked) = cache[index] {
+        return Ok(revoked);
+    }
+    let revoked = is_subkey_revoked_budgeted(&key.primary_key, &key.public_subkeys[index], budget)?;
+    cache[index] = Some(revoked);
+    Ok(revoked)
 }
 
 /// Bind the policy decision to the exact signature being checked, including
@@ -141,22 +162,30 @@ fn verify_data_signature(
     sig: &Signature,
     data: &[u8],
     policy_budget: &mut crate::internal::PolicyVerifyBudget,
-) -> bool {
-    let Some(scope) = verification_scope(key, sig) else {
-        return false;
+    primary_cache: &mut crate::internal::PrimaryVerificationCache,
+    revocation_cache: &mut [Option<bool>],
+) -> Result<bool> {
+    let Some(scope) = verification_scope(key, sig, policy_budget, primary_cache)? else {
+        return Ok(false);
     };
     if scope == VerificationScope::PrimaryAndSubkeys
         && policy_budget.take_data_attempt()
         && sig.verify(&key.primary_key, data).is_ok()
     {
-        return true;
+        return Ok(true);
     }
-    key.public_subkeys.iter().any(|subkey| {
-        !is_subkey_revoked(&key.primary_key, subkey)
-            && policy_budget.take_data_attempt()
+    for (index, subkey) in key.public_subkeys.iter().enumerate() {
+        if cached_subkey_revocation(key, index, revocation_cache, policy_budget)? {
+            continue;
+        }
+        if policy_budget.take_data_attempt()
             && sig.verify(&subkey.key, data).is_ok()
             && can_subkey_sign_at_budgeted(&key.primary_key, subkey, sig.created(), policy_budget)
-    })
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Verify a signed file.
@@ -240,17 +269,31 @@ fn verify_cleartext(public_key: &SignedPublicKey, signed_message: &[u8]) -> Resu
     let (msg, _) =
         CleartextSignedMessage::from_string(&text).map_err(|e| Error::Parse(e.to_string()))?;
 
-    Ok(verified_cleartext(public_key, &msg).is_some())
+    Ok(verified_cleartext(public_key, &msg)?.is_some())
 }
 
-fn verified_cleartext(key: &SignedPublicKey, msg: &CleartextSignedMessage) -> Option<String> {
+fn verified_cleartext(
+    key: &SignedPublicKey,
+    msg: &CleartextSignedMessage,
+) -> Result<Option<String>> {
     let text = msg.signed_text();
-    check_message_signature_count(msg.signatures().len()).ok()?;
+    check_message_signature_count(msg.signatures().len())?;
     let mut policy_budget = crate::internal::PolicyVerifyBudget::default();
-    msg.signatures()
-        .iter()
-        .any(|sig| verify_data_signature(key, sig, text.as_bytes(), &mut policy_budget))
-        .then_some(text)
+    let mut primary_cache = crate::internal::PrimaryVerificationCache::default();
+    let mut revocations = vec![None; key.public_subkeys.len()];
+    for sig in msg.signatures() {
+        if verify_data_signature(
+            key,
+            sig,
+            text.as_bytes(),
+            &mut policy_budget,
+            &mut primary_cache,
+            &mut revocations,
+        )? {
+            return Ok(Some(text));
+        }
+    }
+    Ok(None)
 }
 
 /// Extract content from a cleartext signed message after verification.
@@ -269,7 +312,7 @@ fn extract_cleartext(
         Err(_) => return Ok(None),
     };
 
-    let text = verified_cleartext(public_key, &msg).ok_or(Error::VerificationFailed)?;
+    let text = verified_cleartext(public_key, &msg)?.ok_or(Error::VerificationFailed)?;
     Ok(Some(normalize_line_endings(&text)))
 }
 
@@ -323,11 +366,14 @@ fn verify_inline_message(key: &SignedPublicKey, message: &Message<'_>) -> Result
         return Ok(false);
     }
     let mut policy_budget = crate::internal::PolicyVerifyBudget::default();
+    let mut primary_cache = crate::internal::PrimaryVerificationCache::default();
+    let mut revocations = vec![None; key.public_subkeys.len()];
     for index in 0..n {
         let Some(sig) = reader.signature(index)? else {
             continue;
         };
-        let Some(scope) = verification_scope(key, sig) else {
+        let Some(scope) = verification_scope(key, sig, &mut policy_budget, &mut primary_cache)?
+        else {
             continue;
         };
         if scope == VerificationScope::PrimaryAndSubkeys
@@ -338,9 +384,11 @@ fn verify_inline_message(key: &SignedPublicKey, message: &Message<'_>) -> Result
         {
             return Ok(true);
         }
-        if key.public_subkeys.iter().any(|subkey| {
-            !is_subkey_revoked(&key.primary_key, subkey)
-                && policy_budget.take_data_attempt()
+        for (subkey_index, subkey) in key.public_subkeys.iter().enumerate() {
+            if cached_subkey_revocation(key, subkey_index, &mut revocations, &mut policy_budget)? {
+                continue;
+            }
+            if policy_budget.take_data_attempt()
                 && message.verify_nested_explicit(index, &subkey.key).is_ok()
                 && can_subkey_sign_at_budgeted(
                     &key.primary_key,
@@ -348,8 +396,9 @@ fn verify_inline_message(key: &SignedPublicKey, message: &Message<'_>) -> Result
                     sig.created(),
                     &mut policy_budget,
                 )
-        }) {
-            return Ok(true);
+            {
+                return Ok(true);
+            }
         }
     }
     Ok(false)
