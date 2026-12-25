@@ -10,10 +10,7 @@
 //! worker thread when integrating with async applications.
 
 use crate::error::{Error, Result};
-use crate::internal::{
-    extract_uid_email, get_key_expiration, is_live_uid_certification, is_primary_key_revoked,
-    validate_direct_signature, verified_user_id_revocation,
-};
+use crate::internal::{extract_uid_email, is_live_uid_certification, verified_user_id_revocation};
 #[cfg(feature = "network")]
 use crate::internal::{fingerprint_to_hex, keyid_to_hex, most_recent_verified_binding_sig};
 use pgp::composed::{Deserializable, SignedPublicKey};
@@ -80,10 +77,7 @@ fn directory_email_key(bodies: impl IntoIterator<Item = Vec<u8>>, email: &str) -
 /// another User ID's self-certification can determine the primary expiry.
 fn matches_email(key: &SignedPublicKey, email: &str) -> bool {
     let primary = &key.primary_key;
-    if is_primary_key_revoked(key)
-        || validate_direct_signature(primary, &key.details).is_err()
-        || get_key_expiration(key).is_some_and(|end| end <= std::time::SystemTime::now())
-    {
+    if crate::internal::validate_live_public_primary(key).is_err() {
         return false;
     }
     // A revocation may be attached to a separate copy of the same UID.

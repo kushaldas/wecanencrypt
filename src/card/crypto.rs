@@ -1844,6 +1844,17 @@ fn get_card_signing_key<'a>(
     ident: Option<&'a str>,
     usage: SigningKeyUsage,
 ) -> Result<CardSigningKey<'a>> {
+    let mut backsig_budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
+    get_card_signing_key_budgeted(public_key, pin, ident, usage, &mut backsig_budget)
+}
+
+fn get_card_signing_key_budgeted<'a>(
+    public_key: &'a SignedPublicKey,
+    pin: &'a [u8],
+    ident: Option<&'a str>,
+    usage: SigningKeyUsage,
+    backsig_budget: &mut usize,
+) -> Result<CardSigningKey<'a>> {
     validate_primary_key_signing_usage(public_key, usage)?;
 
     let card_fp = get_card_signing_fingerprint(ident)?;
@@ -1869,7 +1880,6 @@ fn get_card_signing_key<'a>(
     }
 
     // Try each subkey.
-    let mut backsig_budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
     for subkey in &public_key.public_subkeys {
         let key = &subkey.key;
         let subkey_fp = hex::encode(key.fingerprint().as_bytes());
@@ -1884,7 +1894,7 @@ fn get_card_signing_key<'a>(
             &public_key.primary_key,
             subkey,
             allow_expired,
-            &mut backsig_budget,
+            backsig_budget,
         ) else {
             continue;
         };
@@ -1966,11 +1976,17 @@ pub fn sign_and_encrypt_to_multiple_on_card(
         return Err(Error::InvalidInput("No recipients specified".to_string()));
     }
     let public_key = parse_public_key(signer_public_key)?;
-    let card_signing_key =
-        get_card_signing_key(&public_key, pin, ident, SigningKeyUsage::DataSignature)?;
+    let mut backsig_budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
+    let card_signing_key = get_card_signing_key_budgeted(
+        &public_key,
+        pin,
+        ident,
+        SigningKeyUsage::DataSignature,
+        &mut backsig_budget,
+    )?;
 
     let (encryption_keys, recipients_version) =
-        crate::encrypt::collect_encryption_keys(recipient_keys)?;
+        crate::encrypt::collect_encryption_keys_budgeted(recipient_keys, &mut backsig_budget)?;
 
     let mut rng = rng();
     // CardSigningKey ignores the password (PIN flows through self.pin), but
@@ -2084,15 +2100,22 @@ pub fn sign_and_encrypt_to_multiple_on_card_with_hidden(
     // never depend on a card being plugged in. Running
     // `get_card_signing_key` first would surface a card-comm or
     // fingerprint error instead, hiding the real problem.
+    let mut backsig_budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
     let (visible_subkeys, hidden_subkeys, recipients_version) =
-        crate::encrypt::collect_visible_and_hidden_keys(
+        crate::encrypt::collect_visible_and_hidden_keys_budgeted(
             visible_recipient_keys,
             hidden_recipient_keys,
+            &mut backsig_budget,
         )?;
 
     let public_key = parse_public_key(signer_public_key)?;
-    let card_signing_key =
-        get_card_signing_key(&public_key, pin, ident, SigningKeyUsage::DataSignature)?;
+    let card_signing_key = get_card_signing_key_budgeted(
+        &public_key,
+        pin,
+        ident,
+        SigningKeyUsage::DataSignature,
+        &mut backsig_budget,
+    )?;
 
     let mut rng = rng();
     let empty_pwd: Password = "".into();

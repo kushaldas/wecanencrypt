@@ -54,15 +54,23 @@ pub(crate) fn select_hash_for_params(params: &PublicParams) -> HashAlgorithm {
 /// When multiple signing subkeys are valid, the most recently created one is
 /// preferred (e.g. after key rotation the newest subkey should be used).
 pub(crate) fn find_signing_subkey(secret_key: &SignedSecretKey) -> Option<&SignedSecretSubKey> {
-    let mut best: Option<&SignedSecretSubKey> = None;
     let mut backsig_budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
+    find_signing_subkey_budgeted(secret_key, &mut backsig_budget)
+}
+
+/// Select a signing subkey while sharing the caller's back-signature budget.
+pub(crate) fn find_signing_subkey_budgeted<'a>(
+    secret_key: &'a SignedSecretKey,
+    backsig_budget: &mut usize,
+) -> Option<&'a SignedSecretSubKey> {
+    let mut best: Option<&SignedSecretSubKey> = None;
 
     for subkey in &secret_key.secret_subkeys {
         let Some(binding) = verified_usable_secret_subkey_binding_budgeted(
             secret_key.primary_key.public_key(),
             subkey,
             false,
-            &mut backsig_budget,
+            backsig_budget,
         ) else {
             continue;
         };

@@ -20,14 +20,119 @@ use pgp::types::{KeyDetails, Password, Timestamp};
 use rand::rng;
 
 use wecanencrypt::{
-    create_key, create_key_v6, decrypt_and_verify, get_available_signing_subkeys,
-    get_signing_pubkey, has_available_signing_subkey, parse_key_bytes,
-    sign_and_encrypt_to_multiple, sign_bytes, sign_bytes_cleartext, sign_bytes_detached,
-    update_subkeys_expiry, verify_and_extract_bytes, verify_bytes, verify_bytes_detached,
-    CipherSuite, DecryptVerifySignature, KeyType, SubkeyFlags,
+    create_key, create_key_v6, decrypt_and_verify, encrypt_bytes, encrypt_bytes_to_multiple,
+    encrypt_bytes_to_multiple_with_hidden, get_available_signing_subkeys, get_signing_pubkey,
+    has_available_signing_subkey, parse_key_bytes, sign_and_encrypt_to_multiple,
+    sign_and_encrypt_to_multiple_with_hidden, sign_bytes, sign_bytes_cleartext,
+    sign_bytes_detached, update_subkeys_expiry, verify_and_extract_bytes, verify_bytes,
+    verify_bytes_detached, CipherSuite, DecryptVerifySignature, Error, KeyType, SubkeyFlags,
 };
 
 const PW: &str = "";
+
+#[test]
+fn encryption_backsig_budget_is_shared_across_recipients_and_signer() {
+    let signer = create_key(
+        PW,
+        &["Signer <signer@example.org>"],
+        CipherSuite::Cv25519,
+        None,
+        None,
+        None,
+        SubkeyFlags::signing_only(),
+        false,
+        true,
+    )
+    .unwrap();
+    let signer_secret = parse_secret(&signer.secret_key);
+    let signer_subkey = find_signing_subkey(&signer_secret);
+
+    for mut recipient in [
+        parse_secret(
+            &create_key(
+                PW,
+                &["Recipient <recipient@example.org>"],
+                CipherSuite::Rsa2k,
+                None,
+                None,
+                None,
+                SubkeyFlags::encryption_only(),
+                false,
+                true,
+            )
+            .unwrap()
+            .secret_key,
+        ),
+        parse_secret(
+            &create_key_v6(
+                PW,
+                &["Recipient V6 <recipient-v6@example.org>"],
+                CipherSuite::Rsa2k,
+                None,
+                None,
+                None,
+                SubkeyFlags::encryption_only(),
+                false,
+                false,
+            )
+            .unwrap()
+            .secret_key,
+        ),
+    ] {
+        let now = Timestamp::now().as_secs();
+        let encryption_subkey = &recipient.secret_subkeys[0].key;
+        let valid =
+            make_primary_key_binding(encryption_subkey, recipient.primary_key.public_key(), now);
+        let bogus =
+            make_primary_key_binding(&signer_subkey.key, recipient.primary_key.public_key(), now);
+        let mut flags = KeyFlags::default();
+        flags.set_sign(true);
+        flags.set_encrypt_comms(true);
+        let binding = sign_subkey_binding_custom(
+            &recipient.primary_key,
+            encryption_subkey.public_key(),
+            now,
+            flags,
+            std::iter::repeat_n(bogus, 31)
+                .chain(std::iter::once(valid))
+                .collect(),
+            vec![],
+        );
+        recipient.secret_subkeys[0].signatures = vec![binding];
+        let public = recipient.to_public_key().to_bytes().unwrap();
+
+        assert!(encrypt_bytes(&public, b"one recipient", false).is_ok());
+        assert!(matches!(
+            encrypt_bytes_to_multiple(&[&public, &public], b"two recipients", false),
+            Err(Error::NoEncryptionSubkey)
+        ));
+        assert!(matches!(
+            encrypt_bytes_to_multiple_with_hidden(&[&public], &[&public], b"two lists", false),
+            Err(Error::NoEncryptionSubkey)
+        ));
+        assert!(matches!(
+            sign_and_encrypt_to_multiple(
+                &signer.secret_key,
+                PW,
+                &[&public],
+                b"signed message",
+                false,
+            ),
+            Err(Error::NoSigningSubkey)
+        ));
+        assert!(matches!(
+            sign_and_encrypt_to_multiple_with_hidden(
+                &signer.secret_key,
+                PW,
+                &[],
+                &[&public],
+                b"signed hidden message",
+                false,
+            ),
+            Err(Error::NoSigningSubkey)
+        ));
+    }
+}
 
 fn parse_secret(bytes: &[u8]) -> SignedSecretKey {
     SignedSecretKey::from_bytes(bytes).expect("parse secret key")

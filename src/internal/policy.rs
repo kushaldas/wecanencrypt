@@ -696,22 +696,6 @@ pub(crate) fn authoritative_direct_signature<'a>(
     })
 }
 
-/// A V6 certificate requires a valid direct-key self-signature, even when
-/// the operation uses a subkey. V4 certificates can rely on UID bindings.
-pub(crate) fn validate_direct_signature(
-    primary: &pgp::packet::PublicKey,
-    details: &pgp::composed::SignedKeyDetails,
-) -> Result<()> {
-    if primary.version() == KeyVersion::V6
-        && verified_direct_signature(primary, details, Timestamp::now()).is_none()
-    {
-        return Err(Error::InvalidInput(
-            "V6 certificate lacks a valid direct-key self-signature".into(),
-        ));
-    }
-    Ok(())
-}
-
 /// Decryption of previously received ciphertexts must keep working after a
 /// V6 direct-key self-signature expires, while still rejecting V6 certificates
 /// that have no cryptographically verified direct-key self-signature at all.
@@ -729,30 +713,26 @@ pub(crate) fn validate_direct_signature_for_decryption(
     Ok(())
 }
 
-/// Require a live primary certificate before exposing keys for new SSH or
-/// encryption operations. Historical decryption uses the separate policy.
+/// Require a live primary certificate before exposing keys for new SSH,
+/// encryption, network discovery, or card upload operations. A missing live
+/// self-signature is not the same as a live signature with no key expiration.
+/// Historical decryption uses the separate policy.
 pub(crate) fn validate_live_public_primary(key: &SignedPublicKey) -> Result<()> {
     if is_primary_key_revoked(key) {
         return Err(Error::KeyRevoked);
     }
-    validate_direct_signature(&key.primary_key, &key.details)?;
-    if get_key_expiration(key).is_some_and(|expiry| expiry < SystemTime::now()) {
-        return Err(Error::KeyExpired);
-    }
-    Ok(())
+    validate_data_signing_at(&key.primary_key, &key.details, SystemTime::now())
 }
 
 pub(crate) fn validate_live_secret_primary(key: &SignedSecretKey) -> Result<()> {
     if is_primary_secret_key_revoked(key) {
         return Err(Error::KeyRevoked);
     }
-    validate_direct_signature(key.primary_key.public_key(), &key.details)?;
-    if primary_expiration_from_details(key.primary_key.public_key(), &key.details)
-        .is_some_and(|expiry| expiry < SystemTime::now())
-    {
-        return Err(Error::KeyExpired);
-    }
-    Ok(())
+    validate_data_signing_at(
+        key.primary_key.public_key(),
+        &key.details,
+        SystemTime::now(),
+    )
 }
 
 fn can_details_sign_at(
@@ -1006,7 +986,9 @@ fn primary_expiration_from_details_at(
 
 /// Compute primary-key expiration from key details and creation time.
 ///
-/// This is the single source of truth for primary-key expiry calculation.
+/// This is the single source of truth for primary-key expiry metadata.
+/// Callers authorizing new operations must also require a live self-signature
+/// through [`validate_live_public_primary`] or [`validate_live_secret_primary`].
 /// Both `SignedPublicKey` and `SignedSecretKey` share `details: SignedKeyDetails`,
 /// so callers can pass `&key.details` regardless of key type.
 ///

@@ -39,6 +39,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   key liveness for SSH, encryption, and card upload; validate primary card slot
   algorithms; preserve historical card decryption after subkey revocation; and
   use V6 signature packets for V6 card signing keys.
+- Reject V4 certificates with no live primary self-signature on new encryption,
+  SSH, network discovery, and card upload operations. Share one back-signature
+  verification budget across every recipient and signer in software and card
+  sign-and-encrypt operations, including visible and hidden recipient lists.
 - Derive the primary User ID flag from the latest live verified self-certification.
 
 ### Changed

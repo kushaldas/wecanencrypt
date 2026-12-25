@@ -1327,6 +1327,68 @@ mod tests {
     }
 
     #[test]
+    fn card_upload_rejects_v4_primary_with_only_expired_self_certification() {
+        use pgp::packet::{SignatureConfig, SignatureType, Subpacket, SubpacketData};
+        use pgp::types::{ExpirationDuration, KeyDetails, Tag, Timestamp};
+
+        let created = jiff::Timestamp::now()
+            .checked_sub(jiff::Span::new().hours(2))
+            .unwrap();
+        let generated = crate::create_key(
+            "",
+            &["Card Expired <card-expired@example.org>"],
+            crate::CipherSuite::Cv25519,
+            Some(created),
+            None,
+            None,
+            crate::SubkeyFlags::all(),
+            false,
+            true,
+        )
+        .unwrap();
+        let mut secret = parse_secret_key(&generated.secret_key).unwrap();
+        let mut config = SignatureConfig::from_key(
+            &mut rand::rng(),
+            &secret.primary_key,
+            SignatureType::CertPositive,
+        )
+        .unwrap();
+        config.hashed_subpackets = vec![
+            Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::from_secs(
+                created.as_second() as u32 + 60,
+            )))
+            .unwrap(),
+            Subpacket::regular(SubpacketData::IssuerFingerprint(
+                secret.primary_key.fingerprint(),
+            ))
+            .unwrap(),
+            Subpacket::regular(SubpacketData::SignatureExpirationTime(
+                ExpirationDuration::from_secs(std::num::NonZeroU32::new(60).unwrap()),
+            ))
+            .unwrap(),
+        ];
+        let cert = config
+            .sign_certification(
+                &secret.primary_key,
+                secret.primary_key.public_key(),
+                &Password::empty(),
+                Tag::UserId,
+                &secret.details.users[0].id,
+            )
+            .unwrap();
+        secret.details.users[0].signatures = vec![cert];
+
+        assert!(matches!(
+            find_key_for_slot(&secret, &Password::empty(), CardKeySlot::Signing),
+            Err(Error::InvalidInput(_))
+        ));
+        assert!(matches!(
+            extract_primary_key_info_for_slot(&secret, &Password::empty(), CardKeySlot::Signing),
+            Err(Error::InvalidInput(_))
+        ));
+    }
+
+    #[test]
     fn authentication_fallback_uses_one_backsig_budget() {
         use pgp::packet::{KeyFlags, SignatureConfig, SignatureType, Subpacket, SubpacketData};
         use pgp::types::{KeyDetails, Timestamp};
