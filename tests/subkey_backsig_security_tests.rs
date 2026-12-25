@@ -21,11 +21,13 @@ use rand::rng;
 
 use wecanencrypt::{
     create_key, create_key_v6, decrypt_and_verify, encrypt_bytes, encrypt_bytes_to_multiple,
-    encrypt_bytes_to_multiple_with_hidden, get_available_signing_subkeys, get_signing_pubkey,
-    has_available_signing_subkey, parse_key_bytes, sign_and_encrypt_to_multiple,
+    encrypt_bytes_to_multiple_with_hidden, get_available_authentication_subkeys,
+    get_available_encryption_subkeys, get_available_signing_subkeys, get_signing_pubkey,
+    get_ssh_pubkey, has_available_signing_subkey, parse_key_bytes, sign_and_encrypt_to_multiple,
     sign_and_encrypt_to_multiple_with_hidden, sign_bytes, sign_bytes_cleartext,
-    sign_bytes_detached, update_subkeys_expiry, verify_and_extract_bytes, verify_bytes,
-    verify_bytes_detached, CipherSuite, DecryptVerifySignature, Error, KeyType, SubkeyFlags,
+    sign_bytes_detached, ssh_sign_raw, update_subkeys_expiry, verify_and_extract_bytes,
+    verify_bytes, verify_bytes_detached, CipherSuite, DecryptVerifySignature, Error, KeyType,
+    SshHashAlgorithm, SubkeyFlags,
 };
 
 const PW: &str = "";
@@ -131,6 +133,119 @@ fn encryption_backsig_budget_is_shared_across_recipients_and_signer() {
             ),
             Err(Error::NoSigningSubkey)
         ));
+    }
+}
+
+#[test]
+fn signing_only_rsa_subkey_does_not_spend_encryption_or_authentication_budget() {
+    for mut key in [
+        parse_secret(
+            &create_key(
+                PW,
+                &["RSA V4 <rsa-v4@example.org>"],
+                CipherSuite::Rsa2k,
+                None,
+                None,
+                None,
+                SubkeyFlags::all(),
+                false,
+                true,
+            )
+            .unwrap()
+            .secret_key,
+        ),
+        parse_secret(
+            &create_key_v6(
+                PW,
+                &["RSA V6 <rsa-v6@example.org>"],
+                CipherSuite::Rsa2k,
+                None,
+                None,
+                None,
+                SubkeyFlags::all(),
+                false,
+                false,
+            )
+            .unwrap()
+            .secret_key,
+        ),
+    ] {
+        let mut signing = key
+            .secret_subkeys
+            .iter()
+            .find(|sub| sub.signatures[0].key_flags().sign())
+            .unwrap()
+            .clone();
+        let mut encryption = key
+            .secret_subkeys
+            .iter()
+            .find(|sub| sub.signatures[0].key_flags().encrypt_comms())
+            .unwrap()
+            .clone();
+        let mut authentication = key
+            .secret_subkeys
+            .iter()
+            .find(|sub| sub.signatures[0].key_flags().authentication())
+            .unwrap()
+            .clone();
+        let now = Timestamp::now().as_secs();
+        let encryption_backsig =
+            make_primary_key_binding(&encryption.key, key.primary_key.public_key(), now);
+        let authentication_backsig =
+            make_primary_key_binding(&authentication.key, key.primary_key.public_key(), now);
+
+        let mut signing_flags = KeyFlags::default();
+        signing_flags.set_sign(true);
+        signing.signatures = vec![sign_subkey_binding_custom(
+            &key.primary_key,
+            signing.key.public_key(),
+            now,
+            signing_flags,
+            std::iter::repeat_n(encryption_backsig.clone(), 32).collect(),
+            vec![],
+        )];
+
+        let mut encryption_flags = KeyFlags::default();
+        encryption_flags.set_sign(true);
+        encryption_flags.set_encrypt_comms(true);
+        encryption.signatures = vec![sign_subkey_binding_custom(
+            &key.primary_key,
+            encryption.key.public_key(),
+            now,
+            encryption_flags,
+            vec![encryption_backsig],
+            vec![],
+        )];
+
+        let mut authentication_flags = KeyFlags::default();
+        authentication_flags.set_sign(true);
+        authentication_flags.set_authentication(true);
+        authentication.signatures = vec![sign_subkey_binding_custom(
+            &key.primary_key,
+            authentication.key.public_key(),
+            now,
+            authentication_flags,
+            vec![authentication_backsig],
+            vec![],
+        )];
+
+        let encryption_fp = hex::encode_upper(encryption.key.fingerprint().as_bytes());
+        let authentication_fp = hex::encode_upper(authentication.key.fingerprint().as_bytes());
+        key.secret_subkeys = vec![signing, encryption, authentication];
+        let public = key.to_public_key().to_bytes().unwrap();
+        let secret = key.to_bytes().unwrap();
+
+        assert!(encrypt_bytes(&public, b"eligible dual-use subkey", false).is_ok());
+        assert!(get_available_encryption_subkeys(&public)
+            .unwrap()
+            .iter()
+            .any(|sub| sub.fingerprint == encryption_fp));
+        assert!(get_available_authentication_subkeys(&public)
+            .unwrap()
+            .iter()
+            .any(|sub| sub.fingerprint == authentication_fp));
+        assert!(get_ssh_pubkey(&public, None).is_ok());
+        assert!(ssh_sign_raw(&secret, b"ssh challenge", PW, SshHashAlgorithm::Sha256).is_ok());
     }
 }
 

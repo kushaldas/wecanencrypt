@@ -18,8 +18,8 @@ use crate::internal::{
     is_live_uid_certification, is_subkey_revoked, keyid_to_hex,
     most_recent_verified_binding_sig_with_backsig_budgeted, parse_key,
     subkey_binding_expiration_time, system_time_to_datetime, verified_primary_revocation,
-    verified_usable_subkey_binding_budgeted, verified_user_id_revocation,
-    MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS,
+    verified_usable_subkey_binding_budgeted, verified_usable_subkey_binding_matching_budgeted,
+    verified_user_id_revocation, MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS,
 };
 use crate::types::{
     AvailableSubkey, KeyCipherDetails, KeyInfo, KeyType, SubkeyInfo, UIDCertification, UserIDInfo,
@@ -438,24 +438,17 @@ where
     let mut backsig_budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
 
     for subkey in &public_key.public_subkeys {
-        // Verify the binding once (including the signing back-signature when
-        // required). It is then reused for validity, key flags, and expiration
-        // instead of repeating the public-key operation.
-        let Some(binding) = verified_usable_subkey_binding_budgeted(
+        // Check the requested flags on the latest verified binding before
+        // spending the shared back-signature budget on unrelated subkeys.
+        let Some(binding) = verified_usable_subkey_binding_matching_budgeted(
             &public_key.primary_key,
             subkey,
             false,
             &mut backsig_budget,
+            |binding| predicate(&binding.key_flags()),
         ) else {
             continue;
         };
-
-        let flags = binding.key_flags();
-        let matches_predicate = predicate(&flags);
-
-        if !matches_predicate {
-            continue;
-        }
 
         let key_type = determine_key_type(Some(binding));
 

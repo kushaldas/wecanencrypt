@@ -151,6 +151,12 @@ All incoming components and signatures in `merge_public_key` and
     exhaustion, and enforcing a shared per-lookup verification budget on
     untrusted VKS keyserver responses). Each `SubkeyRevocation` (0x28) must
     satisfy `verify_subkey_binding`.
+  - At operation time, candidate selection checks the latest verified
+    binding's required key flags before spending the embedded back-signature
+    budget. RSA signing-only subkeys can pass an algorithm-level encryption
+    check, but they must not consume the budget ahead of an eligible
+    encryption or authentication subkey. This applies to software encryption,
+    SSH authentication, key availability queries, and card upload selection.
   - A *new* public or secret subkey is admitted only if at least one verified
     `SubkeyBinding` survives filtering (a revocation-only subkey is not
     admitted as new). A single forged extra signature alongside a valid

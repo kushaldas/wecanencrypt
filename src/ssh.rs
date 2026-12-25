@@ -13,7 +13,8 @@ use zeroize::Zeroizing;
 use crate::error::{Error, Result};
 use crate::internal::{
     can_primary_sign, parse_public_key, parse_secret_key, subkey_binding_can_authenticate,
-    verified_usable_secret_subkey_binding_budgeted, verified_usable_subkey_binding_budgeted,
+    verified_usable_secret_subkey_binding_matching_budgeted,
+    verified_usable_subkey_binding_budgeted, verified_usable_subkey_binding_matching_budgeted,
     MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS,
 };
 use crate::types::{RsaPublicKey, SigningPublicKey};
@@ -42,15 +43,14 @@ pub fn get_ssh_pubkey(key_data: &[u8], comment: Option<&str>) -> Result<String> 
     // Find an authentication-capable subkey
     let mut backsig_budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
     let auth_subkey = public_key.public_subkeys.iter().find(|sk| {
-        let Some(binding) = verified_usable_subkey_binding_budgeted(
+        verified_usable_subkey_binding_matching_budgeted(
             &public_key.primary_key,
             sk,
             false,
             &mut backsig_budget,
-        ) else {
-            return false;
-        };
-        subkey_binding_can_authenticate(binding)
+            subkey_binding_can_authenticate,
+        )
+        .is_some()
     });
 
     let params = match auth_subkey {
@@ -468,17 +468,15 @@ pub fn ssh_sign_raw(
     // Find the authentication subkey
     let mut backsig_budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
     for subkey in &secret_key.secret_subkeys {
-        let Some(binding) = verified_usable_secret_subkey_binding_budgeted(
+        let Some(_binding) = verified_usable_secret_subkey_binding_matching_budgeted(
             secret_key.primary_key.public_key(),
             subkey,
             false,
             &mut backsig_budget,
+            subkey_binding_can_authenticate,
         ) else {
             continue;
         };
-        if !subkey_binding_can_authenticate(binding) {
-            continue;
-        }
 
         // Unlock the subkey and perform raw signing
         let result = subkey.key.unlock(&pw, |pub_params, secret_params| {

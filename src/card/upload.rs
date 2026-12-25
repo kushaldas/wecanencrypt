@@ -34,7 +34,8 @@ use zeroize::Zeroizing;
 use crate::error::{Error, Result};
 use crate::internal::{
     subkey_binding_can_authenticate, subkey_binding_can_encrypt, subkey_binding_can_sign,
-    verified_usable_secret_subkey_binding_budgeted, MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS,
+    verified_usable_secret_subkey_binding_budgeted,
+    verified_usable_secret_subkey_binding_matching_budgeted, MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS,
 };
 use pgp::composed::SignedSecretKey;
 use pgp::types::{KeyDetails, Password, PlainSecretParams, PublicParams};
@@ -641,17 +642,15 @@ fn find_encryption_key(secret_key: &SignedSecretKey, password: &Password) -> Res
         if !is_encryption_algorithm(pub_params) {
             continue;
         }
-        let Some(binding) = verified_usable_secret_subkey_binding_budgeted(
+        let Some(_binding) = verified_usable_secret_subkey_binding_matching_budgeted(
             secret_key.primary_key.public_key(),
             subkey,
             false,
             &mut backsig_budget,
+            subkey_binding_can_encrypt,
         ) else {
             continue;
         };
-        if !subkey_binding_can_encrypt(binding) {
-            continue;
-        }
 
         let timestamp = subkey.key.created_at().as_secs();
         let fingerprint = subkey.key.fingerprint().as_bytes().to_vec();
@@ -1099,6 +1098,108 @@ mod tests {
             matches!(err, Error::Crypto(ref msg) if msg.contains("No encryption-capable key found")),
             "expired encryption subkey must not be selected for upload: {err:?}"
         );
+    }
+
+    #[test]
+    fn signing_only_rsa_does_not_exhaust_decryption_upload_budget() {
+        use pgp::packet::{KeyFlags, SignatureConfig, SignatureType, Subpacket, SubpacketData};
+        use pgp::types::{KeyDetails, Timestamp};
+
+        let generated = crate::create_key(
+            "",
+            &["Card RSA <card-rsa@example.org>"],
+            crate::CipherSuite::Rsa2k,
+            None,
+            None,
+            None,
+            crate::SubkeyFlags::all(),
+            false,
+            true,
+        )
+        .unwrap();
+        let mut secret = parse_secret_key(&generated.secret_key).unwrap();
+        let mut signing = secret
+            .secret_subkeys
+            .iter()
+            .find(|sub| sub.signatures[0].key_flags().sign())
+            .unwrap()
+            .clone();
+        let mut encryption = secret
+            .secret_subkeys
+            .iter()
+            .find(|sub| sub.signatures[0].key_flags().encrypt_comms())
+            .unwrap()
+            .clone();
+
+        let mut backsig_cfg =
+            SignatureConfig::from_key(&mut rand::rng(), &encryption.key, SignatureType::KeyBinding)
+                .unwrap();
+        backsig_cfg.hashed_subpackets = vec![
+            Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap(),
+            Subpacket::regular(SubpacketData::IssuerFingerprint(
+                encryption.key.fingerprint(),
+            ))
+            .unwrap(),
+        ];
+        let backsig = backsig_cfg
+            .sign_primary_key_binding(
+                &encryption.key,
+                encryption.key.public_key(),
+                &Password::empty(),
+                secret.primary_key.public_key(),
+            )
+            .unwrap();
+
+        let bind = |subkey: &pgp::packet::PublicSubkey, flags: KeyFlags, backsigs: Vec<_>| {
+            let mut cfg = SignatureConfig::from_key(
+                &mut rand::rng(),
+                &secret.primary_key,
+                SignatureType::SubkeyBinding,
+            )
+            .unwrap();
+            cfg.hashed_subpackets = vec![
+                Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap(),
+                Subpacket::regular(SubpacketData::IssuerFingerprint(
+                    secret.primary_key.fingerprint(),
+                ))
+                .unwrap(),
+                Subpacket::regular(SubpacketData::KeyFlags(flags)).unwrap(),
+            ];
+            for backsig in backsigs {
+                cfg.hashed_subpackets.push(
+                    Subpacket::regular(SubpacketData::EmbeddedSignature(Box::new(backsig)))
+                        .unwrap(),
+                );
+            }
+            cfg.sign_subkey_binding(
+                &secret.primary_key,
+                secret.primary_key.public_key(),
+                &Password::empty(),
+                subkey,
+            )
+            .unwrap()
+        };
+
+        let mut signing_flags = KeyFlags::default();
+        signing_flags.set_sign(true);
+        signing.signatures = vec![bind(
+            signing.key.public_key(),
+            signing_flags,
+            std::iter::repeat_n(backsig.clone(), 32).collect(),
+        )];
+        let mut encryption_flags = KeyFlags::default();
+        encryption_flags.set_sign(true);
+        encryption_flags.set_encrypt_comms(true);
+        encryption.signatures = vec![bind(
+            encryption.key.public_key(),
+            encryption_flags,
+            vec![backsig],
+        )];
+        let expected = encryption.key.fingerprint().as_bytes().to_vec();
+        secret.secret_subkeys = vec![signing, encryption];
+
+        let selected = find_encryption_key(&secret, &Password::empty()).unwrap();
+        assert_eq!(selected.fingerprint, expected);
     }
 
     #[test]

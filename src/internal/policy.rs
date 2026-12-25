@@ -473,7 +473,30 @@ pub(crate) fn verified_usable_subkey_binding_budgeted<'a>(
     allow_expired: bool,
     remaining_attempts: &mut usize,
 ) -> Option<&'a Signature> {
+    verified_usable_subkey_binding_matching_budgeted(
+        primary,
+        subkey,
+        allow_expired,
+        remaining_attempts,
+        |_| true,
+    )
+}
+
+/// Filter the latest cryptographically verified binding before spending the
+/// embedded back-signature budget. In particular, a signing-only RSA subkey
+/// must not exhaust the budget ahead of an encryption-capable subkey.
+pub(crate) fn verified_usable_subkey_binding_matching_budgeted<'a>(
+    primary: &pgp::packet::PublicKey,
+    subkey: &'a SignedPublicSubKey,
+    allow_expired: bool,
+    remaining_attempts: &mut usize,
+    matches_usage: impl FnOnce(&Signature) -> bool,
+) -> Option<&'a Signature> {
     let binding = most_recent_verified_binding_sig(primary, subkey)?;
+
+    if !matches_usage(binding) {
+        return None;
+    }
 
     if is_subkey_revoked(primary, subkey) {
         return None;
@@ -501,7 +524,28 @@ pub(crate) fn verified_usable_secret_subkey_binding_budgeted<'a>(
     allow_expired: bool,
     remaining_attempts: &mut usize,
 ) -> Option<&'a Signature> {
+    verified_usable_secret_subkey_binding_matching_budgeted(
+        primary,
+        subkey,
+        allow_expired,
+        remaining_attempts,
+        |_| true,
+    )
+}
+
+/// Secret-key counterpart of the filtered public binding check.
+pub(crate) fn verified_usable_secret_subkey_binding_matching_budgeted<'a>(
+    primary: &pgp::packet::PublicKey,
+    subkey: &'a SignedSecretSubKey,
+    allow_expired: bool,
+    remaining_attempts: &mut usize,
+    matches_usage: impl FnOnce(&Signature) -> bool,
+) -> Option<&'a Signature> {
     let binding = most_recent_verified_secret_binding_sig(primary, subkey)?;
+
+    if !matches_usage(binding) {
+        return None;
+    }
 
     if is_secret_subkey_revoked(primary, subkey) {
         return None;

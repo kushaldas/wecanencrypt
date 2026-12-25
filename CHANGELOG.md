@@ -43,6 +43,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   SSH, network discovery, and card upload operations. Share one back-signature
   verification budget across every recipient and signer in software and card
   sign-and-encrypt operations, including visible and hidden recipient lists.
+- Check the latest verified subkey binding's required key flags before spending
+  the shared back-signature budget, so signing-only RSA subkeys cannot block
+  encryption, authentication, or card decryption-slot selection.
 - Derive the primary User ID flag from the latest live verified self-certification.
 
 ### Changed

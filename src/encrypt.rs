@@ -24,8 +24,8 @@ use rand::rng;
 use crate::error::{Error, Result};
 use crate::internal::{
     can_secret_primary_sign, parse_public_key, parse_secret_key, subkey_binding_can_encrypt,
-    validate_secret_signing_usage, verified_usable_subkey_binding_budgeted, SigningKeyUsage,
-    MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS,
+    validate_secret_signing_usage, verified_usable_subkey_binding_matching_budgeted,
+    SigningKeyUsage, MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS,
 };
 use crate::sign::{find_signing_subkey_budgeted, select_hash_for_params};
 
@@ -1087,19 +1087,17 @@ fn find_valid_encryption_subkeys(
             continue;
         }
 
-        // Verify the binding once, then use it for both validity and key flags.
-        let Some(binding) = verified_usable_subkey_binding_budgeted(
+        // Check the latest verified binding's encryption flags before spending
+        // the shared back-signature budget on a signing-only RSA subkey.
+        let Some(_binding) = verified_usable_subkey_binding_matching_budgeted(
             &key.primary_key,
             subkey,
             false,
             backsig_budget,
+            subkey_binding_can_encrypt,
         ) else {
             continue;
         };
-
-        if !subkey_binding_can_encrypt(binding) {
-            continue;
-        }
 
         valid_keys.push(subkey.clone());
     }
