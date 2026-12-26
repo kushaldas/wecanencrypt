@@ -404,23 +404,48 @@ pub(crate) fn check_message_signature_count(count: usize) -> Result<()> {
 }
 
 fn check_message_packet_metadata_reader(reader: impl std::io::BufRead) -> Result<()> {
+    use std::io::Read as _;
+
     let mut packets = pgp::packet::PacketParser::new(reader);
     let mut signatures = 0usize;
     let mut total_packets = 0usize;
+    let mut skipped_bytes_remaining = MAX_DECOMPRESSED_MESSAGE_BYTES;
     while let Some(packet) = packets.next_ref() {
-        let packet = packet.map_err(|e| Error::Parse(e.to_string()))?;
+        let mut packet = packet.map_err(|e| Error::Parse(e.to_string()))?;
         total_packets += 1;
         if total_packets > MAX_MESSAGE_PACKETS {
             return Err(Error::InvalidInput(format!(
                 "OpenPGP message exceeds maximum packet count ({MAX_MESSAGE_PACKETS})"
             )));
         }
+        let tag = packet.packet_header().tag();
         if matches!(
-            packet.packet_header().tag(),
+            tag,
             pgp::types::Tag::Signature | pgp::types::Tag::OnePassSignature
         ) {
             signatures += 1;
             check_message_signature_count(signatures)?;
+        }
+        // rPGP's signed-message reader parses skipped packets before the
+        // closing signatures. Bound their bodies before it can allocate them.
+        if matches!(
+            tag,
+            pgp::types::Tag::Padding
+                | pgp::types::Tag::Marker
+                | pgp::types::Tag::UnassignedNonCritical(_)
+                | pgp::types::Tag::Experimental(_)
+        ) {
+            let size = std::io::copy(
+                &mut (&mut packet).take((skipped_bytes_remaining as u64) + 1),
+                &mut std::io::sink(),
+            )
+            .map_err(|e| Error::Crypto(e.to_string()))? as usize;
+            if size > skipped_bytes_remaining {
+                return Err(Error::InvalidInput(
+                    "OpenPGP ignored packet data exceeds maximum allowed size".into(),
+                ));
+            }
+            skipped_bytes_remaining -= size;
         }
         packet.skip().map_err(|e| Error::Parse(e.to_string()))?;
     }
@@ -694,26 +719,70 @@ pub(crate) fn message_payload_limit(was_compressed: bool, input_len: usize) -> u
     }
 }
 
+/// Read a message's body without invoking rPGP's allocating EOF handler.
+fn read_message_body_only(
+    message: &mut pgp::composed::Message<'_>,
+    buf: &mut [u8],
+) -> Result<usize> {
+    use std::io::Read as _;
+
+    let read = match message {
+        pgp::composed::Message::Literal { reader, .. } => reader.read(buf),
+        pgp::composed::Message::Signed { reader, .. } => reader.read(buf),
+        pgp::composed::Message::Compressed { reader, .. } => reader.read(buf),
+        pgp::composed::Message::Encrypted { edata, .. } => edata.read(buf),
+    };
+    read.map_err(|e| Error::Crypto(e.to_string()))
+}
+
+/// Finish the packet body and check allowed trailing packets without rPGP's
+/// `Message::check_trailing_data`, which buffers each packet in a `Vec`.
+fn finalize_message_trailing_bounded(message: &mut pgp::composed::Message<'_>) -> Result<()> {
+    let mut remaining = MAX_DECOMPRESSED_MESSAGE_BYTES;
+    let mut packets_seen = 0;
+    let body = message
+        .get_mut()
+        .map_err(|e| Error::Crypto(e.to_string()))?;
+    drain_trailing_bytes_bounded(body, &mut remaining)?;
+    finalize_enclosing_reader_bounded(
+        body.get_mut().map_err(|e| Error::Crypto(e.to_string()))?,
+        &mut remaining,
+        &mut packets_seen,
+    )
+}
+
+fn consume_message_body_bounded(
+    message: &mut pgp::composed::Message<'_>,
+    max_bytes: usize,
+    mut consume: impl FnMut(&[u8]),
+) -> Result<()> {
+    let mut buf = [0u8; 8192];
+    let mut total: usize = 0;
+    loop {
+        let next = buf
+            .len()
+            .min(max_bytes.saturating_sub(total).saturating_add(1));
+        let n = read_message_body_only(message, &mut buf[..next])?;
+        if n == 0 {
+            return finalize_message_trailing_bounded(message);
+        }
+        total = total.saturating_add(n);
+        if total > max_bytes {
+            return Err(Error::InvalidInput(format!(
+                "OpenPGP message payload exceeds maximum allowed size ({max_bytes} bytes)"
+            )));
+        }
+        consume(&buf[..n]);
+    }
+}
+
 /// Read an OpenPGP message body into a `Vec<u8>` without exceeding `max_bytes`.
-///
-/// Reads at most `max_bytes + 1` bytes using [`std::io::Read::take`] and fails
-/// with [`Error::InvalidInput`] if the stream yields more than `max_bytes`.
 pub(crate) fn read_message_bounded(
     message: &mut pgp::composed::Message<'_>,
     max_bytes: usize,
 ) -> Result<Vec<u8>> {
-    use std::io::Read as _;
-
     let mut out = Vec::new();
-    let mut limited = message.take((max_bytes as u64).saturating_add(1));
-    limited
-        .read_to_end(&mut out)
-        .map_err(|e| Error::Crypto(e.to_string()))?;
-    if out.len() > max_bytes {
-        return Err(Error::InvalidInput(format!(
-            "OpenPGP message payload exceeds maximum allowed size ({max_bytes} bytes)"
-        )));
-    }
+    consume_message_body_bounded(message, max_bytes, |chunk| out.extend_from_slice(chunk))?;
     Ok(out)
 }
 
@@ -723,24 +792,7 @@ pub(crate) fn drain_message_bounded(
     message: &mut pgp::composed::Message<'_>,
     max_bytes: usize,
 ) -> Result<()> {
-    use std::io::Read as _;
-
-    let mut buf = [0u8; 8192];
-    let mut total: usize = 0;
-    loop {
-        let n = message
-            .read(&mut buf)
-            .map_err(|e| Error::Crypto(e.to_string()))?;
-        if n == 0 {
-            return Ok(());
-        }
-        total = total.saturating_add(n);
-        if total > max_bytes {
-            return Err(Error::InvalidInput(format!(
-                "OpenPGP message payload exceeds maximum allowed size ({max_bytes} bytes)"
-            )));
-        }
-    }
+    consume_message_body_bounded(message, max_bytes, |_| {})
 }
 
 /// Normalize and validate subkey fingerprint / long key-ID selectors for
@@ -784,4 +836,41 @@ pub(crate) fn subkey_matches_fingerprint_selector(
             subkey_fp.eq_ignore_ascii_case(sel)
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pgp::composed::Message;
+    use pgp::packet::PacketHeader;
+    use pgp::types::Tag;
+
+    #[test]
+    fn oversized_trailing_padding_is_bounded_for_read_and_drain() {
+        // A one-byte Literal Data payload followed by a Padding packet whose
+        // body exceeds the separate trailing-packet budget.
+        let mut encoded = vec![0xCB, 7, b'b', 0, 0, 0, 0, 0, b'x'];
+        let padding_size = MAX_DECOMPRESSED_MESSAGE_BYTES + 1;
+        PacketHeader::new_fixed(Tag::Padding, padding_size as u32)
+            .to_writer(&mut encoded)
+            .unwrap();
+        encoded.resize(encoded.len() + padding_size, 0);
+
+        for drain in [false, true] {
+            let mut message = Message::from_bytes(Cursor::new(&encoded)).unwrap();
+            let result = if drain {
+                drain_message_bounded(&mut message, 1)
+            } else {
+                read_message_bounded(&mut message, 1).map(|_| ())
+            };
+            assert!(matches!(
+                result,
+                Err(Error::InvalidInput(text)) if text.contains("trailing packet data")
+            ));
+        }
+        assert!(matches!(
+            check_message_input_metadata(&encoded),
+            Err(Error::InvalidInput(text)) if text.contains("ignored packet data")
+        ));
+    }
 }

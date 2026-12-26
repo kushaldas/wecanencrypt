@@ -1576,6 +1576,32 @@ fn compressed_metadata_flood_is_rejected_before_signature_parsing() {
     ));
 }
 
+#[test]
+fn inline_signature_finishes_with_trailing_padding() {
+    let key = create_key_simple(PW, &["Padding <padding@example.org>"]).unwrap();
+    let secret = parse_sec(&key.secret_key);
+    let payload = b"signed payload";
+    let mut rng = rand::rng();
+    let mut builder = MessageBuilder::from_bytes("", payload.to_vec());
+    builder.sign(
+        &secret.secret_subkeys[1].key,
+        Password::from(PW),
+        HashAlgorithm::Sha256,
+    );
+    let mut signed = builder.to_vec(&mut rng).unwrap();
+    signed.extend_from_slice(&[0xD5, 3, 0, 0, 0]);
+
+    assert!(verify_bytes(key.public_key.as_bytes(), &signed).unwrap());
+    assert_eq!(
+        verify_and_extract_bytes(key.public_key.as_bytes(), &signed).unwrap(),
+        payload
+    );
+
+    signed.extend_from_slice(&[0xCB, 7, b'b', 0, 0, 0, 0, 0, b'x']);
+    assert!(verify_bytes(key.public_key.as_bytes(), &signed).is_err());
+    assert!(verify_and_extract_bytes(key.public_key.as_bytes(), &signed).is_err());
+}
+
 fn assert_encrypted_signature_flood_is_bounded(v6: bool) {
     let key = if v6 {
         create_key_v6_simple(
