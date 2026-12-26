@@ -7,9 +7,9 @@
 use std::path::PathBuf;
 use tempfile::tempdir;
 use wecanencrypt::{
-    add_uid, create_key, create_key_simple, decrypt_bytes_from_store, encrypt_bytes_from_store,
-    encrypt_bytes_to_multiple_from_store, get_pub_key, parse_key_bytes, revoke_uid,
-    sign_bytes_detached, sign_bytes_detached_from_store, update_password,
+    add_uid, create_key, create_key_simple, create_key_v6_simple, decrypt_bytes_from_store,
+    encrypt_bytes_from_store, encrypt_bytes_to_multiple_from_store, get_pub_key, parse_key_bytes,
+    revoke_uid, sign_bytes_detached, sign_bytes_detached_from_store, update_password,
     verify_bytes_detached_from_store, CipherSuite, KeyStore, SubkeyFlags,
 };
 
@@ -1786,11 +1786,13 @@ fn f06_keystore_blocks_subkey_hijacking_and_unverified_subkey_indexing() {
     use rand::rng;
     use wecanencrypt::{decrypt_and_verify, sign_and_encrypt_to_multiple, DecryptVerifySignature};
 
+    let now_secs = Timestamp::now().as_secs();
+    let created = jiff::Timestamp::from_second(i64::from(now_secs - 120)).unwrap();
     let alice = create_key(
         TEST_PASSWORD,
         &["Alice <alice@example.org>"],
         CipherSuite::Cv25519,
-        None,
+        Some(created),
         None,
         None,
         SubkeyFlags::all(),
@@ -1940,7 +1942,7 @@ fn f06_keystore_blocks_subkey_hijacking_and_unverified_subkey_indexing() {
     .unwrap();
     dual_cfg.hashed_subpackets = vec![
         Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::from_secs(
-            Timestamp::now().as_secs() + 60,
+            now_secs,
         )))
         .unwrap(),
         Subpacket::regular(SubpacketData::IssuerFingerprint(
@@ -1950,16 +1952,14 @@ fn f06_keystore_blocks_subkey_hijacking_and_unverified_subkey_indexing() {
         Subpacket::regular(SubpacketData::KeyFlags(dual_flags)).unwrap(),
         Subpacket::regular(SubpacketData::EmbeddedSignature(backsig)).unwrap(),
     ];
-    signing.signatures.push(
-        dual_cfg
-            .sign_subkey_binding(
-                &alice_sec.primary_key,
-                alice_sec.primary_key.public_key(),
-                &Password::from(TEST_PASSWORD),
-                &alice_sign_pub,
-            )
-            .unwrap(),
-    );
+    signing.signatures = vec![dual_cfg
+        .sign_subkey_binding(
+            &alice_sec.primary_key,
+            alice_sec.primary_key.public_key(),
+            &Password::from(TEST_PASSWORD),
+            &alice_sign_pub,
+        )
+        .unwrap()];
     let alice_dual_bytes = alice_dual.to_bytes().unwrap();
     let dual_info = parse_key_bytes(&alice_dual_bytes, true).unwrap();
     assert_eq!(
@@ -2485,6 +2485,171 @@ fn v8_upgrade_refreshes_revocation_and_expiry_caches() {
         assert_eq!(v4_summary.is_revoked, v4_live.is_revoked);
         assert_eq!(v4_summary.expiration_time, v4_live.expiration_time);
         assert_eq!(v6_summary.expiration_time, v6_live.expiration_time);
+    }
+}
+
+#[test]
+fn v9_upgrade_rebuilds_revoked_uid_expiry_windows() {
+    let now = jiff::Timestamp::now().as_second();
+    let created = jiff::Timestamp::from_second(now - 3_600).unwrap();
+    let expires = jiff::Timestamp::from_second(now + 86_400).unwrap();
+    let key = create_key(
+        "",
+        &["Alice <alice@example.org>"],
+        CipherSuite::Cv25519,
+        Some(created),
+        Some(expires),
+        None,
+        SubkeyFlags::encryption_only(),
+        true,
+        true,
+    )
+    .unwrap();
+    let revoked = revoke_uid(&key.secret_key, "Alice <alice@example.org>", "").unwrap();
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("v9-uid-expiry.db");
+    let store = KeyStore::open(&path).unwrap();
+    let fingerprint = store.import_key(&revoked).unwrap();
+    assert!(store
+        .get_key_info(&fingerprint)
+        .unwrap()
+        .expiration_time
+        .is_none());
+    drop(store);
+
+    // Model a v8 store whose cached window and legacy summary still grant
+    // the revoked UID's future key expiry.
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute(
+        "INSERT OR REPLACE INTO v4_expirations
+         (fingerprint, priority, valid_from, valid_until, expiration_time)
+         VALUES (?1, 0, ?2, ?3, ?4)",
+        rusqlite::params![fingerprint, now - 3_600, now + 86_400, expires.to_string()],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE keys SET expiration_time = ?1 WHERE fingerprint = ?2",
+        rusqlite::params![expires.to_string(), fingerprint],
+    )
+    .unwrap();
+    db.execute("UPDATE schema_version SET version = 20261224", [])
+        .unwrap();
+    drop(db);
+
+    for _ in 0..2 {
+        let store = KeyStore::open(&path).unwrap();
+        let live = store.get_key_info(&fingerprint).unwrap();
+        let summary = store.get_key_summary(&fingerprint).unwrap();
+        assert_eq!(summary.expiration_time, live.expiration_time);
+        assert!(summary.expiration_time.is_none());
+    }
+}
+
+#[test]
+fn v9_upgrade_reindexes_v4_and_v6_subkeys() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("v9-subkeys.db");
+    let v4 = create_key_simple(TEST_PASSWORD, &["V4 <v4@example.org>"]).unwrap();
+    let v6 = create_key_v6_simple(
+        TEST_PASSWORD,
+        &["V6 <v6@example.org>"],
+        CipherSuite::Cv25519Modern,
+    )
+    .unwrap();
+    let store = KeyStore::open(&path).unwrap();
+    let fingerprints = [
+        store.import_key(&v4.secret_key).unwrap(),
+        store.import_key(&v6.secret_key).unwrap(),
+    ];
+    let expected: Vec<_> = fingerprints
+        .iter()
+        .map(|fp| {
+            store
+                .get_key_summary(fp)
+                .unwrap()
+                .subkeys
+                .into_iter()
+                .map(|subkey| (subkey.fingerprint, subkey.key_type))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert!(expected.iter().all(|subkeys| subkeys.len() > 1));
+    drop(store);
+
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute("UPDATE subkeys SET key_type = 'stale'", [])
+        .unwrap();
+    db.execute("UPDATE schema_version SET version = 20261224", [])
+        .unwrap();
+    drop(db);
+
+    let store = KeyStore::open(&path).unwrap();
+    for (fingerprint, expected_subkeys) in fingerprints.iter().zip(expected) {
+        let actual: Vec<_> = store
+            .get_key_summary(fingerprint)
+            .unwrap()
+            .subkeys
+            .into_iter()
+            .map(|subkey| (subkey.fingerprint, subkey.key_type))
+            .collect();
+        assert_eq!(actual, expected_subkeys);
+    }
+}
+
+#[test]
+fn summary_primary_uid_skips_revoked_first_uid_on_import_and_upgrade() {
+    let first = "Old <old@example.org>";
+    let second = "Current <current@example.org>";
+    let keys = [
+        create_key_simple("", &[first, second]).unwrap(),
+        create_key_v6_simple("", &[first, second], CipherSuite::Cv25519Modern).unwrap(),
+    ];
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("v9-primary-uid.db");
+    let store = KeyStore::open(&path).unwrap();
+    let mut fingerprints = Vec::new();
+    for key in keys {
+        let revoked = revoke_uid(&key.secret_key, first, "").unwrap();
+        let fingerprint = store.import_key(&revoked).unwrap();
+        assert_eq!(
+            store
+                .get_key_summary(&fingerprint)
+                .unwrap()
+                .primary_uid
+                .as_deref(),
+            Some(second)
+        );
+        assert!(store.get_key_info(&fingerprint).unwrap().user_ids[0].revoked);
+        fingerprints.push(fingerprint);
+    }
+    drop(store);
+
+    for old_version in [20261225, 20261224] {
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute("UPDATE keys SET primary_uid = ?1", [first])
+            .unwrap();
+        db.execute("UPDATE schema_version SET version = ?1", [old_version])
+            .unwrap();
+        drop(db);
+
+        let store = KeyStore::open(&path).unwrap();
+        for fingerprint in &fingerprints {
+            assert_eq!(
+                store
+                    .get_key_summary(fingerprint)
+                    .unwrap()
+                    .primary_uid
+                    .as_deref(),
+                Some(second)
+            );
+        }
+        assert!(store
+            .list_keys_summary()
+            .unwrap()
+            .iter()
+            .all(|summary| summary.primary_uid.as_deref() == Some(second)));
+        drop(store);
     }
 }
 

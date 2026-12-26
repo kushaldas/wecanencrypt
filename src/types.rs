@@ -520,7 +520,9 @@ pub struct KeySummary {
     pub fingerprint: String,
     /// Whether this key contains secret key material.
     pub is_secret: bool,
-    /// Primary UID string, verbatim from the `keys.primary_uid` column.
+    /// Display UID chosen from live verified self-certifications when the key
+    /// was last imported or its policy cache was rebuilt. For current UID
+    /// validity, use `KeyStore::get_key_info`.
     pub primary_uid: Option<String>,
     /// All UIDs associated with this key, in insertion order.
     pub user_ids: Vec<UserIdSummary>,

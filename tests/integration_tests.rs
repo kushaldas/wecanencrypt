@@ -1135,8 +1135,18 @@ mod key_flag_policy {
             flags.set_certify(certify_flag);
             flags.set_sign(sign_flag);
 
-            // Build subpackets - use a creation time slightly in the future to
-            // ensure this self-sig is "newer" than the original one.
+            // Wait until the wall-clock second advances past the newest existing
+            // certification so the new self-sig is strictly newer without being
+            // future-dated.
+            let prev_created = signed_user
+                .signatures
+                .iter()
+                .filter_map(|sig| sig.created().map(|ts| ts.as_secs()))
+                .max()
+                .unwrap_or(0);
+            while Timestamp::now().as_secs() <= prev_created {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
             let hashed_subpackets = vec![
                 Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap(),
                 Subpacket::regular(SubpacketData::IssuerFingerprint(
@@ -1214,6 +1224,12 @@ mod key_flag_policy {
             .max()
             .unwrap_or_else(|| subkey.key.created_at().as_secs());
 
+        // Wait until the wall-clock second advances past the newest existing
+        // binding so the new binding is strictly newer without being future-dated.
+        while Timestamp::now().as_secs() <= newest_binding_created {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+
         let mut config = SignatureConfig::from_key(
             &mut rng,
             &secret_key.primary_key,
@@ -1221,10 +1237,7 @@ mod key_flag_policy {
         )
         .unwrap();
         config.hashed_subpackets = vec![
-            Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::from_secs(
-                newest_binding_created + 2,
-            )))
-            .unwrap(),
+            Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::now())).unwrap(),
             Subpacket::regular(SubpacketData::IssuerFingerprint(
                 secret_key.primary_key.fingerprint(),
             ))

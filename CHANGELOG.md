@@ -15,7 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `decrypt_and_verify`), signing, SSH signing-key export, key parsing,
   subkey expiry renewal, card signing/upload, and keystore indexing, with a
   finite per-operation verification budget across all hashed and unhashed
-  `EmbeddedSignature` subpackets.
+  `EmbeddedSignature` subpackets. Bound outer subkey-binding verification with
+  a separate shared attempt budget, including co-signed message scans.
 - Harden `KeyStore` subkey indexing against cross-key subkey hijacking:
   migrate the `subkeys` table (schema v8, `20261224`) from global
   `subkey_fingerprint UNIQUE` to `UNIQUE(fingerprint, subkey_fingerprint)`
@@ -47,6 +48,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the shared back-signature budget, so signing-only RSA subkeys cannot block
   encryption, authentication, or card decryption-slot selection.
 - Derive the primary User ID flag from the latest live verified self-certification.
+- Enforce `SignatureExpirationTime` and reject future-dated creation timestamps
+  on both subkey bindings and data signatures across detached, cleartext,
+  inline, and `decrypt_and_verify` paths, with deterministic same-second
+  subkey-binding tie-breaking, while preserving historical decryption,
+  historical signature verification, and owner-authorized renewal.
+- Exclude revoked V4 User IDs (including revocations on split duplicate UID
+  packets) from signing, certification, and expiry authority, and revoked User
+  Attributes from expiry authority. Refresh existing keystore expiry windows
+  in schema v9, alongside V4/V6 subkey indexes under the updated binding
+  policy. Parsed UID metadata, new UID preferences, network email matching,
+  and Autocrypt export use the same verified UID state. Reactivated UIDs no
+  longer report a current revocation time. Software and card primary-expiry
+  renewal preserve revoked UIDs and copy the grouped live certification for
+  each active UID packet. Card subkey renewal rejects revoked selections
+  before opening the card. V6 direct-key renewal ignores future signatures.
+- Keep unrelated uncertified UID packets during card primary renewal, cache a
+  live verified display UID on keystore import and upgrade (including existing
+  v9 stores in schema v10), and require the Sign flag for card-backed data
+  signatures made by a primary key.
+- Bound decompressed message payload size (64 MiB cap) and compression nesting
+  depth across software decryption, smartcard decryption, and inline
+  verification to prevent decompression-bomb OOM DoS. Limit decoded packet
+  bytes and signature metadata before parsing compressed layers. Finalize
+  enclosing readers to reject trailing packets and invalid SEIPD v2 tags.
+- Verify all signatures on co-signed inline OpenPGP messages instead of only
+  signature index `0`, sharing back-signature and data-signature verification
+  budgets across all candidates. Retain binding history during software and
+  card renewal so historical signatures use their creation-time authority.
+- Reject V4 recipients with `Error::KeyVersionMismatch` in `encrypt_bytes_v2`,
+  `encrypt_bytes_to_multiple_v2`, and `encrypt_bytes_to_multiple_seipd_v2` per
+  RFC 9580 §5.1.2 / §5.3.2.
+- Require the primary `Certify` key flag and reject revoked target certificates
+  in `certify_key`; reject empty, short, or non-hex subkey fingerprint
+  selectors and revoked subkeys in `update_subkeys_expiry` and
+  `update_subkeys_expiry_on_card`.
 
 ### Changed
 

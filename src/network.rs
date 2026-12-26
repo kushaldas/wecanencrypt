@@ -10,9 +10,11 @@
 //! worker thread when integrating with async applications.
 
 use crate::error::{Error, Result};
-use crate::internal::{extract_uid_email, is_live_uid_certification, verified_user_id_revocation};
+use crate::internal::{extract_uid_email, verified_uid_states_at};
 #[cfg(feature = "network")]
-use crate::internal::{fingerprint_to_hex, keyid_to_hex, most_recent_verified_binding_sig};
+use crate::internal::{
+    fingerprint_to_hex, keyid_to_hex, most_recent_verified_binding_sig_with_backsig_budgeted,
+};
 use pgp::composed::{Deserializable, SignedPublicKey};
 use pgp::ser::Serialize;
 use pgp::types::{KeyDetails, Timestamp};
@@ -80,27 +82,17 @@ fn matches_email(key: &SignedPublicKey, email: &str) -> bool {
     if crate::internal::validate_live_public_primary(key).is_err() {
         return false;
     }
-    // A revocation may be attached to a separate copy of the same UID.
-    let revoked: std::collections::HashSet<_> = key
-        .details
-        .users
-        .iter()
-        .filter(|user| verified_user_id_revocation(primary, user).is_some())
-        .map(|user| user.id.id())
-        .collect();
-    let now = Timestamp::now();
+    let uid_states = verified_uid_states_at(primary, &key.details, Timestamp::now());
     key.details.users.iter().any(|user| {
         let Ok(uid) = std::str::from_utf8(user.id.id()) else {
             return false;
         };
-        !revoked.contains(user.id.id())
-            && !uid.chars().any(char::is_control)
+        !uid.chars().any(char::is_control)
             && uid.matches('<').count() <= 1
             && extract_uid_email(uid).is_some_and(|addr| addr.eq_ignore_ascii_case(email))
-            && user
-                .signatures
-                .iter()
-                .any(|sig| is_live_uid_certification(primary, user, sig, now))
+            && uid_states
+                .get(user.id.id())
+                .is_some_and(|state| state.live_cert().is_some())
     })
 }
 
@@ -243,14 +235,13 @@ impl Identifier {
     }
 }
 
-/// Maximum embedded back-signature cryptographic verification attempts allowed
-/// across a single VKS subkey lookup response.
+/// Test alias for the shared embedded back-signature limit used by VKS lookup.
 ///
 /// Bounds worst-case CPU work against attacker-controlled keyserver responses
 /// that prepend many invalid unhashed `EmbeddedSignature` subpackets (or
 /// repeat matching subkey packets), while still allowing valid back-signatures
 /// that follow a small number of earlier invalid hashed or unhashed entries.
-#[cfg(feature = "network")]
+#[cfg(all(test, feature = "network"))]
 const MAX_LOOKUP_BACKSIG_VERIFY_ATTEMPTS: usize = 32;
 
 /// Require a signing subkey's back signature on the latest verified binding.
@@ -258,24 +249,15 @@ const MAX_LOOKUP_BACKSIG_VERIFY_ATTEMPTS: usize = 32;
 ///
 /// Inspects `EmbeddedSignature` subpackets across both hashed and unhashed
 /// areas via [`crate::internal::verified_subkey_backsig_budgeted`] using a
-/// shared per-lookup attempt budget (`remaining_backsig_attempts`), failing
-/// closed once the budget is exhausted so an untrusted keyserver response
-/// cannot force unbounded cryptographic checks.
+/// shared per-lookup policy budget for outer bindings and back-signatures.
+/// Exhaustion fails closed for an untrusted keyserver response.
 #[cfg(feature = "network")]
 fn has_verified_lookup_binding(
     primary: &pgp::packet::PublicKey,
     subkey: &pgp::composed::SignedPublicSubKey,
-    remaining_backsig_attempts: &mut usize,
+    budget: &mut crate::internal::PolicyVerifyBudget,
 ) -> bool {
-    let Some(binding) = most_recent_verified_binding_sig(primary, subkey) else {
-        return false;
-    };
-    crate::internal::subkey_binding_satisfies_backsig_budgeted(
-        primary,
-        &subkey.key,
-        binding,
-        remaining_backsig_attempts,
-    )
+    most_recent_verified_binding_sig_with_backsig_budgeted(primary, subkey, budget).is_some()
 }
 
 /// A server may return the primary certificate for a subkey lookup. Require
@@ -299,11 +281,11 @@ fn fetch_by_identifier(input: &str, keyserver: Option<&str>, kind: Identifier) -
     let id = id.to_ascii_uppercase();
     let (key, armored) = vks_get(keyserver, endpoint, &id)?;
     let primary = &key.primary_key;
-    let mut remaining_backsig_attempts = MAX_LOOKUP_BACKSIG_VERIFY_ATTEMPTS;
+    let mut policy_budget = crate::internal::PolicyVerifyBudget::default();
     if !kind.matches(primary, &id)
         && !key.public_subkeys.iter().any(|subkey| {
             kind.matches(&subkey.key, &id)
-                && has_verified_lookup_binding(primary, subkey, &mut remaining_backsig_attempts)
+                && has_verified_lookup_binding(primary, subkey, &mut policy_budget)
         })
     {
         return Err(Error::KeyNotFound(format!(
@@ -906,6 +888,71 @@ mod tests {
     }
 
     #[test]
+    fn directory_accepts_later_uid_recertification_across_split_packets() {
+        use crate::{create_key, CipherSuite, SubkeyFlags};
+        use pgp::composed::SignedSecretKey;
+        use pgp::packet::{SignatureConfig, SignatureType, Subpacket, SubpacketData};
+        use pgp::types::{Password, SignedUser, Tag};
+
+        let email = "alice@example.org";
+        let now = Timestamp::now().as_secs();
+        let created = jiff::Timestamp::from_second(i64::from(now - 300)).unwrap();
+        let generated = create_key(
+            "",
+            &[email],
+            CipherSuite::Cv25519,
+            Some(created),
+            None,
+            None,
+            SubkeyFlags::encryption_only(),
+            true,
+            true,
+        )
+        .unwrap();
+        let secret = SignedSecretKey::from_bytes(generated.secret_key.as_slice()).unwrap();
+        let uid = secret.details.users[0].id.clone();
+        let sign = |typ, at| {
+            let mut cfg =
+                SignatureConfig::from_key(&mut rand::rng(), &secret.primary_key, typ).unwrap();
+            cfg.hashed_subpackets = vec![
+                Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::from_secs(
+                    at,
+                )))
+                .unwrap(),
+                Subpacket::regular(SubpacketData::IssuerFingerprint(
+                    secret.primary_key.fingerprint(),
+                ))
+                .unwrap(),
+            ];
+            cfg.sign_certification(
+                &secret.primary_key,
+                secret.primary_key.public_key(),
+                &Password::empty(),
+                Tag::UserId,
+                &uid,
+            )
+            .unwrap()
+        };
+        let revocation = sign(SignatureType::CertRevocation, now - 60);
+        let renewal = sign(SignatureType::CertPositive, now - 30);
+
+        for renewal_first in [false, true] {
+            let mut public = secret.to_public_key();
+            let old = public.details.users[0].clone();
+            let revoked = SignedUser::new(uid.clone(), vec![revocation.clone()]);
+            let renewed = SignedUser::new(uid.clone(), vec![renewal.clone()]);
+            public.details.users = if renewal_first {
+                vec![renewed, old, revoked]
+            } else {
+                vec![old, revoked, renewed]
+            };
+            assert!(matches_email(&public, email));
+            let bytes = public.to_bytes().unwrap();
+            assert!(directory_email_key([bytes], email).is_ok());
+        }
+    }
+
+    #[test]
     fn test_parse_email() {
         let (local, domain) = parse_email("user@example.com").unwrap();
         assert_eq!(local, "user");
@@ -947,17 +994,68 @@ mod tests {
         use pgp::packet::{KeyFlags, SignatureConfig, SignatureType, Subpacket, SubpacketData};
         use pgp::types::{KeyDetails, Password, Timestamp};
 
-        let alice = crate::create_key_simple("", &["alice@example.org"]).unwrap();
+        let now_secs = Timestamp::now().as_secs();
+        let created = jiff::Timestamp::from_second(i64::from(now_secs - 120)).unwrap();
+        let alice = crate::create_key(
+            "",
+            &["alice@example.org"],
+            crate::CipherSuite::Cv25519,
+            Some(created),
+            None,
+            None,
+            crate::SubkeyFlags::all(),
+            true,
+            true,
+        )
+        .unwrap();
         let secret = crate::internal::parse_secret_key(&alice.secret_key).unwrap();
-        let public = secret.to_public_key();
+        let mut public = secret.to_public_key();
         let sign_idx = public
             .public_subkeys
             .iter()
             .position(|sk| sk.signatures.iter().any(|sig| sig.key_flags().sign()))
             .unwrap();
         let sign_subkey = public.public_subkeys[sign_idx].key.clone();
+        let valid_backsig = public.public_subkeys[sign_idx]
+            .signatures
+            .iter()
+            .flat_map(crate::internal::subkey_binding_embedded_signatures)
+            .next()
+            .cloned()
+            .unwrap();
         let mut flags = KeyFlags::default();
         flags.set_sign(true);
+
+        // Make the original valid binding (with back-signature) strictly older
+        // than `now_secs` so the newer live binding (without back-signature)
+        // supersedes it without using a future-dated timestamp.
+        let mut older_cfg = SignatureConfig::from_key(
+            &mut rand::rng(),
+            &secret.primary_key,
+            SignatureType::SubkeyBinding,
+        )
+        .unwrap();
+        older_cfg.hashed_subpackets = vec![
+            Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::from_secs(
+                now_secs - 60,
+            )))
+            .unwrap(),
+            Subpacket::regular(SubpacketData::IssuerFingerprint(
+                secret.primary_key.fingerprint(),
+            ))
+            .unwrap(),
+            Subpacket::regular(SubpacketData::KeyFlags(flags.clone())).unwrap(),
+            Subpacket::regular(SubpacketData::EmbeddedSignature(Box::new(valid_backsig))).unwrap(),
+        ];
+        public.public_subkeys[sign_idx].signatures = vec![older_cfg
+            .sign_subkey_binding(
+                &secret.primary_key,
+                secret.primary_key.public_key(),
+                &Password::empty(),
+                &sign_subkey,
+            )
+            .unwrap()];
+
         let mut cfg = SignatureConfig::from_key(
             &mut rand::rng(),
             &secret.primary_key,
@@ -966,7 +1064,7 @@ mod tests {
         .unwrap();
         cfg.hashed_subpackets = vec![
             Subpacket::regular(SubpacketData::SignatureCreationTime(Timestamp::from_secs(
-                Timestamp::now().as_secs() + 60,
+                now_secs,
             )))
             .unwrap(),
             Subpacket::regular(SubpacketData::IssuerFingerprint(
@@ -1000,7 +1098,7 @@ mod tests {
                 .iter()
                 .find(|sk| sk.key == sign_subkey)
                 .unwrap();
-            let mut budget = MAX_LOOKUP_BACKSIG_VERIFY_ATTEMPTS;
+            let mut budget = crate::internal::PolicyVerifyBudget::default();
             assert!(!has_verified_lookup_binding(
                 &parsed.primary_key,
                 subkey,
@@ -1084,7 +1182,7 @@ mod tests {
 
         let mut subkey_pub = alice_sec.to_public_key().public_subkeys[sign_idx].clone();
         subkey_pub.signatures = vec![binding_with_valid_second];
-        let mut budget = MAX_LOOKUP_BACKSIG_VERIFY_ATTEMPTS;
+        let mut budget = crate::internal::PolicyVerifyBudget::default();
         assert!(
             has_verified_lookup_binding(
                 alice_sec.primary_key.public_key(),
@@ -1094,7 +1192,7 @@ mod tests {
             "VKS subkey lookup must accept a valid back-signature following an invalid hashed entry"
         );
         assert_eq!(
-            budget,
+            budget.backsig_attempts,
             MAX_LOOKUP_BACKSIG_VERIFY_ATTEMPTS - 2,
             "lookup must charge exactly 2 back-signature attempts (1 invalid + 1 valid)"
         );
@@ -1127,7 +1225,7 @@ mod tests {
             )
             .unwrap();
         subkey_pub.signatures = vec![binding_only_invalid];
-        let mut budget_bad = MAX_LOOKUP_BACKSIG_VERIFY_ATTEMPTS;
+        let mut budget_bad = crate::internal::PolicyVerifyBudget::default();
         assert!(
             !has_verified_lookup_binding(
                 alice_sec.primary_key.public_key(),
@@ -1193,7 +1291,7 @@ mod tests {
             )
             .unwrap();
         subkey_pub.signatures = vec![within_budget_binding];
-        let mut budget_within = MAX_LOOKUP_BACKSIG_VERIFY_ATTEMPTS;
+        let mut budget_within = crate::internal::PolicyVerifyBudget::default();
         assert!(
             has_verified_lookup_binding(
                 alice_sec.primary_key.public_key(),
@@ -1202,7 +1300,7 @@ mod tests {
             ),
             "valid back-signature on the final budgeted attempt must still be accepted"
         );
-        assert_eq!(budget_within, 0);
+        assert_eq!(budget_within.backsig_attempts, 0);
 
         // Over budget: `MAX_LOOKUP_BACKSIG_VERIFY_ATTEMPTS` invalid entries
         // followed by a valid entry (and 100 more) must fail closed at 0 budget.
@@ -1224,7 +1322,7 @@ mod tests {
             )
             .unwrap();
         subkey_pub.signatures = vec![flooded_binding];
-        let mut budget_flood = MAX_LOOKUP_BACKSIG_VERIFY_ATTEMPTS;
+        let mut budget_flood = crate::internal::PolicyVerifyBudget::default();
         assert!(
             !has_verified_lookup_binding(
                 alice_sec.primary_key.public_key(),
@@ -1233,7 +1331,7 @@ mod tests {
             ),
             "lookup must fail closed once MAX_LOOKUP_BACKSIG_VERIFY_ATTEMPTS is exhausted"
         );
-        assert_eq!(budget_flood, 0);
+        assert_eq!(budget_flood.backsig_attempts, 0);
     }
 
     #[test]
