@@ -17,10 +17,11 @@ use pgp::types::{DecryptionKey, EskType, KeyDetails, Password, PkeskVersion};
 
 use crate::error::{Error, Result};
 use crate::internal::{
-    can_subkey_sign_at_budgeted, check_message_input_metadata, check_message_signature_count,
-    check_signed_encrypted_message_bounded, decompress_message_bounded, decrypt_message_bounded,
-    is_subkey_revoked_budgeted, message_payload_limit, parse_secret_key, read_message_bounded,
-    verification_scope, VerificationScope,
+    accept_matching_session_key, can_subkey_sign_at_budgeted, check_message_input_metadata,
+    check_message_signature_count, check_signed_encrypted_message_bounded,
+    decompress_message_bounded, decrypt_message_bounded, is_subkey_revoked_budgeted,
+    message_payload_limit, parse_secret_key, read_message_bounded, verification_scope,
+    VerificationScope,
 };
 
 /// Keep decryption failures indistinguishable after parsing untrusted
@@ -65,6 +66,7 @@ fn message_session_key(
         }
     };
     let empty_password = Password::empty();
+    let mut selected = None;
     for packet in esk {
         let Esk::PublicKeyEncryptedSessionKey(pkesk) = packet else {
             continue;
@@ -77,6 +79,7 @@ fn message_session_key(
         let values = pkesk
             .values()
             .map_err(|_| Error::Crypto("Decryption failed".into()))?;
+        let mut found_for_packet = false;
         if pkesk.match_identity(secret_key.primary_key.public_key()) {
             let key = &secret_key.primary_key;
             let pw = if key.secret_params().is_encrypted() {
@@ -85,10 +88,16 @@ fn message_session_key(
                 &empty_password
             };
             if let Ok(Ok(session_key)) = key.decrypt(pw, values, typ) {
-                return Ok(session_key);
+                accept_matching_session_key(&mut selected, session_key)?;
+                found_for_packet = true;
             }
         }
         for subkey in &secret_key.secret_subkeys {
+            // rPGP uses only the first successful key within one PKESK, but
+            // compares successful results across all PKESKs.
+            if found_for_packet {
+                break;
+            }
             if pkesk.match_identity(subkey.public_key()) {
                 let pw = if subkey.secret_params().is_encrypted() {
                     password
@@ -96,12 +105,13 @@ fn message_session_key(
                     &empty_password
                 };
                 if let Ok(Ok(session_key)) = subkey.key.decrypt(pw, values, typ) {
-                    return Ok(session_key);
+                    accept_matching_session_key(&mut selected, session_key)?;
+                    found_for_packet = true;
                 }
             }
         }
     }
-    Err(Error::Crypto("Decryption failed".into()))
+    selected.ok_or_else(|| Error::Crypto("Decryption failed".into()))
 }
 
 fn decrypt_software_message_bounded<'a>(
@@ -586,10 +596,11 @@ pub fn decrypt_reader_to_file<R: Read>(
 mod tests {
     use super::*;
     use crate::{
-        create_key_simple, encrypt_bytes, encrypt_bytes_to_multiple, sign_and_encrypt_to_multiple,
-        sign_bytes,
+        create_key_simple, create_key_v6_simple, encrypt_bytes, encrypt_bytes_to_multiple,
+        sign_and_encrypt_to_multiple, sign_bytes, CipherSuite,
     };
     use pgp::composed::{MessageBuilder, RawSessionKey};
+    use pgp::crypto::aead::{AeadAlgorithm, ChunkSize};
     use pgp::crypto::hash::HashAlgorithm;
     use pgp::crypto::sym::SymmetricKeyAlgorithm;
     use pgp::packet::{
@@ -688,6 +699,102 @@ mod tests {
             Message::Signed { .. }
         ));
         assert_uniform_decryption_failure(&key.secret_key, &signed_bad_tag, "pw");
+    }
+
+    fn assert_matching_pkesks_agree(v6: bool) {
+        let key = if v6 {
+            create_key_v6_simple("pw", &["Alice <a@example.com>"], CipherSuite::Cv25519Modern)
+                .unwrap()
+        } else {
+            create_key_simple("pw", &["Alice <a@example.com>"]).unwrap()
+        };
+        let secret = parse_secret_key(&key.secret_key).unwrap();
+        let public = secret.to_public_key();
+        let recipient = &public.public_subkeys[0];
+        let mut rng = rand::rng();
+        let first_key = RawSessionKey::from(vec![0x42; 32]);
+        let other_key = RawSessionKey::from(vec![0x24; 32]);
+        let encrypt_pkesk = |rng: &mut _, session_key: &RawSessionKey| {
+            if v6 {
+                PublicKeyEncryptedSessionKey::from_session_key_v6(
+                    rng,
+                    session_key,
+                    recipient,
+                    false,
+                )
+                .unwrap()
+            } else {
+                PublicKeyEncryptedSessionKey::from_session_key_v3(
+                    rng,
+                    session_key,
+                    SymmetricKeyAlgorithm::AES256,
+                    recipient,
+                    false,
+                )
+                .unwrap()
+            }
+        };
+        let first = encrypt_pkesk(&mut rng, &first_key);
+        let same = encrypt_pkesk(&mut rng, &first_key);
+        let other = encrypt_pkesk(&mut rng, &other_key);
+        let literal = [0xCB, 7, b'b', 0, 0, 0, 0, 0, b'x'];
+        let edata = if v6 {
+            SymEncryptedProtectedData::encrypt_seipdv2(
+                &mut rng,
+                SymmetricKeyAlgorithm::AES256,
+                AeadAlgorithm::Ocb,
+                ChunkSize::default(),
+                first_key.as_ref(),
+                &literal,
+            )
+            .unwrap()
+        } else {
+            SymEncryptedProtectedData::encrypt_seipdv1(
+                &mut rng,
+                SymmetricKeyAlgorithm::AES256,
+                first_key.as_ref(),
+                &literal,
+            )
+            .unwrap()
+        };
+        let ciphertext = |packets: &[&PublicKeyEncryptedSessionKey]| {
+            let mut out = Vec::new();
+            for packet in packets {
+                packet.to_writer_with_header(&mut out).unwrap();
+            }
+            edata.to_writer_with_header(&mut out).unwrap();
+            out
+        };
+
+        // Distinct PKESKs carrying the same session key are valid.
+        let duplicate = ciphertext(&[&first, &same]);
+        assert_eq!(
+            decrypt_bytes(&key.secret_key, &duplicate, "pw").unwrap(),
+            b"x"
+        );
+        assert_eq!(
+            decrypt_and_verify(&key.secret_key, &duplicate, "pw", |_| None)
+                .unwrap()
+                .plaintext,
+            b"x"
+        );
+
+        // Either conflicting order must fail, even when the first PKESK
+        // alone could decrypt the payload.
+        for packets in [[&first, &other], [&other, &first]] {
+            let conflicting = ciphertext(&packets);
+            assert_uniform_decryption_failure(&key.secret_key, &conflicting, "pw");
+        }
+    }
+
+    #[test]
+    fn matching_v4_pkesks_must_agree_on_session_key() {
+        assert_matching_pkesks_agree(false);
+    }
+
+    #[test]
+    fn matching_v6_pkesks_must_agree_on_session_key() {
+        assert_matching_pkesks_agree(true);
     }
 
     /// Encrypt-only ciphertext should decrypt and report Unsigned.

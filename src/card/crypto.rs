@@ -16,10 +16,10 @@ use super::get_card_backend;
 use super::types::CardError;
 use crate::error::{Error, Result};
 use crate::internal::{
-    authoritative_direct_signature, can_primary_certify, can_primary_sign,
-    check_message_input_metadata, decompress_message_bounded, decrypt_message_bounded,
-    equivalent_binding_for_renewal, is_certification_signature, is_subkey_revoked, keyid_to_hex,
-    message_payload_limit, most_recent_verified_binding_sig,
+    accept_matching_session_key, authoritative_direct_signature, can_primary_certify,
+    can_primary_sign, check_message_input_metadata, decompress_message_bounded,
+    decrypt_message_bounded, equivalent_binding_for_renewal, is_certification_signature,
+    is_subkey_revoked, keyid_to_hex, message_payload_limit, most_recent_verified_binding_sig,
     most_recent_verified_binding_sig_with_backsig_budgeted, normalize_subkey_fingerprint_selectors,
     parse_public_key, read_message_bounded, renewal_binding_timestamp_after,
     select_verified_renewal_backsig, subkey_binding_can_encrypt, subkey_binding_can_sign,
@@ -562,8 +562,8 @@ pub fn decrypt_bytes_on_card(
     };
 
     // Extract the encrypted message with its ESK packets
-    let (esk_packets, _edata) = match &message {
-        Message::Encrypted { esk, edata, .. } => (esk.clone(), edata),
+    let esk_packets = match &message {
+        Message::Encrypted { esk, .. } => esk,
         _ => return Err(Error::Crypto("Message is not encrypted".to_string())),
     };
 
@@ -571,33 +571,7 @@ pub fn decrypt_bytes_on_card(
     let card_fp = get_card_decryption_fingerprint(ident)?;
     let enc_key_info = get_encryption_key_info(&public_key, &card_fp)?;
 
-    let mut session_key: Option<PlainSessionKey> = None;
-
-    for esk in &esk_packets {
-        if let Esk::PublicKeyEncryptedSessionKey(pkesk) = esk {
-            // Check if this PKESK matches our encryption key
-            if pkesk.match_identity(&enc_key_info) {
-                // Extract encrypted values and decrypt on card
-                let values = pkesk.values().map_err(|e| Error::Crypto(e.to_string()))?;
-
-                let esk_type = match pkesk.version() {
-                    PkeskVersion::V3 => EskType::V3_4,
-                    PkeskVersion::V6 => EskType::V6,
-                    _ => continue,
-                };
-
-                // Decrypt the session key on the card
-                let decrypted =
-                    decrypt_session_key_on_card(values, &enc_key_info, pin, esk_type, ident)?;
-
-                session_key = Some(decrypted);
-                break;
-            }
-        }
-    }
-
-    let session_key = session_key
-        .ok_or_else(|| Error::Crypto("No matching PKESK found for card key".to_string()))?;
+    let session_key = card_message_session_key(esk_packets, &enc_key_info, pin, ident)?;
 
     // Decrypt the message with the session key
     let decrypted = decrypt_message_bounded(message, &session_key, false, data.len())?;
@@ -704,6 +678,34 @@ fn get_encryption_key_info(
     Err(Error::Crypto(
         "No usable encryption key matches card decryption slot".to_string(),
     ))
+}
+
+/// Compare every successful card decryption of a matching PKESK before
+/// accepting the session key, as rPGP does for software key rings.
+fn card_message_session_key(
+    esk_packets: &[Esk],
+    key_info: &EncryptionKeyInfo,
+    pin: &[u8],
+    ident: Option<&str>,
+) -> Result<PlainSessionKey> {
+    let mut selected = None;
+    for esk in esk_packets {
+        let Esk::PublicKeyEncryptedSessionKey(pkesk) = esk else {
+            continue;
+        };
+        if !pkesk.match_identity(key_info) {
+            continue;
+        }
+        let values = pkesk.values().map_err(|e| Error::Crypto(e.to_string()))?;
+        let esk_type = match pkesk.version() {
+            PkeskVersion::V3 => EskType::V3_4,
+            PkeskVersion::V6 => EskType::V6,
+            _ => continue,
+        };
+        let candidate = decrypt_session_key_on_card(values, key_info, pin, esk_type, ident)?;
+        accept_matching_session_key(&mut selected, candidate)?;
+    }
+    selected.ok_or_else(|| Error::Crypto("No matching PKESK found for card key".into()))
 }
 
 fn get_card_decryption_fingerprint(ident: Option<&str>) -> Result<String> {
@@ -2283,33 +2285,13 @@ where
     };
 
     let esk_packets = match &message {
-        Message::Encrypted { esk, .. } => esk.clone(),
+        Message::Encrypted { esk, .. } => esk,
         _ => return Err(Error::Crypto("Message is not encrypted".to_string())),
     };
 
     let card_fp = get_card_decryption_fingerprint(ident)?;
     let enc_key_info = get_encryption_key_info(&public_key, &card_fp)?;
-    let mut session_key: Option<PlainSessionKey> = None;
-
-    for esk in &esk_packets {
-        if let Esk::PublicKeyEncryptedSessionKey(pkesk) = esk {
-            if pkesk.match_identity(&enc_key_info) {
-                let values = pkesk.values().map_err(|e| Error::Crypto(e.to_string()))?;
-                let esk_type = match pkesk.version() {
-                    PkeskVersion::V3 => EskType::V3_4,
-                    PkeskVersion::V6 => EskType::V6,
-                    _ => continue,
-                };
-                let decrypted =
-                    decrypt_session_key_on_card(values, &enc_key_info, pin, esk_type, ident)?;
-                session_key = Some(decrypted);
-                break;
-            }
-        }
-    }
-
-    let session_key = session_key
-        .ok_or_else(|| Error::Crypto("No matching PKESK found for card key".to_string()))?;
+    let session_key = card_message_session_key(esk_packets, &enc_key_info, pin, ident)?;
 
     let decrypted = decrypt_message_bounded(message, &session_key, false, data.len())?;
 

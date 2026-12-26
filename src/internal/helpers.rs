@@ -378,6 +378,22 @@ pub(crate) const MAX_COMPRESSION_LAYERS: usize = 8;
 pub(crate) const MAX_MESSAGE_SIGNATURE_PACKETS: usize = 512;
 pub(crate) const MAX_MESSAGE_PACKETS: usize = 4_096;
 
+/// All successfully recovered PKESKs for one message must carry the same key.
+/// rPGP enforces this when it decrypts a message through its key ring.
+pub(crate) fn accept_matching_session_key(
+    selected: &mut Option<pgp::composed::PlainSessionKey>,
+    candidate: pgp::composed::PlainSessionKey,
+) -> Result<()> {
+    match selected {
+        Some(first) if first != &candidate => Err(Error::Crypto("Decryption failed".into())),
+        Some(_) => Ok(()),
+        None => {
+            *selected = Some(candidate);
+            Ok(())
+        }
+    }
+}
+
 pub(crate) fn check_message_signature_count(count: usize) -> Result<()> {
     if count > MAX_MESSAGE_SIGNATURE_PACKETS {
         return Err(Error::InvalidInput(format!(
