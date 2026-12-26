@@ -702,7 +702,11 @@ fn card_message_session_key(
             PkeskVersion::V6 => EskType::V6,
             _ => continue,
         };
-        let candidate = decrypt_session_key_on_card(values, key_info, pin, esk_type, ident)?;
+        let candidate = match decrypt_session_key_on_card(values, key_info, pin, esk_type, ident) {
+            Ok(candidate) => candidate,
+            Err(Error::Crypto(_)) => continue,
+            Err(error) => return Err(error),
+        };
         accept_matching_session_key(&mut selected, candidate)?;
     }
     selected.ok_or_else(|| Error::Crypto("No matching PKESK found for card key".into()))
