@@ -552,7 +552,7 @@ fn check_trailing_packets_bounded(
         .map_err(|e| Error::Crypto(e.to_string()))? as usize;
         if size > *remaining {
             return Err(Error::InvalidInput(
-                "OpenPGP trailing packets exceed maximum allowed size".into(),
+                "OpenPGP trailing packet data exceeds maximum allowed size".into(),
             ));
         }
         *remaining -= size;
