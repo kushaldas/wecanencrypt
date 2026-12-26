@@ -23,6 +23,28 @@ use crate::internal::{
     verification_scope, VerificationScope,
 };
 
+/// Keep decryption failures indistinguishable after parsing untrusted
+/// ciphertext. Resource bounds remain actionable for callers.
+fn normalize_decryption_error(error: Error) -> Error {
+    match error {
+        Error::InvalidInput(message)
+            if message.starts_with("OpenPGP ") && message.contains(" exceeds maximum ") =>
+        {
+            Error::InvalidInput(message)
+        }
+        _ => Error::Crypto("Decryption failed".into()),
+    }
+}
+
+fn parse_encrypted_message(ciphertext: &[u8]) -> Result<Message<'_>> {
+    match Message::from_armor(Cursor::new(ciphertext)) {
+        Ok((message, _)) => Ok(message),
+        Err(_) => {
+            Message::from_bytes(ciphertext).map_err(|_| Error::Crypto("Decryption failed".into()))
+        }
+    }
+}
+
 /// Recover a PKESK session key without parsing the encrypted packet stream.
 /// This follows rPGP's PKESK order and tries the primary key and then subkeys.
 fn message_session_key(
@@ -98,11 +120,9 @@ fn decrypt_software_message_bounded<'a>(
             &session_key,
             allow_legacy,
             ciphertext.len(),
-        )?;
-        let fresh = match Message::from_armor(Cursor::new(ciphertext)) {
-            Ok((msg, _)) => msg,
-            Err(_) => Message::from_bytes(ciphertext).map_err(|e| Error::Parse(e.to_string()))?,
-        };
+        )
+        .map_err(normalize_decryption_error)?;
+        let fresh = parse_encrypted_message(ciphertext)?;
         let options = if allow_legacy {
             pgp::composed::DecryptionOptions::new().enable_legacy()
         } else {
@@ -119,6 +139,7 @@ fn decrypt_software_message_bounded<'a>(
             .map_err(|_| Error::Crypto("Decryption failed".into()))
     } else {
         decrypt_message_bounded(message, &session_key, allow_legacy, ciphertext.len())
+            .map_err(normalize_decryption_error)
     }
 }
 
@@ -219,11 +240,8 @@ pub fn decrypt_with_key(
     let password: Password = password.into();
 
     // Parse the encrypted message (try armored first, then binary)
-    check_message_input_metadata(ciphertext)?;
-    let message = match Message::from_armor(Cursor::new(ciphertext)) {
-        Ok((msg, _headers)) => msg,
-        Err(_) => Message::from_bytes(ciphertext).map_err(|e| Error::Parse(e.to_string()))?,
-    };
+    check_message_input_metadata(ciphertext).map_err(normalize_decryption_error)?;
+    let message = parse_encrypted_message(ciphertext)?;
 
     // Scan the decrypted packet stream before rPGP constructs a signed Message.
     let decrypted =
@@ -231,9 +249,10 @@ pub fn decrypt_with_key(
 
     // Handle compression (bounded depth) and read plaintext with a strict
     // upper bound to prevent decompression bombs (OOM DoS).
-    let (mut decompressed, was_compressed) = decompress_message_bounded(decrypted)?;
+    let (mut decompressed, was_compressed) =
+        decompress_message_bounded(decrypted).map_err(normalize_decryption_error)?;
     let max_bytes = message_payload_limit(was_compressed, ciphertext.len());
-    read_message_bounded(&mut decompressed, max_bytes)
+    read_message_bounded(&mut decompressed, max_bytes).map_err(normalize_decryption_error)
 }
 
 /// Outcome of [`decrypt_and_verify`].
@@ -333,21 +352,20 @@ where
     let password: Password = password.into();
 
     // Parse the encrypted message (try armored first, then binary).
-    check_message_input_metadata(ciphertext)?;
-    let message = match Message::from_armor(Cursor::new(ciphertext)) {
-        Ok((msg, _headers)) => msg,
-        Err(_) => Message::from_bytes(ciphertext).map_err(|e| Error::Parse(e.to_string()))?,
-    };
+    check_message_input_metadata(ciphertext).map_err(normalize_decryption_error)?;
+    let message = parse_encrypted_message(ciphertext)?;
 
     let decrypted =
         decrypt_software_message_bounded(message, &secret_key, &password, ciphertext, false)?;
 
-    let (mut decompressed, was_compressed) = decompress_message_bounded(decrypted)?;
+    let (mut decompressed, was_compressed) =
+        decompress_message_bounded(decrypted).map_err(normalize_decryption_error)?;
     let max_bytes = message_payload_limit(was_compressed, ciphertext.len());
 
     // Drain the message with a strict size cap to prevent decompression bombs
     // while populating the internal hash state needed by inner verification.
-    let plaintext = read_message_bounded(&mut decompressed, max_bytes)?;
+    let plaintext =
+        read_message_bounded(&mut decompressed, max_bytes).map_err(normalize_decryption_error)?;
 
     let signature = inspect_inner_signatures(&decompressed, &mut resolve_signer)?;
 
@@ -568,8 +586,109 @@ pub fn decrypt_reader_to_file<R: Read>(
 mod tests {
     use super::*;
     use crate::{
-        create_key_simple, encrypt_bytes_to_multiple, sign_and_encrypt_to_multiple, sign_bytes,
+        create_key_simple, encrypt_bytes, encrypt_bytes_to_multiple, sign_and_encrypt_to_multiple,
+        sign_bytes,
     };
+    use pgp::composed::{MessageBuilder, RawSessionKey};
+    use pgp::crypto::hash::HashAlgorithm;
+    use pgp::crypto::sym::SymmetricKeyAlgorithm;
+    use pgp::packet::{
+        PacketParser, PacketTrait, PublicKeyEncryptedSessionKey, SymEncryptedProtectedData,
+    };
+    use pgp::ser::Serialize;
+    use pgp::types::Tag;
+
+    fn assert_uniform_decryption_failure(secret_key: &[u8], ciphertext: &[u8], password: &str) {
+        assert!(matches!(
+            decrypt_bytes(secret_key, ciphertext, password),
+            Err(Error::Crypto(message)) if message == "Decryption failed"
+        ));
+        assert!(matches!(
+            decrypt_and_verify(secret_key, ciphertext, password, |_| None),
+            Err(Error::Crypto(message)) if message == "Decryption failed"
+        ));
+    }
+
+    fn with_outer_signature(secret_key: &SignedSecretKey, ciphertext: &[u8]) -> Vec<u8> {
+        let mut rng = rand::rng();
+        let mut builder = MessageBuilder::from_bytes("", b"placeholder".to_vec());
+        builder.sign(
+            &secret_key.secret_subkeys[1].key,
+            Password::from("pw"),
+            HashAlgorithm::Sha256,
+        );
+        let signed = builder.to_vec(&mut rng).unwrap();
+        let mut prefix = Vec::new();
+        let mut suffix = Vec::new();
+        let mut packets = PacketParser::new(Cursor::new(signed));
+        while let Some(packet) = packets.next_ref() {
+            let mut packet = packet.unwrap();
+            let tag = packet.packet_header().tag();
+            let header = packet.packet_header();
+            let mut body = Vec::new();
+            packet.read_to_end(&mut body).unwrap();
+            let output = match tag {
+                Tag::OnePassSignature => &mut prefix,
+                Tag::Signature => &mut suffix,
+                _ => continue,
+            };
+            header.to_writer(output).unwrap();
+            output.extend_from_slice(&body);
+        }
+        assert!(!prefix.is_empty() && !suffix.is_empty());
+        prefix.extend_from_slice(ciphertext);
+        prefix.extend_from_slice(&suffix);
+        prefix
+    }
+
+    #[test]
+    fn decryption_failures_hide_failure_stage() {
+        let key = create_key_simple("pw", &["Alice <a@example.com>"]).unwrap();
+        let secret = parse_secret_key(&key.secret_key).unwrap();
+        let ciphertext = encrypt_bytes(key.public_key.as_bytes(), b"hello", false).unwrap();
+
+        assert_uniform_decryption_failure(&key.secret_key, &ciphertext, "wrong-pw");
+        assert_uniform_decryption_failure(&key.secret_key, &[0x00], "pw");
+
+        let mut bad_tag = ciphertext.clone();
+        *bad_tag.last_mut().unwrap() ^= 0x80;
+        assert_uniform_decryption_failure(&key.secret_key, &bad_tag, "pw");
+
+        let mut trailing_packet = ciphertext.clone();
+        trailing_packet.extend_from_slice(&[0xCB, 7, b'b', 0, 0, 0, 0, 0, b'x']);
+        assert_uniform_decryption_failure(&key.secret_key, &trailing_packet, "pw");
+
+        // The encrypted payload authenticates, but its inner packet header is
+        // invalid. Parsing it must disclose no more than a failed key lookup.
+        let session_key = RawSessionKey::from(vec![0x42; 32]);
+        let pkesk = PublicKeyEncryptedSessionKey::from_session_key_v3(
+            &mut rand::rng(),
+            &session_key,
+            SymmetricKeyAlgorithm::AES256,
+            &secret.to_public_key().public_subkeys[0],
+            false,
+        )
+        .unwrap();
+        let edata = SymEncryptedProtectedData::encrypt_seipdv1(
+            &mut rand::rng(),
+            SymmetricKeyAlgorithm::AES256,
+            session_key.as_ref(),
+            &[0x00],
+        )
+        .unwrap();
+        let mut malformed_inner = Vec::new();
+        pkesk.to_writer_with_header(&mut malformed_inner).unwrap();
+        edata.to_writer_with_header(&mut malformed_inner).unwrap();
+        assert_uniform_decryption_failure(&key.secret_key, &malformed_inner, "pw");
+
+        // A signed outer message takes a separate preflight branch.
+        let signed_bad_tag = with_outer_signature(&secret, &bad_tag);
+        assert!(matches!(
+            Message::from_bytes(Cursor::new(&signed_bad_tag)).unwrap(),
+            Message::Signed { .. }
+        ));
+        assert_uniform_decryption_failure(&key.secret_key, &signed_bad_tag, "pw");
+    }
 
     /// Encrypt-only ciphertext should decrypt and report Unsigned.
     #[test]
