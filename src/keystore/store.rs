@@ -14,7 +14,7 @@ use pgp::types::{KeyDetails, KeyVersion, Timestamp};
 use crate::error::{Error, Result};
 use crate::internal::{
     extract_uid_email, fingerprint_to_hex, parse_key, public_key_to_armored,
-    system_time_to_datetime, verified_primary_revocation,
+    summary_primary_uid_at, system_time_to_datetime, verified_primary_revocation,
 };
 use crate::parse::parse_key_bytes;
 use crate::types::{KeyInfo, KeySummary, SubkeySummary, UserIdSummary};
@@ -200,12 +200,14 @@ impl KeyStore {
             }
         }
 
-        // Get primary UID
-        let primary_uid = public_key
-            .details
-            .users
-            .first()
-            .map(|u| String::from_utf8_lossy(u.id.id()).to_string());
+        // Cache a display UID from verified live state, never from a revoked
+        // or unverified packet that happens to come first.
+        let primary_uid = summary_primary_uid_at(
+            &public_key.primary_key,
+            &public_key.details,
+            Timestamp::now(),
+        )
+        .map(|uid| String::from_utf8_lossy(uid).to_string());
 
         // Summary-view fields (schema v4). Computing these at insert
         // time means `list_keys_summary` / `get_key_summary` never have

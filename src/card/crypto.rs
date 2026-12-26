@@ -16,12 +16,16 @@ use super::get_card_backend;
 use super::types::CardError;
 use crate::error::{Error, Result};
 use crate::internal::{
-    authoritative_direct_signature, can_primary_certify, can_primary_sign,
-    most_recent_verified_binding_sig, most_recent_verified_binding_sig_with_backsig_budgeted,
-    parse_public_key, select_verified_renewal_backsig, subkey_binding_can_encrypt,
-    subkey_binding_can_sign, validate_primary_key_signing_usage,
-    verified_usable_subkey_binding_budgeted, verify_self_certification, RenewalBacksigBudget,
-    SigningKeyUsage, MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS, MAX_RENEWAL_BACKSIG_VERIFY_ATTEMPTS,
+    accept_matching_session_key, authoritative_direct_signature, can_primary_certify,
+    can_primary_sign, check_message_input_metadata, decompress_message_bounded,
+    decrypt_message_bounded, equivalent_binding_for_renewal, is_certification_signature,
+    is_subkey_revoked, keyid_to_hex, message_payload_limit, most_recent_verified_binding_sig,
+    most_recent_verified_binding_sig_with_backsig_budgeted, normalize_subkey_fingerprint_selectors,
+    parse_public_key, read_message_bounded, renewal_binding_timestamp_after,
+    select_verified_renewal_backsig, subkey_binding_can_encrypt, subkey_binding_can_sign,
+    subkey_matches_fingerprint_selector, uid_renewal_template, validate_primary_key_signing_usage,
+    verified_uid_states_at, verified_usable_subkey_binding_budgeted, verify_self_certification,
+    RenewalBacksigBudget, SigningKeyUsage, MAX_RENEWAL_BACKSIG_VERIFY_ATTEMPTS,
 };
 use pgp::composed::{
     CleartextSignedMessage, DetachedSignature, Esk, Message, MessageBuilder, PlainSessionKey,
@@ -110,6 +114,11 @@ struct SigningKeyInfo {
     hash_alg: HashAlgorithm,
 }
 
+fn card_primary_authorized_for_usage(public_key: &SignedPublicKey, usage: SigningKeyUsage) -> bool {
+    can_primary_sign(public_key)
+        || (usage == SigningKeyUsage::KeyMaintenance && can_primary_certify(public_key))
+}
+
 /// Get signing key info by matching the card's signing slot fingerprint against the public key.
 ///
 /// This queries the card to get the actual fingerprint of the key in the signing slot,
@@ -127,10 +136,7 @@ fn get_signing_key_info(
     // Try to match against the primary key
     let primary = &public_key.primary_key;
     let primary_fp = hex::encode(primary.fingerprint().as_bytes());
-    // For card operations, allow the primary key if it has the Certify flag
-    // (not just Sign), because the user explicitly uploaded it to the signing slot.
-    // A Certify-capable key can algorithmically produce signatures.
-    let primary_can_sign = can_primary_sign(public_key) || can_primary_certify(public_key);
+    let primary_can_sign = card_primary_authorized_for_usage(public_key, usage);
     if primary_fp == card_fp && can_sign(primary.public_params()) && primary_can_sign {
         let params = primary.public_params();
         let hash_alg = select_hash_for_params(params);
@@ -144,7 +150,7 @@ fn get_signing_key_info(
     }
 
     // Try to match against subkeys
-    let mut backsig_budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
+    let mut policy_budget = crate::internal::PolicyVerifyBudget::default();
     for subkey in &public_key.public_subkeys {
         let key = &subkey.key;
         let subkey_fp = hex::encode(key.fingerprint().as_bytes());
@@ -157,7 +163,7 @@ fn get_signing_key_info(
             &public_key.primary_key,
             subkey,
             allow_expired,
-            &mut backsig_budget,
+            &mut policy_budget,
         ) else {
             continue;
         };
@@ -549,14 +555,15 @@ pub fn decrypt_bytes_on_card(
     )?;
 
     // Parse the encrypted message (try armored first, then binary)
+    check_message_input_metadata(data)?;
     let message = match Message::from_armor(Cursor::new(data)) {
         Ok((msg, _headers)) => msg,
         Err(_) => Message::from_bytes(data).map_err(|e| Error::Parse(e.to_string()))?,
     };
 
     // Extract the encrypted message with its ESK packets
-    let (esk_packets, _edata) = match &message {
-        Message::Encrypted { esk, edata, .. } => (esk.clone(), edata),
+    let esk_packets = match &message {
+        Message::Encrypted { esk, .. } => esk,
         _ => return Err(Error::Crypto("Message is not encrypted".to_string())),
     };
 
@@ -564,52 +571,16 @@ pub fn decrypt_bytes_on_card(
     let card_fp = get_card_decryption_fingerprint(ident)?;
     let enc_key_info = get_encryption_key_info(&public_key, &card_fp)?;
 
-    let mut session_key: Option<PlainSessionKey> = None;
-
-    for esk in &esk_packets {
-        if let Esk::PublicKeyEncryptedSessionKey(pkesk) = esk {
-            // Check if this PKESK matches our encryption key
-            if pkesk.match_identity(&enc_key_info) {
-                // Extract encrypted values and decrypt on card
-                let values = pkesk.values().map_err(|e| Error::Crypto(e.to_string()))?;
-
-                let esk_type = match pkesk.version() {
-                    PkeskVersion::V3 => EskType::V3_4,
-                    PkeskVersion::V6 => EskType::V6,
-                    _ => continue,
-                };
-
-                // Decrypt the session key on the card
-                let decrypted =
-                    decrypt_session_key_on_card(values, &enc_key_info, pin, esk_type, ident)?;
-
-                session_key = Some(decrypted);
-                break;
-            }
-        }
-    }
-
-    let session_key = session_key
-        .ok_or_else(|| Error::Crypto("No matching PKESK found for card key".to_string()))?;
+    let session_key = card_message_session_key(esk_packets, &enc_key_info, pin, ident)?;
 
     // Decrypt the message with the session key
-    let decrypted = message
-        .decrypt_with_session_key(session_key)
-        .map_err(|e| Error::Crypto(e.to_string()))?;
+    let decrypted = decrypt_message_bounded(message, &session_key, false, data.len())?;
 
-    // Handle compression if present
-    let mut decompressed = if decrypted.is_compressed() {
-        decrypted
-            .decompress()
-            .map_err(|e| Error::Crypto(e.to_string()))?
-    } else {
-        decrypted
-    };
-
-    // Extract the plaintext data
-    decompressed
-        .as_data_vec()
-        .map_err(|e| Error::Crypto(e.to_string()))
+    // Handle compression (bounded depth) and read plaintext with a strict cap
+    // to prevent decompression bombs (OOM DoS).
+    let (mut decompressed, was_compressed) = decompress_message_bounded(decrypted)?;
+    let max_bytes = message_payload_limit(was_compressed, data.len());
+    read_message_bounded(&mut decompressed, max_bytes)
 }
 
 /// Encryption key info extracted from a public key
@@ -663,7 +634,7 @@ fn get_encryption_key_info(
     public_key: &SignedPublicKey,
     card_fp: &str,
 ) -> Result<EncryptionKeyInfo> {
-    let mut backsig_budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
+    let mut policy_budget = crate::internal::PolicyVerifyBudget::default();
     for subkey in &public_key.public_subkeys {
         let key = &subkey.key;
         if !hex::encode(key.fingerprint().as_bytes()).eq_ignore_ascii_case(card_fp)
@@ -677,7 +648,7 @@ fn get_encryption_key_info(
         let Some(binding) = most_recent_verified_binding_sig_with_backsig_budgeted(
             &public_key.primary_key,
             subkey,
-            &mut backsig_budget,
+            &mut policy_budget,
         ) else {
             continue;
         };
@@ -707,6 +678,34 @@ fn get_encryption_key_info(
     Err(Error::Crypto(
         "No usable encryption key matches card decryption slot".to_string(),
     ))
+}
+
+/// Compare every successful card decryption of a matching PKESK before
+/// accepting the session key, as rPGP does for software key rings.
+fn card_message_session_key(
+    esk_packets: &[Esk],
+    key_info: &EncryptionKeyInfo,
+    pin: &[u8],
+    ident: Option<&str>,
+) -> Result<PlainSessionKey> {
+    let mut selected = None;
+    for esk in esk_packets {
+        let Esk::PublicKeyEncryptedSessionKey(pkesk) = esk else {
+            continue;
+        };
+        if !pkesk.match_identity(key_info) {
+            continue;
+        }
+        let values = pkesk.values().map_err(|e| Error::Crypto(e.to_string()))?;
+        let esk_type = match pkesk.version() {
+            PkeskVersion::V3 => EskType::V3_4,
+            PkeskVersion::V6 => EskType::V6,
+            _ => continue,
+        };
+        let candidate = decrypt_session_key_on_card(values, key_info, pin, esk_type, ident)?;
+        accept_matching_session_key(&mut selected, candidate)?;
+    }
+    selected.ok_or_else(|| Error::Crypto("No matching PKESK found for card key".into()))
 }
 
 fn get_card_decryption_fingerprint(ident: Option<&str>) -> Result<String> {
@@ -1346,22 +1345,6 @@ fn build_card_subkey_renewal_subpackets(
     Ok((new_hashed_subpackets, new_unhashed_subpackets))
 }
 
-/// Select the most recent cryptographically verified self-certification on
-/// `signed_user` issued by `primary`.
-fn most_recent_verified_uid_self_cert<'a>(
-    primary: &pgp::packet::PublicKey,
-    signed_user: &'a pgp::types::SignedUser,
-) -> Option<&'a Signature> {
-    signed_user
-        .signatures
-        .iter()
-        .filter(|sig| sig.is_certification())
-        .filter(|sig| {
-            verify_self_certification(sig, primary, pgp::types::Tag::UserId, &signed_user.id)
-        })
-        .max_by_key(|sig| sig.created().map(|t| t.as_secs()).unwrap_or(0))
-}
-
 fn card_primary_renewal_template<'a>(
     public_key: &'a SignedPublicKey,
     now: &mut Timestamp,
@@ -1403,6 +1386,24 @@ fn direct_signatures_with_renewal(
         signatures.push(signature);
     }
     signatures.extend(existing.iter().cloned());
+    signatures
+}
+
+fn uid_signatures_with_renewal(
+    primary: &pgp::packet::PublicKey,
+    user: &pgp::types::SignedUser,
+    renewal: Signature,
+) -> Vec<Signature> {
+    let mut signatures = vec![renewal];
+    for existing in &user.signatures {
+        // rPGP includes CertRevocation in `is_certification`, so use the
+        // narrower predicate to retain revocations on reactivated UIDs.
+        let is_verified_self_cert = is_certification_signature(existing)
+            && verify_self_certification(existing, primary, pgp::types::Tag::UserId, &user.id);
+        if !is_verified_self_cert {
+            signatures.push(existing.clone());
+        }
+    }
     signatures
 }
 
@@ -1462,17 +1463,18 @@ pub fn update_primary_expiry_on_card(
         &public_key.details.direct_signatures,
     );
 
-    // Update the most recent cryptographically verified self-certification for
-    // each user ID while preserving third-party certifications and revocations.
+    // Renew each certified UID packet from its grouped live certification
+    // while preserving third-party certifications and revocations.
     let mut new_users: Vec<pgp::types::SignedUser> = Vec::new();
+    let uid_states = verified_uid_states_at(&public_key.primary_key, &public_key.details, now_ts);
 
     for signed_user in &public_key.details.users {
+        let state = uid_states.get(signed_user.id.id());
         let Some(existing_self_sig) =
-            most_recent_verified_uid_self_cert(&public_key.primary_key, signed_user)
+            uid_renewal_template(&public_key.primary_key, signed_user, state)
         else {
-            return Err(Error::Crypto(
-                "No verified self-certification signature found".to_string(),
-            ));
+            new_users.push(signed_user.clone());
+            continue;
         };
 
         let existing_config = existing_self_sig
@@ -1501,22 +1503,7 @@ pub fn update_primary_expiry_on_card(
             )
             .map_err(|e| Error::Crypto(e.to_string()))?;
 
-        let mut combined_sigs = vec![sig];
-        for existing_sig in &signed_user.signatures {
-            // Preserve revocations and third-party certifications; only older
-            // verified self-certifications are replaced by the renewal.
-            let is_verified_self_cert = existing_sig.is_certification()
-                && verify_self_certification(
-                    existing_sig,
-                    &public_key.primary_key,
-                    Tag::UserId,
-                    &signed_user.id,
-                );
-            if !is_verified_self_cert {
-                combined_sigs.push(existing_sig.clone());
-            }
-        }
-
+        let combined_sigs = uid_signatures_with_renewal(&public_key.primary_key, signed_user, sig);
         new_users.push(pgp::types::SignedUser::new(
             signed_user.id.clone(),
             combined_sigs,
@@ -1562,9 +1549,12 @@ pub fn update_primary_expiry_on_card(
 ///
 /// # Fingerprint Matching
 ///
-/// Fingerprints are matched case-insensitively. Partial fingerprint matches
-/// are supported (useful for matching by short key ID), but providing full
-/// 40-character fingerprints is recommended for accuracy.
+/// Selectors are matched case-insensitively (ignoring spaces and an optional
+/// `0x` prefix) and must be either a 16-hex-character long key ID, a
+/// 40-hex-character V4 fingerprint, or a 64-hex-character V6 fingerprint.
+/// Empty, shorter, or non-hex selectors return [`Error::InvalidInput`] before
+/// any card I/O. Attempting to renew a revoked subkey returns
+/// [`Error::KeyRevoked`].
 ///
 /// # Arguments
 ///
@@ -1614,46 +1604,61 @@ pub fn update_subkeys_expiry_on_card(
     use pgp::types::{ExpirationDuration, KeyDetails};
 
     let public_key = parse_public_key(certdata)?;
+    // Validate fingerprint selectors before performing any card I/O.
+    let normalized_fps = normalize_subkey_fingerprint_selectors(fingerprints)?;
+    for subkey in &public_key.public_subkeys {
+        let subkey_fp = hex::encode(subkey.key.fingerprint().as_bytes()).to_uppercase();
+        let subkey_key_id = keyid_to_hex(&subkey.key);
+        if subkey_matches_fingerprint_selector(&subkey_fp, &subkey_key_id, &normalized_fps)
+            && is_subkey_revoked(&public_key.primary_key, subkey)
+        {
+            return Err(Error::KeyRevoked);
+        }
+    }
     let card_signer = get_primary_key_for_card_signing(&public_key, pin, ident)?;
 
     let password = pgp::types::Password::from(""); // Not used for card signing
 
-    // Normalize fingerprints for comparison (uppercase, no spaces)
-    let normalized_fps: Vec<String> = fingerprints
-        .iter()
-        .map(|fp| fp.to_uppercase().replace(" ", ""))
-        .collect();
-
-    let now_ts = Timestamp::now();
-    let now_secs: u64 = now_ts.as_secs() as u64;
-
     // Share one finite embedded back-signature verification budget across all
     // subkeys renewed in this call, matching software `update_subkeys_expiry`.
     let mut backsig_budget = RenewalBacksigBudget::new(MAX_RENEWAL_BACKSIG_VERIFY_ATTEMPTS);
+    let mut binding_budget = crate::internal::PolicyVerifyBudget::default();
 
     // Update public subkeys
     let mut new_public_subkeys = Vec::new();
     for subkey in &public_key.public_subkeys {
         let subkey_fp = hex::encode(subkey.key.fingerprint().as_bytes()).to_uppercase();
-        let should_update = normalized_fps
-            .iter()
-            .any(|fp| subkey_fp.contains(fp) || fp.contains(&subkey_fp));
+        let subkey_key_id = keyid_to_hex(&subkey.key);
+        let should_update =
+            subkey_matches_fingerprint_selector(&subkey_fp, &subkey_key_id, &normalized_fps);
 
         if should_update {
+            // Select the most recent cryptographically verified binding signature.
+            let existing_binding_sig = most_recent_verified_binding_sig(
+                &public_key.primary_key,
+                subkey,
+                &mut binding_budget,
+            )
+            .ok_or_else(|| {
+                Error::Crypto("No verified binding signature found for subkey".to_string())
+            })?;
+            let existing_binding_sig = equivalent_binding_for_renewal(
+                &public_key.primary_key,
+                &subkey.key,
+                &subkey.signatures,
+                existing_binding_sig,
+                &mut backsig_budget,
+            )?;
+            let now_ts = renewal_binding_timestamp_after(existing_binding_sig)?;
             // Calculate duration from subkey creation to (now + expirytime)
+            // after any same-second wait, so the requested lifetime is exact.
             let creation_secs: u64 = subkey.key.created_at().as_secs() as u64;
-            let expiry_secs = now_secs
+            let expiry_secs = u64::from(now_ts.as_secs())
                 .saturating_sub(creation_secs)
                 .saturating_add(expirytime);
             let expiry_duration =
                 ExpirationDuration::try_from(std::time::Duration::from_secs(expiry_secs))
                     .map_err(|e| Error::InvalidInput(e.to_string()))?;
-
-            // Select the most recent cryptographically verified binding signature.
-            let existing_binding_sig =
-                most_recent_verified_binding_sig(&public_key.primary_key, subkey).ok_or_else(
-                    || Error::Crypto("No verified binding signature found for subkey".to_string()),
-                )?;
 
             let (new_hashed_subpackets, new_unhashed_subpackets) =
                 build_card_subkey_renewal_subpackets(
@@ -1680,14 +1685,9 @@ pub fn update_subkeys_expiry_on_card(
                 )
                 .map_err(|e| Error::Crypto(e.to_string()))?;
 
-            // Create new subkey with updated signature
+            // Preserve binding history for verification of older signatures.
             let mut new_sigs = vec![sig];
-            // Keep any non-binding signatures (like revocations)
-            for existing_sig in &subkey.signatures {
-                if existing_sig.typ() != Some(SignatureType::SubkeyBinding) {
-                    new_sigs.push(existing_sig.clone());
-                }
-            }
+            new_sigs.extend(subkey.signatures.iter().cloned());
 
             new_public_subkeys.push(pgp::composed::SignedPublicSubKey {
                 key: subkey.key.clone(),
@@ -1844,8 +1844,8 @@ fn get_card_signing_key<'a>(
     ident: Option<&'a str>,
     usage: SigningKeyUsage,
 ) -> Result<CardSigningKey<'a>> {
-    let mut backsig_budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
-    get_card_signing_key_budgeted(public_key, pin, ident, usage, &mut backsig_budget)
+    let mut policy_budget = crate::internal::PolicyVerifyBudget::default();
+    get_card_signing_key_budgeted(public_key, pin, ident, usage, &mut policy_budget)
 }
 
 fn get_card_signing_key_budgeted<'a>(
@@ -1853,7 +1853,7 @@ fn get_card_signing_key_budgeted<'a>(
     pin: &'a [u8],
     ident: Option<&'a str>,
     usage: SigningKeyUsage,
-    backsig_budget: &mut usize,
+    policy_budget: &mut crate::internal::PolicyVerifyBudget,
 ) -> Result<CardSigningKey<'a>> {
     validate_primary_key_signing_usage(public_key, usage)?;
 
@@ -1862,7 +1862,7 @@ fn get_card_signing_key_budgeted<'a>(
     // Try primary first.
     let primary = &public_key.primary_key;
     let primary_fp = hex::encode(primary.fingerprint().as_bytes());
-    let primary_can_sign = can_primary_sign(public_key) || can_primary_certify(public_key);
+    let primary_can_sign = card_primary_authorized_for_usage(public_key, usage);
     if primary_fp == card_fp && can_sign(primary.public_params()) && primary_can_sign {
         let params = primary.public_params();
         let hash_alg = select_hash_for_params(params);
@@ -1894,7 +1894,7 @@ fn get_card_signing_key_budgeted<'a>(
             &public_key.primary_key,
             subkey,
             allow_expired,
-            backsig_budget,
+            policy_budget,
         ) else {
             continue;
         };
@@ -1976,17 +1976,17 @@ pub fn sign_and_encrypt_to_multiple_on_card(
         return Err(Error::InvalidInput("No recipients specified".to_string()));
     }
     let public_key = parse_public_key(signer_public_key)?;
-    let mut backsig_budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
+    let mut policy_budget = crate::internal::PolicyVerifyBudget::default();
     let card_signing_key = get_card_signing_key_budgeted(
         &public_key,
         pin,
         ident,
         SigningKeyUsage::DataSignature,
-        &mut backsig_budget,
+        &mut policy_budget,
     )?;
 
     let (encryption_keys, recipients_version) =
-        crate::encrypt::collect_encryption_keys_budgeted(recipient_keys, &mut backsig_budget)?;
+        crate::encrypt::collect_encryption_keys_budgeted(recipient_keys, &mut policy_budget)?;
 
     let mut rng = rng();
     // CardSigningKey ignores the password (PIN flows through self.pin), but
@@ -2100,12 +2100,12 @@ pub fn sign_and_encrypt_to_multiple_on_card_with_hidden(
     // never depend on a card being plugged in. Running
     // `get_card_signing_key` first would surface a card-comm or
     // fingerprint error instead, hiding the real problem.
-    let mut backsig_budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
+    let mut policy_budget = crate::internal::PolicyVerifyBudget::default();
     let (visible_subkeys, hidden_subkeys, recipients_version) =
         crate::encrypt::collect_visible_and_hidden_keys_budgeted(
             visible_recipient_keys,
             hidden_recipient_keys,
-            &mut backsig_budget,
+            &mut policy_budget,
         )?;
 
     let public_key = parse_public_key(signer_public_key)?;
@@ -2114,7 +2114,7 @@ pub fn sign_and_encrypt_to_multiple_on_card_with_hidden(
         pin,
         ident,
         SigningKeyUsage::DataSignature,
-        &mut backsig_budget,
+        &mut policy_budget,
     )?;
 
     let mut rng = rng();
@@ -2278,57 +2278,29 @@ where
         &public_key.details,
     )?;
 
+    check_message_input_metadata(data)?;
     let message = match Message::from_armor(Cursor::new(data)) {
         Ok((msg, _headers)) => msg,
         Err(_) => Message::from_bytes(data).map_err(|e| Error::Parse(e.to_string()))?,
     };
 
     let esk_packets = match &message {
-        Message::Encrypted { esk, .. } => esk.clone(),
+        Message::Encrypted { esk, .. } => esk,
         _ => return Err(Error::Crypto("Message is not encrypted".to_string())),
     };
 
     let card_fp = get_card_decryption_fingerprint(ident)?;
     let enc_key_info = get_encryption_key_info(&public_key, &card_fp)?;
-    let mut session_key: Option<PlainSessionKey> = None;
+    let session_key = card_message_session_key(esk_packets, &enc_key_info, pin, ident)?;
 
-    for esk in &esk_packets {
-        if let Esk::PublicKeyEncryptedSessionKey(pkesk) = esk {
-            if pkesk.match_identity(&enc_key_info) {
-                let values = pkesk.values().map_err(|e| Error::Crypto(e.to_string()))?;
-                let esk_type = match pkesk.version() {
-                    PkeskVersion::V3 => EskType::V3_4,
-                    PkeskVersion::V6 => EskType::V6,
-                    _ => continue,
-                };
-                let decrypted =
-                    decrypt_session_key_on_card(values, &enc_key_info, pin, esk_type, ident)?;
-                session_key = Some(decrypted);
-                break;
-            }
-        }
-    }
+    let decrypted = decrypt_message_bounded(message, &session_key, false, data.len())?;
 
-    let session_key = session_key
-        .ok_or_else(|| Error::Crypto("No matching PKESK found for card key".to_string()))?;
+    let (mut decompressed, was_compressed) = decompress_message_bounded(decrypted)?;
+    let max_bytes = message_payload_limit(was_compressed, data.len());
 
-    let decrypted = message
-        .decrypt_with_session_key(session_key)
-        .map_err(|e| Error::Crypto(e.to_string()))?;
-
-    let mut decompressed = if decrypted.is_compressed() {
-        decrypted
-            .decompress()
-            .map_err(|e| Error::Crypto(e.to_string()))?
-    } else {
-        decrypted
-    };
-
-    // Drain the message - populates the internal hash state needed by the
-    // inner-signature verifier on a sign-then-encrypted payload.
-    let plaintext = decompressed
-        .as_data_vec()
-        .map_err(|e| Error::Crypto(e.to_string()))?;
+    // Drain the message with a strict size cap to prevent decompression bombs
+    // while populating the internal hash state needed by inner verification.
+    let plaintext = read_message_bounded(&mut decompressed, max_bytes)?;
 
     let signature = crate::decrypt::inspect_inner_signatures(&decompressed, &mut resolve_signer)?;
 
@@ -2347,7 +2319,77 @@ mod tests {
     // before any card I/O - they intentionally run without a card.
 
     use super::*;
-    use crate::{create_key_simple, create_key_v6_simple, get_pub_key, CipherSuite};
+    use crate::{
+        create_key, create_key_simple, create_key_v6_simple, get_pub_key, CipherSuite, SubkeyFlags,
+    };
+
+    #[test]
+    fn card_data_signing_requires_primary_sign_flag() {
+        for public_bytes in [
+            create_key_simple("", &["V4 <v4@example.org>"])
+                .unwrap()
+                .public_key
+                .as_bytes()
+                .to_vec(),
+            create_key_v6_simple("", &["V6 <v6@example.org>"], CipherSuite::Cv25519Modern)
+                .unwrap()
+                .public_key
+                .as_bytes()
+                .to_vec(),
+        ] {
+            let public = parse_public_key(&public_bytes).unwrap();
+            assert!(!card_primary_authorized_for_usage(
+                &public,
+                SigningKeyUsage::DataSignature
+            ));
+            assert!(card_primary_authorized_for_usage(
+                &public,
+                SigningKeyUsage::KeyMaintenance
+            ));
+        }
+
+        let signable = create_key(
+            "",
+            &["Signer <signer@example.org>"],
+            CipherSuite::Cv25519,
+            None,
+            None,
+            None,
+            SubkeyFlags::encryption_only(),
+            true,
+            true,
+        )
+        .unwrap();
+        let public = parse_public_key(signable.public_key.as_bytes()).unwrap();
+        assert!(card_primary_authorized_for_usage(
+            &public,
+            SigningKeyUsage::DataSignature
+        ));
+    }
+
+    #[test]
+    fn card_uid_renewal_retains_verified_revocation() {
+        let generated = create_key_simple("", &["Alice <alice@example.org>"]).unwrap();
+        let revoked =
+            crate::revoke_uid(&generated.secret_key, "Alice <alice@example.org>", "").unwrap();
+        let public = parse_public_key(get_pub_key(&revoked).unwrap().as_bytes()).unwrap();
+        let user = &public.details.users[0];
+        let original = user
+            .signatures
+            .iter()
+            .find(|sig| is_certification_signature(sig))
+            .unwrap()
+            .clone();
+        let signatures = uid_signatures_with_renewal(&public.primary_key, user, original);
+        assert_eq!(signatures.len(), 2);
+        assert_eq!(
+            signatures
+                .iter()
+                .filter(|sig| sig.typ() == Some(SignatureType::CertRevocation))
+                .count(),
+            1
+        );
+    }
 
     #[test]
     fn card_primary_renewal_requires_v6_direct_signature_and_prefers_live_template() {
@@ -2383,7 +2425,7 @@ mod tests {
                 secret.primary_key.public_key(),
             )
             .unwrap();
-        public.details.direct_signatures.push(future);
+        public.details.direct_signatures.push(future.clone());
         let history = public.details.direct_signatures.clone();
         let renewed = direct_signatures_with_renewal(Some(live.clone()), &history);
         assert_eq!(&renewed[1..], history);
@@ -2398,6 +2440,10 @@ mod tests {
         let mut same_second = previous;
         card_primary_renewal_template(&public, &mut same_second).unwrap();
         assert!(same_second > previous);
+
+        public.details.direct_signatures = vec![future];
+        let mut at = now;
+        assert!(card_primary_renewal_template(&public, &mut at).is_err());
 
         public.details.direct_signatures.clear();
         let mut at = now;

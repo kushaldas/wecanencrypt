@@ -35,7 +35,7 @@ use crate::error::{Error, Result};
 use crate::internal::{
     subkey_binding_can_authenticate, subkey_binding_can_encrypt, subkey_binding_can_sign,
     verified_usable_secret_subkey_binding_budgeted,
-    verified_usable_secret_subkey_binding_matching_budgeted, MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS,
+    verified_usable_secret_subkey_binding_matching_budgeted,
 };
 use pgp::composed::SignedSecretKey;
 use pgp::types::{KeyDetails, Password, PlainSecretParams, PublicParams};
@@ -231,7 +231,7 @@ fn find_subkey_by_fingerprint(
     }
 
     // Search in subkeys using the same binding policy as automatic upload.
-    let mut backsig_budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
+    let mut policy_budget = crate::internal::PolicyVerifyBudget::default();
     for subkey in &secret_key.secret_subkeys {
         let subkey_fp = hex::encode(subkey.key.fingerprint().as_bytes());
         if subkey_fp == fp_normalized {
@@ -239,7 +239,7 @@ fn find_subkey_by_fingerprint(
                 secret_key.primary_key.public_key(),
                 subkey,
                 false,
-                &mut backsig_budget,
+                &mut policy_budget,
             ) else {
                 return Err(Error::Crypto("Subkey has no usable binding".into()));
             };
@@ -526,7 +526,7 @@ fn find_authentication_key(
     secret_key: &SignedSecretKey,
     password: &Password,
 ) -> Result<KeyUploadInfo> {
-    let mut backsig_budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
+    let mut policy_budget = crate::internal::PolicyVerifyBudget::default();
     let mut signing_fallback = None;
     for subkey in &secret_key.secret_subkeys {
         let pub_params = subkey.key.public_params();
@@ -537,7 +537,7 @@ fn find_authentication_key(
             secret_key.primary_key.public_key(),
             subkey,
             false,
-            &mut backsig_budget,
+            &mut policy_budget,
         ) else {
             continue;
         };
@@ -589,7 +589,7 @@ fn is_encryption_algorithm(params: &PublicParams) -> bool {
 }
 
 fn find_signing_key(secret_key: &SignedSecretKey, password: &Password) -> Result<KeyUploadInfo> {
-    let mut backsig_budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
+    let mut policy_budget = crate::internal::PolicyVerifyBudget::default();
     for subkey in &secret_key.secret_subkeys {
         let pub_params = subkey.key.public_params();
         if !is_signing_algorithm(pub_params) {
@@ -599,7 +599,7 @@ fn find_signing_key(secret_key: &SignedSecretKey, password: &Password) -> Result
             secret_key.primary_key.public_key(),
             subkey,
             false,
-            &mut backsig_budget,
+            &mut policy_budget,
         ) else {
             continue;
         };
@@ -636,7 +636,7 @@ fn find_signing_primary_key(
 }
 
 fn find_encryption_key(secret_key: &SignedSecretKey, password: &Password) -> Result<KeyUploadInfo> {
-    let mut backsig_budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
+    let mut policy_budget = crate::internal::PolicyVerifyBudget::default();
     for subkey in &secret_key.secret_subkeys {
         let pub_params = subkey.key.public_params();
         if !is_encryption_algorithm(pub_params) {
@@ -646,7 +646,7 @@ fn find_encryption_key(secret_key: &SignedSecretKey, password: &Password) -> Res
             secret_key.primary_key.public_key(),
             subkey,
             false,
-            &mut backsig_budget,
+            &mut policy_budget,
             subkey_binding_can_encrypt,
         ) else {
             continue;
@@ -1581,7 +1581,7 @@ mod tests {
         assert_eq!(selected.fingerprint, sign_fp);
         assert_eq!(
             crate::internal::policy_backsig_verify_calls(),
-            MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS
+            crate::internal::MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS
         );
     }
 }

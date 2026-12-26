@@ -364,3 +364,424 @@ pub(crate) fn rsa_private_key(
     )
     .map_err(|e| Error::Crypto(format!("Invalid RSA key: {e}")))
 }
+
+/// Default maximum decompressed payload size (64 MiB) when reading compressed
+/// OpenPGP messages into memory. Prevents decompression bombs (OOM DoS)
+/// across software decryption, card decryption, and inline verification.
+pub(crate) const MAX_DECOMPRESSED_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Maximum nested OpenPGP Compressed Data packet layers unwrapped before
+/// rejecting a message as malformed.
+pub(crate) const MAX_COMPRESSION_LAYERS: usize = 8;
+
+/// Bound metadata and packet scanning before rPGP yields a message body.
+pub(crate) const MAX_MESSAGE_SIGNATURE_PACKETS: usize = 512;
+pub(crate) const MAX_MESSAGE_PACKETS: usize = 4_096;
+
+/// All successfully recovered PKESKs for one message must carry the same key.
+/// rPGP enforces this when it decrypts a message through its key ring.
+pub(crate) fn accept_matching_session_key(
+    selected: &mut Option<pgp::composed::PlainSessionKey>,
+    candidate: pgp::composed::PlainSessionKey,
+) -> Result<()> {
+    match selected {
+        Some(first) if first != &candidate => Err(Error::Crypto("Decryption failed".into())),
+        Some(_) => Ok(()),
+        None => {
+            *selected = Some(candidate);
+            Ok(())
+        }
+    }
+}
+
+pub(crate) fn check_message_signature_count(count: usize) -> Result<()> {
+    if count > MAX_MESSAGE_SIGNATURE_PACKETS {
+        return Err(Error::InvalidInput(format!(
+            "OpenPGP message exceeds maximum signature packet count ({MAX_MESSAGE_SIGNATURE_PACKETS})"
+        )));
+    }
+    Ok(())
+}
+
+fn check_message_packet_metadata_reader(reader: impl std::io::BufRead) -> Result<()> {
+    let mut packets = pgp::packet::PacketParser::new(reader);
+    let mut signatures = 0usize;
+    let mut total_packets = 0usize;
+    while let Some(packet) = packets.next_ref() {
+        let packet = packet.map_err(|e| Error::Parse(e.to_string()))?;
+        total_packets += 1;
+        if total_packets > MAX_MESSAGE_PACKETS {
+            return Err(Error::InvalidInput(format!(
+                "OpenPGP message exceeds maximum packet count ({MAX_MESSAGE_PACKETS})"
+            )));
+        }
+        if matches!(
+            packet.packet_header().tag(),
+            pgp::types::Tag::Signature | pgp::types::Tag::OnePassSignature
+        ) {
+            signatures += 1;
+            check_message_signature_count(signatures)?;
+        }
+        packet.skip().map_err(|e| Error::Parse(e.to_string()))?;
+    }
+    Ok(())
+}
+
+fn check_message_packet_metadata(bytes: &[u8]) -> Result<()> {
+    check_message_packet_metadata_reader(Cursor::new(bytes))
+}
+
+/// Decrypt and inspect the inner packet stream before rPGP constructs a
+/// `Message`. Its parser retains every leading signature and creates a hasher
+/// for each one, so checking the returned message would be too late.
+pub(crate) fn decrypt_message_bounded<'a>(
+    message: pgp::composed::Message<'a>,
+    session_key: &pgp::composed::PlainSessionKey,
+    allow_legacy: bool,
+    input_len: usize,
+) -> Result<pgp::composed::Message<'a>> {
+    let pgp::composed::Message::Encrypted { mut edata, .. } = message else {
+        return Err(Error::Crypto("Message is not encrypted".into()));
+    };
+    decrypt_edata_bounded(&mut edata, session_key, allow_legacy, input_len, true)
+}
+
+/// Preflight an encrypted message inside outer signature readers. The caller
+/// reparses the original input afterward so those readers retain their
+/// trailing signature packets.
+pub(crate) fn check_signed_encrypted_message_bounded(
+    mut message: pgp::composed::Message<'_>,
+    session_key: &pgp::composed::PlainSessionKey,
+    allow_legacy: bool,
+    input_len: usize,
+) -> Result<()> {
+    let mut inner = &mut message;
+    loop {
+        match inner {
+            pgp::composed::Message::Signed { reader, .. } => {
+                inner = reader.get_mut().map_err(|e| Error::Crypto(e.to_string()))?;
+            }
+            pgp::composed::Message::Encrypted { edata, .. } => {
+                let _ = decrypt_edata_bounded(edata, session_key, allow_legacy, input_len, false)?;
+                return Ok(());
+            }
+            _ => return Err(Error::Crypto("Message is not encrypted".into())),
+        }
+    }
+}
+
+fn decrypt_edata_bounded<'a>(
+    edata: &mut pgp::composed::Edata<'a>,
+    session_key: &pgp::composed::PlainSessionKey,
+    allow_legacy: bool,
+    input_len: usize,
+    finalize_outer: bool,
+) -> Result<pgp::composed::Message<'a>> {
+    use std::io::Read as _;
+
+    let options = if allow_legacy {
+        pgp::composed::DecryptionOptions::new().enable_legacy()
+    } else {
+        pgp::composed::DecryptionOptions::default()
+    };
+    edata
+        .decrypt_with_options(session_key, options)
+        .map_err(|e| Error::Crypto(e.to_string()))?;
+
+    // The ciphertext is already in memory. Keep the decrypted packet stream
+    // within the same input-sized budget (or the standard 64 MiB allowance)
+    // before allocating any signature hashers or parsing packet bodies.
+    let limit = input_len.max(MAX_DECOMPRESSED_MESSAGE_BYTES);
+    let mut decoded = Vec::new();
+    (&mut *edata)
+        .take((limit as u64).saturating_add(1))
+        .read_to_end(&mut decoded)
+        .map_err(|e| Error::Crypto(e.to_string()))?;
+    if decoded.len() > limit {
+        return Err(Error::InvalidInput(format!(
+            "OpenPGP decrypted message exceeds maximum allowed size ({limit} bytes)"
+        )));
+    }
+    // An enclosing Signed reader owns its trailing signature packets. For a
+    // root encrypted message, check trailing packets here before dropping the
+    // original reader.
+    if finalize_outer {
+        let mut remaining = MAX_DECOMPRESSED_MESSAGE_BYTES;
+        let mut packets_seen = 0;
+        let body = edata.get_mut().map_err(|e| Error::Crypto(e.to_string()))?;
+        drain_trailing_bytes_bounded(body, &mut remaining)?;
+        finalize_enclosing_reader_bounded(
+            body.get_mut().map_err(|e| Error::Crypto(e.to_string()))?,
+            &mut remaining,
+            &mut packets_seen,
+        )?;
+    }
+    check_message_packet_metadata(&decoded)?;
+    pgp::composed::Message::from_bytes(Cursor::new(decoded))
+        .map_err(|e| Error::Parse(e.to_string()))
+}
+
+/// Scan outer signature metadata before rPGP's parser stores it. The scanner
+/// skips packet bodies and therefore does not allocate per signature.
+pub(crate) fn check_message_input_metadata(input: &[u8]) -> Result<()> {
+    let mut dearmor = pgp::armor::Dearmor::new(Cursor::new(input));
+    if dearmor.read_header().is_ok() {
+        check_message_packet_metadata_reader(std::io::BufReader::new(dearmor))
+    } else {
+        check_message_packet_metadata(input)
+    }
+}
+
+/// Consume allowed trailing packets without rPGP's unbounded padding buffer.
+/// Reaching the encrypted reader's EOF also checks its final AEAD tag.
+fn check_trailing_packets_bounded(
+    reader: impl std::io::BufRead,
+    remaining: &mut usize,
+    packets_seen: &mut usize,
+) -> Result<()> {
+    use std::io::Read as _;
+
+    let mut packets = pgp::packet::PacketParser::new(reader);
+    while let Some(packet) = packets.next_ref() {
+        let mut packet = packet.map_err(|e| Error::Parse(e.to_string()))?;
+        *packets_seen += 1;
+        if *packets_seen > MAX_MESSAGE_PACKETS {
+            return Err(Error::InvalidInput(
+                "OpenPGP message exceeds maximum trailing packet count".into(),
+            ));
+        }
+        if !matches!(
+            packet.packet_header().tag(),
+            pgp::types::Tag::Padding
+                | pgp::types::Tag::Marker
+                | pgp::types::Tag::UnassignedNonCritical(_)
+                | pgp::types::Tag::Experimental(_)
+        ) {
+            return Err(Error::InvalidInput(
+                "Unexpected trailing OpenPGP packet".into(),
+            ));
+        }
+        let size = std::io::copy(
+            &mut (&mut packet).take((*remaining as u64) + 1),
+            &mut std::io::sink(),
+        )
+        .map_err(|e| Error::Crypto(e.to_string()))? as usize;
+        if size > *remaining {
+            return Err(Error::InvalidInput(
+                "OpenPGP trailing packet data exceeds maximum allowed size".into(),
+            ));
+        }
+        *remaining -= size;
+    }
+    Ok(())
+}
+
+fn drain_trailing_bytes_bounded(
+    reader: &mut impl std::io::Read,
+    remaining: &mut usize,
+) -> Result<()> {
+    use std::io::Read as _;
+
+    let size = std::io::copy(
+        &mut reader.take((*remaining as u64) + 1),
+        &mut std::io::sink(),
+    )
+    .map_err(|e| Error::Crypto(e.to_string()))? as usize;
+    if size > *remaining {
+        return Err(Error::InvalidInput(
+            "OpenPGP trailing data exceeds maximum allowed size".into(),
+        ));
+    }
+    *remaining -= size;
+    Ok(())
+}
+
+fn finalize_enclosing_reader_bounded(
+    reader: &mut pgp::composed::MessageReader<'_>,
+    remaining: &mut usize,
+    packets_seen: &mut usize,
+) -> Result<()> {
+    match reader {
+        pgp::composed::MessageReader::Compressed(compressed) => {
+            let body = compressed
+                .get_mut()
+                .map_err(|e| Error::Crypto(e.to_string()))?;
+            drain_trailing_bytes_bounded(body, remaining)?;
+            finalize_enclosing_reader_bounded(
+                body.get_mut().map_err(|e| Error::Crypto(e.to_string()))?,
+                remaining,
+                packets_seen,
+            )
+        }
+        pgp::composed::MessageReader::Edata(edata) => {
+            check_trailing_packets_bounded(edata.as_mut(), remaining, packets_seen)?;
+            let body = edata.get_mut().map_err(|e| Error::Crypto(e.to_string()))?;
+            finalize_enclosing_reader_bounded(
+                body.get_mut().map_err(|e| Error::Crypto(e.to_string()))?,
+                remaining,
+                packets_seen,
+            )
+        }
+        pgp::composed::MessageReader::Reader(root) => {
+            check_trailing_packets_bounded(root.as_mut(), remaining, packets_seen)
+        }
+    }
+}
+
+/// Unwrap nested OpenPGP Compressed Data layers up to [`MAX_COMPRESSION_LAYERS`].
+///
+/// Returns `(unwrapped_message, was_compressed)`.
+pub(crate) fn decompress_message_bounded(
+    mut message: pgp::composed::Message<'_>,
+) -> Result<(pgp::composed::Message<'_>, bool)> {
+    let mut was_compressed = false;
+    let mut layers = 0usize;
+    while message.is_compressed() {
+        if layers >= MAX_COMPRESSION_LAYERS {
+            return Err(Error::InvalidInput(format!(
+                "OpenPGP message exceeds maximum compression nesting depth ({MAX_COMPRESSION_LAYERS})"
+            )));
+        }
+        // rPGP parses leading signature packets inside `decompress()` before
+        // returning a Message. Read and inspect the decoded packet stream first.
+        // Keep the enclosing readers until the decoded stream and its trailing
+        // packets have been checked, including the SEIPD v2 final tag.
+        message = match message {
+            pgp::composed::Message::Compressed { reader, .. } => {
+                use std::io::Read as _;
+                let mut decoded = Vec::new();
+                let mut stream = reader
+                    .decompress()
+                    .map_err(|e| Error::Crypto(e.to_string()))?;
+                (&mut stream)
+                    .take((MAX_DECOMPRESSED_MESSAGE_BYTES as u64) + 1)
+                    .read_to_end(&mut decoded)
+                    .map_err(|e| Error::Crypto(e.to_string()))?;
+                if decoded.len() > MAX_DECOMPRESSED_MESSAGE_BYTES {
+                    return Err(Error::InvalidInput(format!(
+                        "OpenPGP decompressed message exceeds maximum allowed size ({MAX_DECOMPRESSED_MESSAGE_BYTES} bytes)"
+                    )));
+                }
+                let mut remaining = MAX_DECOMPRESSED_MESSAGE_BYTES;
+                let mut packets_seen = 0;
+                let body = stream.get_mut().map_err(|e| Error::Crypto(e.to_string()))?;
+                drain_trailing_bytes_bounded(body, &mut remaining)?;
+                finalize_enclosing_reader_bounded(
+                    body.get_mut().map_err(|e| Error::Crypto(e.to_string()))?,
+                    &mut remaining,
+                    &mut packets_seen,
+                )?;
+                check_message_packet_metadata(&decoded)?;
+                pgp::composed::Message::from_bytes(Cursor::new(decoded))
+                    .map_err(|e| Error::Parse(e.to_string()))?
+            }
+            _ => unreachable!("is_compressed checked above"),
+        };
+        was_compressed = true;
+        layers += 1;
+    }
+    Ok((message, was_compressed))
+}
+
+/// Compute the maximum payload byte budget for a message: compressed payloads
+/// are bounded by [`MAX_DECOMPRESSED_MESSAGE_BYTES`], while uncompressed
+/// payloads allow at least `input_len` (already resident in memory).
+pub(crate) fn message_payload_limit(was_compressed: bool, input_len: usize) -> usize {
+    if was_compressed {
+        MAX_DECOMPRESSED_MESSAGE_BYTES
+    } else {
+        input_len.max(MAX_DECOMPRESSED_MESSAGE_BYTES)
+    }
+}
+
+/// Read an OpenPGP message body into a `Vec<u8>` without exceeding `max_bytes`.
+///
+/// Reads at most `max_bytes + 1` bytes using [`std::io::Read::take`] and fails
+/// with [`Error::InvalidInput`] if the stream yields more than `max_bytes`.
+pub(crate) fn read_message_bounded(
+    message: &mut pgp::composed::Message<'_>,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
+    use std::io::Read as _;
+
+    let mut out = Vec::new();
+    let mut limited = message.take((max_bytes as u64).saturating_add(1));
+    limited
+        .read_to_end(&mut out)
+        .map_err(|e| Error::Crypto(e.to_string()))?;
+    if out.len() > max_bytes {
+        return Err(Error::InvalidInput(format!(
+            "OpenPGP message payload exceeds maximum allowed size ({max_bytes} bytes)"
+        )));
+    }
+    Ok(out)
+}
+
+/// Drain an OpenPGP message body into a small stack buffer (populating inline
+/// signature hash state) without exceeding `max_bytes` or buffering the payload.
+pub(crate) fn drain_message_bounded(
+    message: &mut pgp::composed::Message<'_>,
+    max_bytes: usize,
+) -> Result<()> {
+    use std::io::Read as _;
+
+    let mut buf = [0u8; 8192];
+    let mut total: usize = 0;
+    loop {
+        let n = message
+            .read(&mut buf)
+            .map_err(|e| Error::Crypto(e.to_string()))?;
+        if n == 0 {
+            return Ok(());
+        }
+        total = total.saturating_add(n);
+        if total > max_bytes {
+            return Err(Error::InvalidInput(format!(
+                "OpenPGP message payload exceeds maximum allowed size ({max_bytes} bytes)"
+            )));
+        }
+    }
+}
+
+/// Normalize and validate subkey fingerprint / long key-ID selectors for
+/// subkey expiry renewal (software and smartcard).
+///
+/// Accepts 16-hex-char long key IDs, 40-hex-char V4 fingerprints, and
+/// 64-hex-char V6 fingerprints (case-insensitive, ignoring whitespace and an
+/// optional `0x` prefix). Rejects empty strings, short prefixes, and non-hex
+/// input so a malformed selector can never accidentally match every subkey.
+pub(crate) fn normalize_subkey_fingerprint_selectors(fingerprints: &[&str]) -> Result<Vec<String>> {
+    let mut normalized = Vec::with_capacity(fingerprints.len());
+    for raw in fingerprints {
+        let stripped: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+        let hex_part = stripped
+            .strip_prefix("0x")
+            .or_else(|| stripped.strip_prefix("0X"))
+            .unwrap_or(&stripped);
+        if !matches!(hex_part.len(), 16 | 40 | 64)
+            || !hex_part.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(Error::InvalidInput(format!(
+                "Invalid subkey fingerprint or key ID selector: '{raw}'"
+            )));
+        }
+        normalized.push(hex_part.to_ascii_uppercase());
+    }
+    Ok(normalized)
+}
+
+/// Check whether a subkey matches any normalized selector produced by
+/// [`normalize_subkey_fingerprint_selectors`].
+pub(crate) fn subkey_matches_fingerprint_selector(
+    subkey_fp: &str,
+    subkey_key_id: &str,
+    selectors: &[String],
+) -> bool {
+    selectors.iter().any(|sel| {
+        if sel.len() == 16 {
+            subkey_key_id.eq_ignore_ascii_case(sel)
+        } else {
+            subkey_fp.eq_ignore_ascii_case(sel)
+        }
+    })
+}

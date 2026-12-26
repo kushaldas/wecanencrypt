@@ -25,7 +25,7 @@ use crate::error::{Error, Result};
 use crate::internal::{
     can_secret_primary_sign, parse_public_key, parse_secret_key, subkey_binding_can_encrypt,
     validate_secret_signing_usage, verified_usable_subkey_binding_matching_budgeted,
-    SigningKeyUsage, MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS,
+    SigningKeyUsage,
 };
 use crate::sign::{find_signing_subkey_budgeted, select_hash_for_params};
 
@@ -66,11 +66,13 @@ pub fn encrypt_bytes(recipient_key: &[u8], plaintext: &[u8], armor: bool) -> Res
     encrypt_bytes_to_multiple(&[recipient_key], plaintext, armor)
 }
 
-/// Encrypt bytes to a single recipient using SEIPD v2 (RFC 9580, AEAD).
+/// Encrypt bytes to a single V6 recipient using SEIPD v2 (RFC 9580, AEAD).
 ///
 /// Like [`encrypt_bytes`], but uses SEIPD v2 (AES-256-OCB) for AEAD-based
-/// authenticated encryption. Prefer [`encrypt_bytes`] for general use; it
-/// already selects SEIPD v2 for V6 recipients.
+/// authenticated encryption. Rejects V4 recipients with
+/// [`Error::KeyVersionMismatch`] per RFC 9580 §5.1.2 / §5.3.2. Prefer
+/// [`encrypt_bytes`] for general use; it already selects SEIPD v2 for V6
+/// recipients.
 ///
 /// # Arguments
 /// * `recipient_key` - The recipient's public key (armored or binary)
@@ -149,10 +151,11 @@ pub fn encrypt_bytes_to_multiple(
     )
 }
 
-/// Encrypt bytes to multiple recipients using SEIPD v2 (RFC 9580, AEAD).
+/// Encrypt bytes to multiple V6 recipients using SEIPD v2 (RFC 9580, AEAD).
 ///
 /// Like [`encrypt_bytes_to_multiple`], but uses SEIPD v2 (AES-256-OCB) for
-/// AEAD-based authenticated encryption. Requires recipients with V6 key support.
+/// AEAD-based authenticated encryption. Rejects non-V6 recipients with
+/// [`Error::KeyVersionMismatch`] per RFC 9580 §5.1.2 / §5.3.2.
 ///
 /// # Arguments
 /// * `recipient_keys` - Slice of recipient public keys (armored or binary)
@@ -229,9 +232,9 @@ pub fn encrypt_bytes_to_multiple_with_algo(
         return Err(Error::InvalidInput("No recipients specified".to_string()));
     }
 
-    let mut backsig_budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
+    let mut policy_budget = crate::internal::PolicyVerifyBudget::default();
     let (encryption_keys, recipients_version) =
-        collect_encryption_keys_budgeted(recipient_keys, &mut backsig_budget)?;
+        collect_encryption_keys_budgeted(recipient_keys, &mut policy_budget)?;
 
     // RFC 9580 §5.1.2 / §5.3.2: V6 PKESKs must precede a V2 SEIPD. Route V6
     // recipient lists to the AEAD path automatically so callers using the
@@ -326,7 +329,16 @@ pub fn encrypt_bytes_to_multiple_seipd_v2(
         return Err(Error::InvalidInput("No recipients specified".to_string()));
     }
 
-    let (encryption_keys, _version) = collect_encryption_keys(recipient_keys)?;
+    let (encryption_keys, version) = collect_encryption_keys(recipient_keys)?;
+    // RFC 9580 §5.1.2 / §5.3.2 forbid combining V3 PKESK (V4 recipients) with
+    // SEIPD v2. Enforce V6 recipients across all explicit *_v2 / *_seipd_v2
+    // entry points (ADR 0003).
+    if version != KeyVersion::V6 {
+        return Err(Error::KeyVersionMismatch {
+            existing: KeyVersion::V6,
+            incoming: version,
+        });
+    }
     encrypt_with_seipd_v2(&encryption_keys, plaintext, armor, sym_algo)
 }
 
@@ -387,15 +399,15 @@ pub fn sign_and_encrypt_to_multiple(
     let secret_key = parse_secret_key(signer_secret_key)?;
     validate_secret_signing_usage(&secret_key, SigningKeyUsage::DataSignature)?;
 
-    let mut backsig_budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
+    let mut policy_budget = crate::internal::PolicyVerifyBudget::default();
     let (encryption_keys, recipients_version) =
-        collect_encryption_keys_budgeted(recipient_keys, &mut backsig_budget)?;
+        collect_encryption_keys_budgeted(recipient_keys, &mut policy_budget)?;
 
     // Pick the signing key once so both seipd-v1 and seipd-v2 branches use
     // the same selection rule as `sign_bytes`. The chosen `&dyn SigningKey`
     // is borrowed from `secret_key` for the rest of this function.
     let (signing_key, hash_alg): (&dyn pgp::types::SigningKey, _) =
-        if let Some(subkey) = find_signing_subkey_budgeted(&secret_key, &mut backsig_budget) {
+        if let Some(subkey) = find_signing_subkey_budgeted(&secret_key, &mut policy_budget) {
             let h = select_hash_for_params(subkey.key.public_params());
             (&subkey.key, h)
         } else if can_secret_primary_sign(&secret_key) {
@@ -527,16 +539,16 @@ pub fn sign_and_encrypt_to_multiple_with_hidden(
 
     // Single-pass-per-side: each recipient key is parsed exactly once.
     // The helper also catches both empty-empty and mixed V4/V6 splits.
-    let mut backsig_budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
+    let mut policy_budget = crate::internal::PolicyVerifyBudget::default();
     let (visible_subkeys, hidden_subkeys, recipients_version) =
         collect_visible_and_hidden_keys_budgeted(
             visible_recipient_keys,
             hidden_recipient_keys,
-            &mut backsig_budget,
+            &mut policy_budget,
         )?;
 
     let (signing_key, hash_alg): (&dyn pgp::types::SigningKey, _) =
-        if let Some(subkey) = find_signing_subkey_budgeted(&secret_key, &mut backsig_budget) {
+        if let Some(subkey) = find_signing_subkey_budgeted(&secret_key, &mut policy_budget) {
             let h = select_hash_for_params(subkey.key.public_params());
             (&subkey.key, h)
         } else if can_secret_primary_sign(&secret_key) {
@@ -711,18 +723,18 @@ pub(crate) fn collect_visible_and_hidden_keys(
     Vec<pgp::composed::SignedPublicSubKey>,
     KeyVersion,
 )> {
-    let mut backsig_budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
+    let mut policy_budget = crate::internal::PolicyVerifyBudget::default();
     collect_visible_and_hidden_keys_budgeted(
         visible_recipient_keys,
         hidden_recipient_keys,
-        &mut backsig_budget,
+        &mut policy_budget,
     )
 }
 
 pub(crate) fn collect_visible_and_hidden_keys_budgeted(
     visible_recipient_keys: &[&[u8]],
     hidden_recipient_keys: &[&[u8]],
-    backsig_budget: &mut usize,
+    policy_budget: &mut crate::internal::PolicyVerifyBudget,
 ) -> Result<(
     Vec<pgp::composed::SignedPublicSubKey>,
     Vec<pgp::composed::SignedPublicSubKey>,
@@ -740,7 +752,7 @@ pub(crate) fn collect_visible_and_hidden_keys_budgeted(
     } else {
         Some(collect_encryption_keys_budgeted(
             visible_recipient_keys,
-            backsig_budget,
+            policy_budget,
         )?)
     };
     let hidden_result = if hidden_recipient_keys.is_empty() {
@@ -748,7 +760,7 @@ pub(crate) fn collect_visible_and_hidden_keys_budgeted(
     } else {
         Some(collect_encryption_keys_budgeted(
             hidden_recipient_keys,
-            backsig_budget,
+            policy_budget,
         )?)
     };
 
@@ -796,13 +808,13 @@ fn validate_sym_algo(sym_algo: SymmetricKeyAlgorithm) -> Result<()> {
 pub(crate) fn collect_encryption_keys(
     recipient_keys: &[&[u8]],
 ) -> Result<(Vec<pgp::composed::SignedPublicSubKey>, KeyVersion)> {
-    let mut backsig_budget = MAX_POLICY_BACKSIG_VERIFY_ATTEMPTS;
-    collect_encryption_keys_budgeted(recipient_keys, &mut backsig_budget)
+    let mut policy_budget = crate::internal::PolicyVerifyBudget::default();
+    collect_encryption_keys_budgeted(recipient_keys, &mut policy_budget)
 }
 
 pub(crate) fn collect_encryption_keys_budgeted(
     recipient_keys: &[&[u8]],
-    backsig_budget: &mut usize,
+    policy_budget: &mut crate::internal::PolicyVerifyBudget,
 ) -> Result<(Vec<pgp::composed::SignedPublicSubKey>, KeyVersion)> {
     let mut encryption_keys = Vec::new();
     let mut recipients_version: Option<KeyVersion> = None;
@@ -822,7 +834,7 @@ pub(crate) fn collect_encryption_keys_budgeted(
             Some(_) => {}
         }
 
-        let subkeys = find_valid_encryption_subkeys(&public_key, backsig_budget)?;
+        let subkeys = find_valid_encryption_subkeys(&public_key, policy_budget)?;
 
         // RFC 9580 §10.1.1: every subkey of a V6 primary must be V6, and a V4
         // primary must not carry V6 subkeys. rpgp 0.19 already rejects
@@ -1077,7 +1089,7 @@ pub fn file_encrypted_for(path: impl AsRef<Path>) -> Result<Vec<String>> {
 /// Helper to find valid encryption subkeys from a public key.
 fn find_valid_encryption_subkeys(
     key: &SignedPublicKey,
-    backsig_budget: &mut usize,
+    policy_budget: &mut crate::internal::PolicyVerifyBudget,
 ) -> Result<Vec<pgp::composed::SignedPublicSubKey>> {
     let mut valid_keys = Vec::new();
 
@@ -1093,7 +1105,7 @@ fn find_valid_encryption_subkeys(
             &key.primary_key,
             subkey,
             false,
-            backsig_budget,
+            policy_budget,
             subkey_binding_can_encrypt,
         ) else {
             continue;
