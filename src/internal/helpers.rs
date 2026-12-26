@@ -415,6 +415,96 @@ fn check_message_packet_metadata(bytes: &[u8]) -> Result<()> {
     check_message_packet_metadata_reader(Cursor::new(bytes))
 }
 
+/// Decrypt and inspect the inner packet stream before rPGP constructs a
+/// `Message`. Its parser retains every leading signature and creates a hasher
+/// for each one, so checking the returned message would be too late.
+pub(crate) fn decrypt_message_bounded<'a>(
+    message: pgp::composed::Message<'a>,
+    session_key: &pgp::composed::PlainSessionKey,
+    allow_legacy: bool,
+    input_len: usize,
+) -> Result<pgp::composed::Message<'a>> {
+    let pgp::composed::Message::Encrypted { mut edata, .. } = message else {
+        return Err(Error::Crypto("Message is not encrypted".into()));
+    };
+    decrypt_edata_bounded(&mut edata, session_key, allow_legacy, input_len, true)
+}
+
+/// Preflight an encrypted message inside outer signature readers. The caller
+/// reparses the original input afterward so those readers retain their
+/// trailing signature packets.
+pub(crate) fn check_signed_encrypted_message_bounded(
+    mut message: pgp::composed::Message<'_>,
+    session_key: &pgp::composed::PlainSessionKey,
+    allow_legacy: bool,
+    input_len: usize,
+) -> Result<()> {
+    let mut inner = &mut message;
+    loop {
+        match inner {
+            pgp::composed::Message::Signed { reader, .. } => {
+                inner = reader.get_mut().map_err(|e| Error::Crypto(e.to_string()))?;
+            }
+            pgp::composed::Message::Encrypted { edata, .. } => {
+                let _ = decrypt_edata_bounded(edata, session_key, allow_legacy, input_len, false)?;
+                return Ok(());
+            }
+            _ => return Err(Error::Crypto("Message is not encrypted".into())),
+        }
+    }
+}
+
+fn decrypt_edata_bounded<'a>(
+    edata: &mut pgp::composed::Edata<'a>,
+    session_key: &pgp::composed::PlainSessionKey,
+    allow_legacy: bool,
+    input_len: usize,
+    finalize_outer: bool,
+) -> Result<pgp::composed::Message<'a>> {
+    use std::io::Read as _;
+
+    let options = if allow_legacy {
+        pgp::composed::DecryptionOptions::new().enable_legacy()
+    } else {
+        pgp::composed::DecryptionOptions::default()
+    };
+    edata
+        .decrypt_with_options(session_key, options)
+        .map_err(|e| Error::Crypto(e.to_string()))?;
+
+    // The ciphertext is already in memory. Keep the decrypted packet stream
+    // within the same input-sized budget (or the standard 64 MiB allowance)
+    // before allocating any signature hashers or parsing packet bodies.
+    let limit = input_len.max(MAX_DECOMPRESSED_MESSAGE_BYTES);
+    let mut decoded = Vec::new();
+    (&mut *edata)
+        .take((limit as u64).saturating_add(1))
+        .read_to_end(&mut decoded)
+        .map_err(|e| Error::Crypto(e.to_string()))?;
+    if decoded.len() > limit {
+        return Err(Error::InvalidInput(format!(
+            "OpenPGP decrypted message exceeds maximum allowed size ({limit} bytes)"
+        )));
+    }
+    // An enclosing Signed reader owns its trailing signature packets. For a
+    // root encrypted message, check trailing packets here before dropping the
+    // original reader.
+    if finalize_outer {
+        let mut remaining = MAX_DECOMPRESSED_MESSAGE_BYTES;
+        let mut packets_seen = 0;
+        let body = edata.get_mut().map_err(|e| Error::Crypto(e.to_string()))?;
+        drain_trailing_bytes_bounded(body, &mut remaining)?;
+        finalize_enclosing_reader_bounded(
+            body.get_mut().map_err(|e| Error::Crypto(e.to_string()))?,
+            &mut remaining,
+            &mut packets_seen,
+        )?;
+    }
+    check_message_packet_metadata(&decoded)?;
+    pgp::composed::Message::from_bytes(Cursor::new(decoded))
+        .map_err(|e| Error::Parse(e.to_string()))
+}
+
 /// Scan outer signature metadata before rPGP's parser stores it. The scanner
 /// skips packet bodies and therefore does not allocate per signature.
 pub(crate) fn check_message_input_metadata(input: &[u8]) -> Result<()> {

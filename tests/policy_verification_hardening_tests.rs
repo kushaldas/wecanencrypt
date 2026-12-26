@@ -11,12 +11,15 @@ use std::io::Cursor;
 use std::num::NonZeroU32;
 
 use pgp::composed::{
-    CleartextSignedMessage, Deserializable, DetachedSignature, MessageBuilder, SignedPublicKey,
-    SignedSecretKey, SubpacketConfig,
+    CleartextSignedMessage, Deserializable, DetachedSignature, MessageBuilder, RawSessionKey,
+    SignedPublicKey, SignedSecretKey, SubpacketConfig,
 };
 use pgp::crypto::hash::HashAlgorithm;
 use pgp::crypto::sym::SymmetricKeyAlgorithm;
-use pgp::packet::{KeyFlags, Signature, SignatureConfig, SignatureType, Subpacket, SubpacketData};
+use pgp::packet::{
+    KeyFlags, PacketTrait, PublicKeyEncryptedSessionKey, Signature, SignatureConfig, SignatureType,
+    Subpacket, SubpacketData, SymEncryptedProtectedData,
+};
 use pgp::ser::Serialize;
 use pgp::types::{
     CompressionAlgorithm, ExpirationDuration, KeyDetails, KeyVersion, Password, Tag, Timestamp,
@@ -1571,6 +1574,100 @@ fn compressed_metadata_flood_is_rejected_before_signature_parsing() {
         verify_bytes(key.public_key.as_bytes(), &decoded),
         Err(Error::InvalidInput(_))
     ));
+}
+
+fn assert_encrypted_signature_flood_is_bounded(v6: bool) {
+    let key = if v6 {
+        create_key_v6_simple(
+            PW,
+            &["Encrypted flood <encrypted@example.org>"],
+            CipherSuite::Cv25519Modern,
+        )
+        .unwrap()
+    } else {
+        create_key_simple(PW, &["Encrypted flood <encrypted@example.org>"]).unwrap()
+    };
+    let public = parse_sec(&key.secret_key).to_public_key();
+    let mut decoded = Vec::new();
+    // The packet scanner only needs headers; rPGP must never parse these
+    // deliberately invalid one-pass signature bodies or allocate hashers.
+    for _ in 0..513 {
+        decoded.extend_from_slice(&[0xC4, 13, 3, 0, 8, 22]);
+        decoded.extend_from_slice(&[0; 8]);
+        decoded.push(1);
+    }
+    decoded.extend_from_slice(&[0xCB, 7, b'b', 0, 0, 0, 0, 0, b'x']);
+
+    let mut rng = rand::rng();
+    let session_key = RawSessionKey::from(vec![0x42; 32]);
+    let pkesk = if v6 {
+        PublicKeyEncryptedSessionKey::from_session_key_v6(
+            &mut rng,
+            &session_key,
+            &public.public_subkeys[0],
+            false,
+        )
+        .unwrap()
+    } else {
+        PublicKeyEncryptedSessionKey::from_session_key_v3(
+            &mut rng,
+            &session_key,
+            SymmetricKeyAlgorithm::AES256,
+            &public.public_subkeys[0],
+            false,
+        )
+        .unwrap()
+    };
+    let edata = if v6 {
+        SymEncryptedProtectedData::encrypt_seipdv2(
+            &mut rng,
+            SymmetricKeyAlgorithm::AES256,
+            pgp::crypto::aead::AeadAlgorithm::Ocb,
+            pgp::crypto::aead::ChunkSize::default(),
+            session_key.as_ref(),
+            &decoded,
+        )
+        .unwrap()
+    } else {
+        SymEncryptedProtectedData::encrypt_seipdv1(
+            &mut rng,
+            SymmetricKeyAlgorithm::AES256,
+            session_key.as_ref(),
+            &decoded,
+        )
+        .unwrap()
+    };
+    let mut ciphertext = Vec::new();
+    pkesk.to_writer_with_header(&mut ciphertext).unwrap();
+    edata.to_writer_with_header(&mut ciphertext).unwrap();
+
+    assert!(matches!(
+        decrypt_bytes(&key.secret_key, &ciphertext, PW),
+        Err(Error::InvalidInput(message)) if message.contains("signature packet count")
+    ));
+    assert!(matches!(
+        decrypt_and_verify(&key.secret_key, &ciphertext, PW, |_| None),
+        Err(Error::InvalidInput(message)) if message.contains("signature packet count")
+    ));
+
+    let valid = encrypt_bytes(key.public_key.as_bytes(), b"valid message", false).unwrap();
+    assert_eq!(
+        decrypt_bytes(&key.secret_key, &valid, PW).unwrap(),
+        b"valid message"
+    );
+    let mut invalid_tag = valid;
+    *invalid_tag.last_mut().unwrap() ^= 0x80;
+    assert!(decrypt_bytes(&key.secret_key, &invalid_tag, PW).is_err());
+}
+
+#[test]
+fn encrypted_uncompressed_v4_signature_flood_is_rejected() {
+    assert_encrypted_signature_flood_is_bounded(false);
+}
+
+#[test]
+fn encrypted_uncompressed_v6_signature_flood_is_rejected() {
+    assert_encrypted_signature_flood_is_bounded(true);
 }
 
 #[test]

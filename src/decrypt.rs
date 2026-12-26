@@ -12,15 +12,115 @@
 use std::io::{Cursor, Read};
 use std::path::Path;
 
-use pgp::composed::{Message, SignedPublicKey, SignedSecretKey};
-use pgp::types::{KeyDetails, Password};
+use pgp::composed::{Esk, Message, PlainSessionKey, SignedPublicKey, SignedSecretKey, TheRing};
+use pgp::types::{DecryptionKey, EskType, KeyDetails, Password, PkeskVersion};
 
 use crate::error::{Error, Result};
 use crate::internal::{
-    can_subkey_sign_at_budgeted, check_message_signature_count, decompress_message_bounded,
+    can_subkey_sign_at_budgeted, check_message_input_metadata, check_message_signature_count,
+    check_signed_encrypted_message_bounded, decompress_message_bounded, decrypt_message_bounded,
     is_subkey_revoked_budgeted, message_payload_limit, parse_secret_key, read_message_bounded,
     verification_scope, VerificationScope,
 };
+
+/// Recover a PKESK session key without parsing the encrypted packet stream.
+/// This follows rPGP's PKESK order and tries the primary key and then subkeys.
+fn message_session_key(
+    message: &Message<'_>,
+    secret_key: &SignedSecretKey,
+    password: &Password,
+) -> Result<PlainSessionKey> {
+    let mut inner = message;
+    let esk = loop {
+        match inner {
+            Message::Encrypted { esk, .. } => break esk,
+            Message::Signed { reader, .. } => {
+                inner = reader
+                    .get_ref()
+                    .map_err(|_| Error::Crypto("Decryption failed".into()))?;
+            }
+            _ => return Err(Error::Crypto("Decryption failed".into())),
+        }
+    };
+    let empty_password = Password::empty();
+    for packet in esk {
+        let Esk::PublicKeyEncryptedSessionKey(pkesk) = packet else {
+            continue;
+        };
+        let typ = match pkesk.version() {
+            PkeskVersion::V3 => EskType::V3_4,
+            PkeskVersion::V6 => EskType::V6,
+            _ => continue,
+        };
+        let values = pkesk
+            .values()
+            .map_err(|_| Error::Crypto("Decryption failed".into()))?;
+        if pkesk.match_identity(secret_key.primary_key.public_key()) {
+            let key = &secret_key.primary_key;
+            let pw = if key.secret_params().is_encrypted() {
+                password
+            } else {
+                &empty_password
+            };
+            if let Ok(Ok(session_key)) = key.decrypt(pw, values, typ) {
+                return Ok(session_key);
+            }
+        }
+        for subkey in &secret_key.secret_subkeys {
+            if pkesk.match_identity(subkey.public_key()) {
+                let pw = if subkey.secret_params().is_encrypted() {
+                    password
+                } else {
+                    &empty_password
+                };
+                if let Ok(Ok(session_key)) = subkey.key.decrypt(pw, values, typ) {
+                    return Ok(session_key);
+                }
+            }
+        }
+    }
+    Err(Error::Crypto("Decryption failed".into()))
+}
+
+fn decrypt_software_message_bounded<'a>(
+    message: Message<'a>,
+    secret_key: &SignedSecretKey,
+    password: &Password,
+    ciphertext: &'a [u8],
+    allow_legacy: bool,
+) -> Result<Message<'a>> {
+    let session_key = message_session_key(&message, secret_key, password)?;
+    if matches!(&message, Message::Signed { .. }) {
+        // The preflight consumes the encrypted reader. Parse again so rPGP
+        // retains the outer Signed reader and its trailing signature packets.
+        check_signed_encrypted_message_bounded(
+            message,
+            &session_key,
+            allow_legacy,
+            ciphertext.len(),
+        )?;
+        let fresh = match Message::from_armor(Cursor::new(ciphertext)) {
+            Ok((msg, _)) => msg,
+            Err(_) => Message::from_bytes(ciphertext).map_err(|e| Error::Parse(e.to_string()))?,
+        };
+        let options = if allow_legacy {
+            pgp::composed::DecryptionOptions::new().enable_legacy()
+        } else {
+            pgp::composed::DecryptionOptions::default()
+        };
+        let ring = TheRing {
+            session_keys: vec![session_key],
+            decrypt_options: options,
+            ..Default::default()
+        };
+        fresh
+            .decrypt_the_ring(ring, true)
+            .map(|(message, _)| message)
+            .map_err(|_| Error::Crypto("Decryption failed".into()))
+    } else {
+        decrypt_message_bounded(message, &session_key, allow_legacy, ciphertext.len())
+    }
+}
 
 /// Decrypt bytes using a secret key.
 ///
@@ -119,30 +219,15 @@ pub fn decrypt_with_key(
     let password: Password = password.into();
 
     // Parse the encrypted message (try armored first, then binary)
+    check_message_input_metadata(ciphertext)?;
     let message = match Message::from_armor(Cursor::new(ciphertext)) {
         Ok((msg, _headers)) => msg,
         Err(_) => Message::from_bytes(ciphertext).map_err(|e| Error::Parse(e.to_string()))?,
     };
 
-    // Try standard decrypt first (integrity-protected: SEIPDv1/MDC or SEIPDv2/AEAD).
-    // Return a uniform error to avoid leaking which phase failed (oracle prevention).
-    let decrypted = message
-        .decrypt(&password, secret_key)
-        .or_else(|_| {
-            if !allow_legacy {
-                return Err(Error::Crypto("Decryption failed".to_string()));
-            }
-            // Legacy fallback: allows SED packets (no integrity protection).
-            let msg = match Message::from_armor(Cursor::new(ciphertext)) {
-                Ok((m, _headers)) => m,
-                Err(_) => {
-                    Message::from_bytes(ciphertext).map_err(|e| Error::Parse(e.to_string()))?
-                }
-            };
-            msg.decrypt_legacy(&password, secret_key)
-                .map_err(|e| Error::Crypto(e.to_string()))
-        })
-        .map_err(|_| Error::Crypto("Decryption failed".to_string()))?;
+    // Scan the decrypted packet stream before rPGP constructs a signed Message.
+    let decrypted =
+        decrypt_software_message_bounded(message, secret_key, &password, ciphertext, allow_legacy)?;
 
     // Handle compression (bounded depth) and read plaintext with a strict
     // upper bound to prevent decompression bombs (OOM DoS).
@@ -248,16 +333,14 @@ where
     let password: Password = password.into();
 
     // Parse the encrypted message (try armored first, then binary).
+    check_message_input_metadata(ciphertext)?;
     let message = match Message::from_armor(Cursor::new(ciphertext)) {
         Ok((msg, _headers)) => msg,
         Err(_) => Message::from_bytes(ciphertext).map_err(|e| Error::Parse(e.to_string()))?,
     };
 
-    // Standard decrypt. Uniform "Decryption failed" matches `decrypt_bytes`
-    // to avoid leaking which phase failed.
-    let decrypted = message
-        .decrypt(&password, &secret_key)
-        .map_err(|_| Error::Crypto("Decryption failed".to_string()))?;
+    let decrypted =
+        decrypt_software_message_bounded(message, &secret_key, &password, ciphertext, false)?;
 
     let (mut decompressed, was_compressed) = decompress_message_bounded(decrypted)?;
     let max_bytes = message_payload_limit(was_compressed, ciphertext.len());

@@ -17,8 +17,9 @@ use super::types::CardError;
 use crate::error::{Error, Result};
 use crate::internal::{
     authoritative_direct_signature, can_primary_certify, can_primary_sign,
-    decompress_message_bounded, equivalent_binding_for_renewal, is_certification_signature,
-    is_subkey_revoked, keyid_to_hex, message_payload_limit, most_recent_verified_binding_sig,
+    check_message_input_metadata, decompress_message_bounded, decrypt_message_bounded,
+    equivalent_binding_for_renewal, is_certification_signature, is_subkey_revoked, keyid_to_hex,
+    message_payload_limit, most_recent_verified_binding_sig,
     most_recent_verified_binding_sig_with_backsig_budgeted, normalize_subkey_fingerprint_selectors,
     parse_public_key, read_message_bounded, renewal_binding_timestamp_after,
     select_verified_renewal_backsig, subkey_binding_can_encrypt, subkey_binding_can_sign,
@@ -554,6 +555,7 @@ pub fn decrypt_bytes_on_card(
     )?;
 
     // Parse the encrypted message (try armored first, then binary)
+    check_message_input_metadata(data)?;
     let message = match Message::from_armor(Cursor::new(data)) {
         Ok((msg, _headers)) => msg,
         Err(_) => Message::from_bytes(data).map_err(|e| Error::Parse(e.to_string()))?,
@@ -598,9 +600,7 @@ pub fn decrypt_bytes_on_card(
         .ok_or_else(|| Error::Crypto("No matching PKESK found for card key".to_string()))?;
 
     // Decrypt the message with the session key
-    let decrypted = message
-        .decrypt_with_session_key(session_key)
-        .map_err(|e| Error::Crypto(e.to_string()))?;
+    let decrypted = decrypt_message_bounded(message, &session_key, false, data.len())?;
 
     // Handle compression (bounded depth) and read plaintext with a strict cap
     // to prevent decompression bombs (OOM DoS).
@@ -2276,6 +2276,7 @@ where
         &public_key.details,
     )?;
 
+    check_message_input_metadata(data)?;
     let message = match Message::from_armor(Cursor::new(data)) {
         Ok((msg, _headers)) => msg,
         Err(_) => Message::from_bytes(data).map_err(|e| Error::Parse(e.to_string()))?,
@@ -2310,9 +2311,7 @@ where
     let session_key = session_key
         .ok_or_else(|| Error::Crypto("No matching PKESK found for card key".to_string()))?;
 
-    let decrypted = message
-        .decrypt_with_session_key(session_key)
-        .map_err(|e| Error::Crypto(e.to_string()))?;
+    let decrypted = decrypt_message_bounded(message, &session_key, false, data.len())?;
 
     let (mut decompressed, was_compressed) = decompress_message_bounded(decrypted)?;
     let max_bytes = message_payload_limit(was_compressed, data.len());
