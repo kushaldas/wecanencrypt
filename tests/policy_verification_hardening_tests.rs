@@ -1459,6 +1459,81 @@ fn decompression_bomb_rejected_across_decrypt_and_verify_paths() {
     );
 }
 
+#[test]
+fn compressed_seipd_v2_finalizes_authentication_and_trailing_data() {
+    let key = create_key_v6_simple(
+        PW,
+        &["Compressed <compressed@example.org>"],
+        CipherSuite::Cv25519Modern,
+    )
+    .unwrap();
+    let secret = parse_sec(&key.secret_key);
+    let public = secret.to_public_key();
+    let payload = b"authenticated compressed payload";
+    let mut rng = rand::rng();
+    let mut builder = MessageBuilder::from_bytes("", payload.to_vec()).seipd_v2(
+        &mut rng,
+        SymmetricKeyAlgorithm::AES256,
+        pgp::crypto::aead::AeadAlgorithm::Ocb,
+        pgp::crypto::aead::ChunkSize::default(),
+    );
+    builder.compression(CompressionAlgorithm::ZIP);
+    builder
+        .encrypt_to_key(&mut rng, &public.public_subkeys[0])
+        .unwrap();
+    let ciphertext = builder.to_vec(&mut rng).unwrap();
+    assert_eq!(
+        decrypt_bytes(&key.secret_key, &ciphertext, PW).unwrap(),
+        payload
+    );
+    assert_eq!(
+        decrypt_and_verify(&key.secret_key, &ciphertext, PW, |_| None)
+            .unwrap()
+            .plaintext,
+        payload
+    );
+    let mut padded = ciphertext.clone();
+    padded.extend_from_slice(&[0xD5, 0]); // Empty OpenPGP Padding packet.
+    assert_eq!(
+        decrypt_bytes(&key.secret_key, &padded, PW).unwrap(),
+        payload
+    );
+
+    let mut corrupt_tag = ciphertext.clone();
+    *corrupt_tag.last_mut().unwrap() ^= 0x80;
+    let truncated_tag = ciphertext[..ciphertext.len() - 1].to_vec();
+    let missing_tag = ciphertext[..ciphertext.len() - 16].to_vec();
+    let mut trailing_packet = ciphertext.clone();
+    // A valid Literal Data packet after the encrypted message is not padding.
+    trailing_packet.extend_from_slice(&[0xCB, 7, b'b', 0, 0, 0, 0, 0, b'x']);
+    for (name, altered) in [
+        ("corrupt final tag", corrupt_tag),
+        ("truncated final tag", truncated_tag),
+        ("missing final tag", missing_tag),
+        ("unexpected trailing packet", trailing_packet),
+    ] {
+        assert!(
+            decrypt_bytes(&key.secret_key, &altered, PW).is_err(),
+            "{name} must fail decryption"
+        );
+        assert!(
+            decrypt_and_verify(&key.secret_key, &altered, PW, |_| None).is_err(),
+            "{name} must fail verified decryption"
+        );
+    }
+
+    let mut signed = MessageBuilder::from_bytes("", payload.to_vec());
+    signed.compression(CompressionAlgorithm::ZIP);
+    signed.sign(
+        &secret.secret_subkeys[1].key,
+        Password::from(PW),
+        HashAlgorithm::Sha256,
+    );
+    let mut signed = signed.to_vec(&mut rng).unwrap();
+    signed.extend_from_slice(&[0xCB, 7, b'b', 0, 0, 0, 0, 0, b'x']);
+    assert!(verify_and_extract_bytes(&public.to_bytes().unwrap(), &signed).is_err());
+}
+
 // =========================================================================
 // F-18: Co-signed inline message verification (all signature indices)
 // =========================================================================

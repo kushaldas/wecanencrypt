@@ -70,7 +70,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Bound decompressed message payload size (64 MiB cap) and compression nesting
   depth across software decryption, smartcard decryption, and inline
   verification to prevent decompression-bomb OOM DoS. Limit decoded packet
-  bytes and signature metadata before parsing compressed layers.
+  bytes and signature metadata before parsing compressed layers. Finalize
+  enclosing readers to reject trailing packets and invalid SEIPD v2 tags.
 - Verify all signatures on co-signed inline OpenPGP messages instead of only
   signature index `0`, sharing back-signature and data-signature verification
   budgets across all candidates. Retain binding history during software and

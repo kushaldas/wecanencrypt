@@ -426,6 +426,102 @@ pub(crate) fn check_message_input_metadata(input: &[u8]) -> Result<()> {
     }
 }
 
+/// Consume allowed trailing packets without rPGP's unbounded padding buffer.
+/// Reaching the encrypted reader's EOF also checks its final AEAD tag.
+fn check_trailing_packets_bounded(
+    reader: impl std::io::BufRead,
+    remaining: &mut usize,
+    packets_seen: &mut usize,
+) -> Result<()> {
+    use std::io::Read as _;
+
+    let mut packets = pgp::packet::PacketParser::new(reader);
+    while let Some(packet) = packets.next_ref() {
+        let mut packet = packet.map_err(|e| Error::Parse(e.to_string()))?;
+        *packets_seen += 1;
+        if *packets_seen > MAX_MESSAGE_PACKETS {
+            return Err(Error::InvalidInput(
+                "OpenPGP message exceeds maximum trailing packet count".into(),
+            ));
+        }
+        if !matches!(
+            packet.packet_header().tag(),
+            pgp::types::Tag::Padding
+                | pgp::types::Tag::Marker
+                | pgp::types::Tag::UnassignedNonCritical(_)
+                | pgp::types::Tag::Experimental(_)
+        ) {
+            return Err(Error::InvalidInput(
+                "Unexpected trailing OpenPGP packet".into(),
+            ));
+        }
+        let size = std::io::copy(
+            &mut (&mut packet).take((*remaining as u64) + 1),
+            &mut std::io::sink(),
+        )
+        .map_err(|e| Error::Crypto(e.to_string()))? as usize;
+        if size > *remaining {
+            return Err(Error::InvalidInput(
+                "OpenPGP trailing packets exceed maximum allowed size".into(),
+            ));
+        }
+        *remaining -= size;
+    }
+    Ok(())
+}
+
+fn drain_trailing_bytes_bounded(
+    reader: &mut impl std::io::Read,
+    remaining: &mut usize,
+) -> Result<()> {
+    use std::io::Read as _;
+
+    let size = std::io::copy(
+        &mut reader.take((*remaining as u64) + 1),
+        &mut std::io::sink(),
+    )
+    .map_err(|e| Error::Crypto(e.to_string()))? as usize;
+    if size > *remaining {
+        return Err(Error::InvalidInput(
+            "OpenPGP trailing data exceeds maximum allowed size".into(),
+        ));
+    }
+    *remaining -= size;
+    Ok(())
+}
+
+fn finalize_enclosing_reader_bounded(
+    reader: &mut pgp::composed::MessageReader<'_>,
+    remaining: &mut usize,
+    packets_seen: &mut usize,
+) -> Result<()> {
+    match reader {
+        pgp::composed::MessageReader::Compressed(compressed) => {
+            let body = compressed
+                .get_mut()
+                .map_err(|e| Error::Crypto(e.to_string()))?;
+            drain_trailing_bytes_bounded(body, remaining)?;
+            finalize_enclosing_reader_bounded(
+                body.get_mut().map_err(|e| Error::Crypto(e.to_string()))?,
+                remaining,
+                packets_seen,
+            )
+        }
+        pgp::composed::MessageReader::Edata(edata) => {
+            check_trailing_packets_bounded(edata.as_mut(), remaining, packets_seen)?;
+            let body = edata.get_mut().map_err(|e| Error::Crypto(e.to_string()))?;
+            finalize_enclosing_reader_bounded(
+                body.get_mut().map_err(|e| Error::Crypto(e.to_string()))?,
+                remaining,
+                packets_seen,
+            )
+        }
+        pgp::composed::MessageReader::Reader(root) => {
+            check_trailing_packets_bounded(root.as_mut(), remaining, packets_seen)
+        }
+    }
+}
+
 /// Unwrap nested OpenPGP Compressed Data layers up to [`MAX_COMPRESSION_LAYERS`].
 ///
 /// Returns `(unwrapped_message, was_compressed)`.
@@ -442,14 +538,16 @@ pub(crate) fn decompress_message_bounded(
         }
         // rPGP parses leading signature packets inside `decompress()` before
         // returning a Message. Read and inspect the decoded packet stream first.
-        // Recreate the Message only after the byte and metadata caps pass.
+        // Keep the enclosing readers until the decoded stream and its trailing
+        // packets have been checked, including the SEIPD v2 final tag.
         message = match message {
             pgp::composed::Message::Compressed { reader, .. } => {
                 use std::io::Read as _;
                 let mut decoded = Vec::new();
-                reader
+                let mut stream = reader
                     .decompress()
-                    .map_err(|e| Error::Crypto(e.to_string()))?
+                    .map_err(|e| Error::Crypto(e.to_string()))?;
+                (&mut stream)
                     .take((MAX_DECOMPRESSED_MESSAGE_BYTES as u64) + 1)
                     .read_to_end(&mut decoded)
                     .map_err(|e| Error::Crypto(e.to_string()))?;
@@ -458,6 +556,15 @@ pub(crate) fn decompress_message_bounded(
                         "OpenPGP decompressed message exceeds maximum allowed size ({MAX_DECOMPRESSED_MESSAGE_BYTES} bytes)"
                     )));
                 }
+                let mut remaining = MAX_DECOMPRESSED_MESSAGE_BYTES;
+                let mut packets_seen = 0;
+                let body = stream.get_mut().map_err(|e| Error::Crypto(e.to_string()))?;
+                drain_trailing_bytes_bounded(body, &mut remaining)?;
+                finalize_enclosing_reader_bounded(
+                    body.get_mut().map_err(|e| Error::Crypto(e.to_string()))?,
+                    &mut remaining,
+                    &mut packets_seen,
+                )?;
                 check_message_packet_metadata(&decoded)?;
                 pgp::composed::Message::from_bytes(Cursor::new(decoded))
                     .map_err(|e| Error::Parse(e.to_string()))?

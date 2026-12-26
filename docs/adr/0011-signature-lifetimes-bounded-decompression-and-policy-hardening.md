@@ -168,7 +168,9 @@ In `src/internal/helpers.rs`:
   packets up to `MAX_COMPRESSION_LAYERS = 8`, rejecting deeper nesting with
   `Error::InvalidInput`. Each decoded layer is limited to 64 MiB and scanned
   for at most 512 signature packets and 4,096 total packets before rPGP parses
-  and retains metadata.
+  and retains metadata. A bounded streaming scan then consumes allowed trailing
+  packets in every enclosing reader, rejects unexpected packets, and validates
+  SEIPD v2 final authentication tags before the decoded bytes are reparsed.
 - **`check_message_input_metadata`** applies the same signature-packet count
   to outer binary and armored inline messages before parsing.
 - **`MAX_DECOMPRESSED_MESSAGE_BYTES = 64 MiB`** caps decompressed payload
