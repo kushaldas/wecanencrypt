@@ -3215,6 +3215,7 @@ dependencies = [
  "tempfile",
  "testresult",
  "thiserror 2.0.21",
+ "tokio",
  "zeroize",
 ]
 

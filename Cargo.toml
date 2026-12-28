@@ -19,7 +19,7 @@ include = [
 [features]
 default = ["keystore", "network"]
 keystore = ["rusqlite"]
-network = ["reqwest", "sha1", "dep:percent-encoding"]
+network = ["reqwest", "sha1", "dep:percent-encoding", "dep:tokio"]
 
 # Card support is layered:
 #
@@ -96,6 +96,7 @@ rusqlite = { version = "0.43.0", features = ["bundled"], optional = true }
 # Network key fetching (optional)
 percent-encoding = { version = "2.3", optional = true }
 reqwest = { version = "0.13.5", features = ["blocking"], optional = true }
+tokio = { version = "1", features = ["net", "rt"], optional = true }
 
 # DNS DANE OPENPGPKEY support (optional)
 hickory-proto = { version = "0.26.4", default-features = false, features = ["std"], optional = true }

@@ -9,6 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- Harden network key discovery (`F-09`, `F-10`):
+  - Connect DANE UDP sockets to the target resolver address (binding IPv4 or
+    IPv6 to match), validate transaction ID, `Response` message type, opcode,
+    and question section on both UDP and TCP DNS answers, set EDNS0 `DO` and
+    query `AD` bits, add TCP/UDP write timeouts, and bracket IPv6 resolver
+    addresses properly from `/etc/resolv.conf`, `scutil`, and PowerShell.
+  - Require direct HTTPS connections for WKD (`fetch_key_by_email`) and
+    its redirects. Reject non-global IP literals and DNS answers containing
+    non-global addresses. Connect using the checked addresses without a
+    second lookup or a system proxy. Reject embedded credentials,
+    `localhost`, and more than five redirects.
+  - Require `https://` for remote VKS keyserver URLs (permitting plaintext
+    `http://` only for loopback hosts such as `127.0.0.1`, `::1`, and
+    `localhost`).
 - Harden smart-card decryption (`F-08`), upload (`F-13`), multi-card selection
   (`F-14`), and PIN-retry error reporting (`F-20`):
   - Verify the RFC 4880/9580 2-byte session-key checksum in constant time for
