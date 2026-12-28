@@ -143,6 +143,8 @@ fn is_non_global_ip(ip: std::net::IpAddr) -> bool {
                 || (segments[0] & 0xffc0) == 0xfec0 // fec0::/10 site-local
                 || segments[..3] == [0x64, 0xff9b, 1] // 64:ff9b:1::/48 local-use translation
                 || segments[..4] == [0x100, 0, 0, 0] // 100::/64 discard-only
+                || segments[..4] == [0x100, 0, 0, 1] // 100:0:0:1::/64 dummy IPv6
+                || segments[0] == 0x5f00 // 5f00::/16 SRv6 SIDs
                 || segments[..3] == [0x2001, 2, 0] // 2001:2::/48 benchmarking
                 || (segments[0] == 0x2001 && segments[1] == 0x0db8)
                 || (segments[0] == 0x3fff && segments[1] < 0x1000) // 3fff::/20 documentation
