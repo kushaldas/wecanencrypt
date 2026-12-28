@@ -5,6 +5,9 @@
 //! key flags, and build the OpenPGP packet output. They work with either the
 //! PC/SC transport or an external backend provider.
 
+// Keep public examples attached to the exported operation when extracting helpers.
+#![deny(missing_docs)]
+
 use std::io::Cursor;
 
 use super::CardHash as Hash;
@@ -20,12 +23,13 @@ use crate::internal::{
     can_primary_sign, check_message_input_metadata, decompress_message_bounded,
     decrypt_message_bounded, equivalent_binding_for_renewal, is_certification_signature,
     is_subkey_revoked, keyid_to_hex, message_payload_limit, most_recent_verified_binding_sig,
-    most_recent_verified_binding_sig_with_backsig_budgeted, normalize_subkey_fingerprint_selectors,
-    parse_public_key, read_message_bounded, renewal_binding_timestamp_after,
-    select_verified_renewal_backsig, subkey_binding_can_encrypt, subkey_binding_can_sign,
-    subkey_matches_fingerprint_selector, uid_renewal_template, validate_primary_key_signing_usage,
-    verified_uid_states_at, verified_usable_subkey_binding_budgeted, verify_self_certification,
-    RenewalBacksigBudget, SigningKeyUsage, MAX_RENEWAL_BACKSIG_VERIFY_ATTEMPTS,
+    most_recent_verified_binding_sig_with_backsig_budgeted, normalize_decryption_error,
+    normalize_subkey_fingerprint_selectors, parse_public_key, read_message_bounded,
+    renewal_binding_timestamp_after, select_verified_renewal_backsig, subkey_binding_can_encrypt,
+    subkey_binding_can_sign, subkey_matches_fingerprint_selector, uid_renewal_template,
+    validate_primary_key_signing_usage, verified_uid_states_at,
+    verified_usable_subkey_binding_budgeted, verify_self_certification, RenewalBacksigBudget,
+    SigningKeyUsage, MAX_RENEWAL_BACKSIG_VERIFY_ATTEMPTS,
 };
 use pgp::composed::{
     CleartextSignedMessage, DetachedSignature, Esk, Message, MessageBuilder, PlainSessionKey,
@@ -42,6 +46,7 @@ use pgp::types::{
     PublicParams, SignatureBytes, Timestamp,
 };
 use rand::rng;
+use zeroize::Zeroizing;
 
 /// Sign bytes using the signing key on the smart card.
 ///
@@ -349,8 +354,7 @@ fn log_card_sign_diag(
     if !log::log_enabled!(target: "wecanencrypt::card::sign", log::Level::Debug) {
         return;
     }
-    use digest::Digest;
-    use sha2::Sha256;
+    use sha2::{Digest, Sha256};
     let data_sha256 = Sha256::digest(data);
     let head = &data[..data.len().min(48)];
     let tail = if data.len() > 48 {
@@ -513,22 +517,71 @@ fn create_signature_bytes(raw_sig: &[u8], public_params: &PublicParams) -> Resul
     }
 }
 
-/// Decrypt bytes using the encryption key on the smart card.
+/// Accept both armored and binary input with the same public parse error.
+fn parse_encrypted_card_message(data: &[u8]) -> Result<Message<'_>> {
+    match Message::from_armor(Cursor::new(data)) {
+        Ok((msg, _headers)) => Ok(msg),
+        Err(_) => Message::from_bytes(data).map_err(|_| Error::Crypto("Decryption failed".into())),
+    }
+}
+
+fn decrypt_card_message_to_decompressed<'a>(
+    data: &'a [u8],
+    public_key: &[u8],
+    pin: &[u8],
+    ident: Option<&str>,
+) -> Result<(Message<'a>, Vec<u8>)> {
+    let public_key = parse_public_key(public_key)?;
+    crate::internal::validate_direct_signature_for_decryption(
+        &public_key.primary_key,
+        &public_key.details,
+    )?;
+
+    // Parse the encrypted message (try armored first, then binary)
+    check_message_input_metadata(data).map_err(normalize_decryption_error)?;
+    let message = parse_encrypted_card_message(data)?;
+
+    // Extract the encrypted message with its ESK packets
+    let esk_packets = match &message {
+        Message::Encrypted { esk, .. } => esk,
+        _ => return Err(Error::Crypto("Decryption failed".into())),
+    };
+
+    // Find a matching PKESK for our encryption subkey
+    let card_fp = get_card_decryption_fingerprint(ident)?;
+    let enc_key_info = get_encryption_key_info(&public_key, &card_fp)?;
+
+    let session_key = card_message_session_key(esk_packets, &enc_key_info, pin, ident)?;
+
+    // Decrypt the message with the session key
+    let decrypted = decrypt_message_bounded(message, &session_key, false, data.len())
+        .map_err(normalize_decryption_error)?;
+
+    // Handle compression (bounded depth) and read plaintext with a strict cap
+    // to prevent decompression bombs (OOM DoS).
+    let (mut decompressed, was_compressed) =
+        decompress_message_bounded(decrypted).map_err(normalize_decryption_error)?;
+    let max_bytes = message_payload_limit(was_compressed, data.len());
+    let plaintext =
+        read_message_bounded(&mut decompressed, max_bytes).map_err(normalize_decryption_error)?;
+
+    Ok((decompressed, plaintext))
+}
+
+/// Decrypts an armored or binary message with the card's decryption key.
 ///
-/// Decrypts OpenPGP encrypted data using the key stored in the encryption slot
-/// of the connected smart card.
+/// Supply the matching public certificate in `public_key` and the user PIN
+/// in `pin`. On PC/SC, `ident` selects a particular card or defaults to the
+/// first available card. Use [`decrypt_and_verify_on_card`] to check an inner
+/// signature as well.
 ///
-/// # Arguments
+/// # Errors
 ///
-/// * `data` - The encrypted data (OpenPGP message)
-/// * `public_key` - The public key corresponding to the key on the card
-/// * `pin` - The user PIN for the card
+/// Returns an error if the certificate is invalid, the card has no matching
+/// key, or the message cannot be decrypted within the configured limits.
+/// PIN and reader failures are reported through [`Error::Card`].
 ///
-/// # Returns
-///
-/// The decrypted plaintext bytes.
-///
-/// # Example
+/// # Examples
 ///
 /// ```no_run
 /// use wecanencrypt::card::decrypt_bytes_on_card;
@@ -548,39 +601,9 @@ pub fn decrypt_bytes_on_card(
     pin: &[u8],
     ident: Option<&str>,
 ) -> Result<Vec<u8>> {
-    let public_key = parse_public_key(public_key)?;
-    crate::internal::validate_direct_signature_for_decryption(
-        &public_key.primary_key,
-        &public_key.details,
-    )?;
-
-    // Parse the encrypted message (try armored first, then binary)
-    check_message_input_metadata(data)?;
-    let message = match Message::from_armor(Cursor::new(data)) {
-        Ok((msg, _headers)) => msg,
-        Err(_) => Message::from_bytes(data).map_err(|e| Error::Parse(e.to_string()))?,
-    };
-
-    // Extract the encrypted message with its ESK packets
-    let esk_packets = match &message {
-        Message::Encrypted { esk, .. } => esk,
-        _ => return Err(Error::Crypto("Message is not encrypted".to_string())),
-    };
-
-    // Find a matching PKESK for our encryption subkey
-    let card_fp = get_card_decryption_fingerprint(ident)?;
-    let enc_key_info = get_encryption_key_info(&public_key, &card_fp)?;
-
-    let session_key = card_message_session_key(esk_packets, &enc_key_info, pin, ident)?;
-
-    // Decrypt the message with the session key
-    let decrypted = decrypt_message_bounded(message, &session_key, false, data.len())?;
-
-    // Handle compression (bounded depth) and read plaintext with a strict cap
-    // to prevent decompression bombs (OOM DoS).
-    let (mut decompressed, was_compressed) = decompress_message_bounded(decrypted)?;
-    let max_bytes = message_payload_limit(was_compressed, data.len());
-    read_message_bounded(&mut decompressed, max_bytes)
+    let (_decompressed, plaintext) =
+        decrypt_card_message_to_decompressed(data, public_key, pin, ident)?;
+    Ok(plaintext)
 }
 
 /// Encryption key info extracted from a public key
@@ -696,7 +719,9 @@ fn card_message_session_key(
         if !pkesk.match_identity(key_info) {
             continue;
         }
-        let values = pkesk.values().map_err(|e| Error::Crypto(e.to_string()))?;
+        let values = pkesk
+            .values()
+            .map_err(|_| Error::Crypto("Decryption failed".into()))?;
         let esk_type = match pkesk.version() {
             PkeskVersion::V3 => EskType::V3_4,
             PkeskVersion::V6 => EskType::V6,
@@ -709,7 +734,7 @@ fn card_message_session_key(
         };
         accept_matching_session_key(&mut selected, candidate)?;
     }
-    selected.ok_or_else(|| Error::Crypto("No matching PKESK found for card key".into()))
+    selected.ok_or_else(|| Error::Crypto("Decryption failed".into()))
 }
 
 fn get_card_decryption_fingerprint(ident: Option<&str>) -> Result<String> {
@@ -741,6 +766,92 @@ fn can_encrypt_algorithm(params: &PublicParams) -> bool {
     )
 }
 
+/// Collapse ciphertext-dependent card decipher errors (such as 6A80 invalid
+/// RSA PKCS#1 v1.5 padding) to a uniform `"Decryption failed"` error while
+/// preserving PIN, connection, and timeout errors.
+fn map_decipher_error(err: openpgp_card::Error) -> Error {
+    match CardError::from(err) {
+        card_err @ (CardError::PinBlocked
+        | CardError::PinIncorrect { .. }
+        | CardError::NotConnected
+        | CardError::Timeout) => Error::Card(card_err),
+        // A transport failure must stop the recipient loop. Keep arbitrary
+        // backend diagnostics out of the public decryption error.
+        CardError::CommunicationError(_) => Error::Card(CardError::CommunicationError(
+            "Card communication failed during decryption".into(),
+        )),
+        _ => Error::Crypto("Decryption failed".into()),
+    }
+}
+
+/// Left-pad an RSA MPI ciphertext to the exact modulus byte width expected by
+/// OpenPGP smart cards (RFC 8017 §7.2.2).
+fn pad_rsa_ciphertext(ciphertext: &[u8], modulus_len: usize) -> Result<Vec<u8>> {
+    if modulus_len == 0 || ciphertext.len() > modulus_len {
+        return Err(Error::Crypto("Decryption failed".into()));
+    }
+    if ciphertext.len() == modulus_len {
+        return Ok(ciphertext.to_vec());
+    }
+    let mut padded = vec![0u8; modulus_len];
+    let offset = modulus_len - ciphertext.len();
+    padded[offset..].copy_from_slice(ciphertext);
+    Ok(padded)
+}
+
+/// Constant-time verification of the 2-octet OpenPGP simple session-key
+/// checksum (sum of octets mod 65536).
+fn verify_session_key_checksum_ct(actual: [u8; 2], key_bytes: &[u8]) -> bool {
+    let expected = pgp::crypto::checksum::calculate_simple(key_bytes).to_be_bytes();
+    ((actual[0] ^ expected[0]) | (actual[1] ^ expected[1])) == 0
+}
+
+/// Parse and checksum-verify a decrypted session key for RSA or legacy ECDH.
+///
+/// Format for V3/V4: `sym_algo (1 byte) || session_key || checksum (2 bytes)`.
+/// Format for V6: `session_key || checksum (2 bytes)` (RFC 9580 §5.1.3).
+fn parse_checksummed_session_key(decrypted: &[u8], esk_type: EskType) -> Result<PlainSessionKey> {
+    match esk_type {
+        EskType::V3_4 => {
+            let Some((&sym_byte, rest)) = decrypted.split_first() else {
+                return Err(Error::Crypto("Decryption failed".into()));
+            };
+            let sym_alg = SymmetricKeyAlgorithm::from(sym_byte);
+            let key_size = sym_alg.key_size();
+            if sym_alg == SymmetricKeyAlgorithm::Plaintext
+                || key_size == 0
+                || decrypted.len() != key_size + 3
+            {
+                return Err(Error::Crypto("Decryption failed".into()));
+            }
+            let Some((key_bytes, checksum)) = rest.split_last_chunk::<2>() else {
+                return Err(Error::Crypto("Decryption failed".into()));
+            };
+            if !verify_session_key_checksum_ct(*checksum, key_bytes) {
+                return Err(Error::Crypto("Decryption failed".into()));
+            }
+            Ok(PlainSessionKey::V3_4 {
+                sym_alg,
+                key: RawSessionKey::from(key_bytes),
+            })
+        }
+        EskType::V6 => {
+            if decrypted.len() <= 2 {
+                return Err(Error::Crypto("Decryption failed".into()));
+            }
+            let Some((key_bytes, checksum)) = decrypted.split_last_chunk::<2>() else {
+                return Err(Error::Crypto("Decryption failed".into()));
+            };
+            if !verify_session_key_checksum_ct(*checksum, key_bytes) {
+                return Err(Error::Crypto("Decryption failed".into()));
+            }
+            Ok(PlainSessionKey::V6 {
+                key: RawSessionKey::from(key_bytes),
+            })
+        }
+    }
+}
+
 /// Decrypt session key using the card.
 fn decrypt_session_key_on_card(
     values: &PkeskBytes,
@@ -765,14 +876,15 @@ fn decrypt_session_key_on_card(
     let low_tx = tx.card();
 
     // Prepare data for card based on algorithm and decrypt
-    let decrypted = match (values, &key_info.public_params) {
-        (PkeskBytes::Rsa { mpi }, PublicParams::RSA(_)) => {
-            // RSA decryption - get the raw bytes from MPI
-            let ciphertext: &[u8] = mpi.as_ref();
-            let cryptogram = Cryptogram::RSA(ciphertext);
-            low_tx
-                .decipher(cryptogram)
-                .map_err(|e| Error::Card(CardError::from(e)))?
+    match (values, &key_info.public_params) {
+        (PkeskBytes::Rsa { mpi }, PublicParams::RSA(rsa_pub)) => {
+            use rsa::traits::PublicKeyParts;
+
+            let padded = pad_rsa_ciphertext(mpi.as_ref(), rsa_pub.key.size())?;
+            let cryptogram = Cryptogram::RSA(&padded);
+            let decrypted =
+                Zeroizing::new(low_tx.decipher(cryptogram).map_err(map_decipher_error)?);
+            parse_checksummed_session_key(&decrypted, esk_type)
         }
         (
             PkeskBytes::Ecdh {
@@ -793,101 +905,41 @@ fn decrypt_session_key_on_card(
             };
 
             let cryptogram = Cryptogram::ECDH(card_point);
-            let shared_secret = low_tx
-                .decipher(cryptogram)
-                .map_err(|e| Error::Card(CardError::from(e)))?;
+            let shared_secret =
+                Zeroizing::new(low_tx.decipher(cryptogram).map_err(map_decipher_error)?);
 
             // Unwrap the session key using the shared secret
-            ecdh_unwrap_session_key(
+            let decrypted = ecdh_unwrap_session_key(
                 &shared_secret,
                 encrypted_session_key.as_ref(),
                 ecdh_params,
                 &key_info.fingerprint,
-            )?
+            )?;
+            parse_checksummed_session_key(&decrypted, esk_type)
         }
         (
             PkeskBytes::X25519 {
                 ephemeral,
                 session_key,
-                ..
+                sym_alg,
             },
-            PublicParams::X25519(_),
+            PublicParams::X25519(x25519_params),
         ) => {
-            // X25519 native format
+            // X25519 native format (RFC 9580 §5.1.6): no 2-byte checksum
             let cryptogram = Cryptogram::ECDH(ephemeral.as_ref());
-            let shared_secret = low_tx
-                .decipher(cryptogram)
-                .map_err(|e| Error::Card(CardError::from(e)))?;
+            let shared_secret =
+                Zeroizing::new(low_tx.decipher(cryptogram).map_err(map_decipher_error)?);
 
-            x25519_unwrap_session_key(&shared_secret, session_key.as_ref())?
+            x25519_unwrap_session_key(
+                *ephemeral,
+                x25519_params.key.to_bytes(),
+                &shared_secret,
+                session_key.as_ref(),
+                *sym_alg,
+                esk_type,
+            )
         }
-        (
-            PkeskBytes::Ecdh {
-                public_point,
-                encrypted_session_key,
-            },
-            PublicParams::X25519(_),
-        ) => {
-            // Legacy PKESK with X25519 key
-            let point_bytes: &[u8] = public_point.as_ref();
-            let card_point = strip_cv25519_prefix(point_bytes)?;
-
-            let cryptogram = Cryptogram::ECDH(card_point);
-            let shared_secret = low_tx
-                .decipher(cryptogram)
-                .map_err(|e| Error::Card(CardError::from(e)))?;
-
-            x25519_unwrap_session_key(&shared_secret, encrypted_session_key.as_ref())?
-        }
-        _ => {
-            return Err(Error::Crypto(
-                "Mismatched PKESK values and key params".to_string(),
-            ))
-        }
-    };
-
-    // Build the PlainSessionKey from decrypted data
-    // Format for V3/V4: sym_algo (1 byte) + session_key + checksum (2 bytes)
-    // Format for V6: session_key + checksum (2 bytes)
-    match esk_type {
-        EskType::V3_4 => {
-            if decrypted.is_empty() {
-                return Err(Error::Crypto("Empty decryption result".to_string()));
-            }
-            let sym_alg = SymmetricKeyAlgorithm::from(decrypted[0]);
-            if sym_alg == SymmetricKeyAlgorithm::Plaintext {
-                return Err(Error::Crypto(
-                    "Session key algorithm cannot be plaintext".to_string(),
-                ));
-            }
-
-            let key_size = sym_alg.key_size();
-            // Decrypted should be: 1 byte algo + key_size bytes key + 2 bytes checksum
-            if decrypted.len() != key_size + 3 {
-                return Err(Error::Crypto(format!(
-                    "Unexpected decrypted key length ({}) for sym_alg {:?}",
-                    decrypted.len(),
-                    sym_alg
-                )));
-            }
-
-            // Extract just the session key (skip algo byte, exclude checksum)
-            let key = RawSessionKey::from(&decrypted[1..=key_size]);
-
-            Ok(PlainSessionKey::V3_4 { sym_alg, key })
-        }
-        EskType::V6 => {
-            if decrypted.len() < 2 {
-                return Err(Error::Crypto(format!(
-                    "Unexpected decrypted key length ({}) for V6 ESK",
-                    decrypted.len()
-                )));
-            }
-            // V6: session_key + 2-byte checksum
-            let len = decrypted.len();
-            let key = RawSessionKey::from(&decrypted[0..len - 2]);
-            Ok(PlainSessionKey::V6 { key })
-        }
+        _ => Err(Error::Crypto("Decryption failed".into())),
     }
 }
 
@@ -906,10 +958,7 @@ fn strip_cv25519_prefix(point: &[u8]) -> Result<&[u8]> {
     } else if point.len() == 32 {
         Ok(point)
     } else {
-        Err(Error::Crypto(format!(
-            "Invalid CV25519 point length: {} (expected 32 or 33)",
-            point.len()
-        )))
+        Err(Error::Crypto("Decryption failed".into()))
     }
 }
 
@@ -920,15 +969,20 @@ fn ecdh_unwrap_session_key(
     encrypted_session_key: &[u8],
     ecdh_params: &pgp::types::EcdhPublicParams,
     fingerprint: &Fingerprint,
-) -> Result<Vec<u8>> {
+) -> Result<Zeroizing<Vec<u8>>> {
     use pgp::crypto::ecdh::derive_session_key;
-    if let pgp::types::EcdhPublicParamsCurve::Unsupported { curve, .. } = &ecdh_params.curve_params
+    if let pgp::types::EcdhPublicParamsCurve::Unsupported { .. } = &ecdh_params.curve_params {
+        return Err(Error::Crypto("Decryption failed".into()));
+    }
+    // Reject all-zero (non-contributory) Curve25519 shared secrets.
+    if is_cv25519_key(ecdh_params)
+        && (shared_secret.len() != 32 || shared_secret.iter().all(|&b| b == 0))
     {
-        return Err(Error::Crypto(format!("Unsupported ECDH curve: {curve:?}")));
+        return Err(Error::Crypto("Decryption failed".into()));
     }
 
-    // Use rpgp's derive_session_key which handles KDF and AES key unwrap correctly
-    // The function returns Zeroizing<Vec<u8>>, so we convert to Vec<u8>
+    // Use rpgp's derive_session_key which handles KDF, AES key unwrap, and
+    // PKCS#5 unpadding while keeping the buffer Zeroizing.
     derive_session_key(
         shared_secret,
         encrypted_session_key,
@@ -938,38 +992,54 @@ fn ecdh_unwrap_session_key(
         ecdh_params.alg_sym,
         fingerprint.as_bytes(),
     )
-    .map(|zeroizing| zeroizing.to_vec())
-    .map_err(|e| Error::Crypto(e.to_string()))
+    .map_err(|_| Error::Crypto("Decryption failed".into()))
 }
 
-/// X25519 native format session key unwrap (RFC 9580)
+/// X25519 native format session key unwrap (RFC 9580 §5.1.6 / §11.5).
+///
+/// Delegates HKDF-SHA256 (`ephemeral || recipient_public || shared_secret`,
+/// info `"OpenPGP X25519"`, 16-byte AES-128 KEK) and RFC 3394 AES-128-KW
+/// unwrap directly to `pgp::crypto::x25519::derive_session_key`.
 fn x25519_unwrap_session_key(
+    ephemeral: [u8; 32],
+    recipient_public: [u8; 32],
     shared_secret: &[u8],
     encrypted_session_key: &[u8],
-) -> Result<Vec<u8>> {
-    use aes::Aes256;
-    use aes_kw::{AesKw, KeyInit};
-    use hkdf::Hkdf;
-    use sha2::Sha256;
+    sym_alg: Option<SymmetricKeyAlgorithm>,
+    esk_type: EskType,
+) -> Result<PlainSessionKey> {
+    let shared_secret_arr: Zeroizing<[u8; 32]> = Zeroizing::new(
+        shared_secret
+            .try_into()
+            .map_err(|_| Error::Crypto("Decryption failed".into()))?,
+    );
+    // Reject all-zero (non-contributory) X25519 shared secrets.
+    if shared_secret_arr.iter().all(|&b| b == 0) {
+        return Err(Error::Crypto("Decryption failed".into()));
+    }
 
-    // RFC 9580 X25519 uses HKDF-SHA256
-    let hkdf = Hkdf::<Sha256>::new(None, shared_secret);
-    let mut kek = [0u8; 32];
-    hkdf.expand(b"OpenPGP X25519", &mut kek)
-        .map_err(|e| Error::Crypto(format!("HKDF failed: {:?}", e)))?;
+    let key = pgp::crypto::x25519::derive_session_key(
+        ephemeral,
+        recipient_public,
+        *shared_secret_arr,
+        encrypted_session_key,
+    )
+    .map_err(|_| Error::Crypto("Decryption failed".into()))?;
 
-    let kek_key = AesKw::<Aes256>::new_from_slice(&kek)
-        .map_err(|e| Error::Crypto(format!("Invalid KEK: {:?}", e)))?;
-
-    // aes-kw 0.3 writes the unwrapped key into a caller-provided buffer.
-    let mut buffer = vec![0u8; encrypted_session_key.len()];
-    let unwrapped_len = kek_key
-        .unwrap_key(encrypted_session_key, &mut buffer)
-        .map_err(|e| Error::Crypto(format!("AES unwrap failed: {:?}", e)))?
-        .len();
-    buffer.truncate(unwrapped_len);
-
-    Ok(buffer)
+    match (esk_type, sym_alg) {
+        (EskType::V3_4, Some(sym_alg))
+            if sym_alg != SymmetricKeyAlgorithm::Plaintext
+                && sym_alg.key_size() > 0
+                && key.len() == sym_alg.key_size() =>
+        {
+            Ok(PlainSessionKey::V3_4 {
+                sym_alg,
+                key: key.into(),
+            })
+        }
+        (EskType::V6, None) if !key.is_empty() => Ok(PlainSessionKey::V6 { key: key.into() }),
+        _ => Err(Error::Crypto("Decryption failed".into())),
+    }
 }
 
 /// A signing key wrapper that delegates signing to the smart card.
@@ -1097,59 +1167,6 @@ fn get_primary_key_for_card_signing<'a>(
     })
 }
 
-/// Update the primary key expiration time using the smart card.
-///
-/// Updates all signatures that contain key expiration information, signing
-/// with the primary key stored on the card's signature slot.
-///
-/// # Signatures Updated
-///
-/// This function updates two types of signatures that can contain key expiration:
-///
-/// 1. **Direct key signatures (signature type 0x1f)** - These are signatures
-///    directly on the primary key itself. GPG uses these as the authoritative
-///    source for primary key expiration when present.
-///
-/// 2. **User ID self-certifications (signature type 0x13)** - These are
-///    self-signatures on each user ID that also contain key expiration.
-///
-/// A V6 key requires a verified direct-key signature. Renewal selects the
-/// currently live verified direct-key signature when one exists and advances
-/// the timestamp if it shares a second with that signature. Hashed key
-/// metadata is preserved; unauthenticated unhashed metadata is rebuilt.
-///
-/// # Arguments
-///
-/// * `certdata` - The public key data (armored or binary)
-/// * `expirytime` - Expiration time as seconds from now
-/// * `pin` - The user PIN for the card
-///
-/// # Returns
-///
-/// The updated public key with new expiration signatures (armored).
-///
-/// # Errors
-///
-/// Returns an error if:
-/// - No smart card is connected
-/// - The primary key fingerprint doesn't match the card's signature slot
-/// - PIN verification fails
-/// - The key has no self-certification signatures
-/// - A V6 key has no verified direct-key self-signature
-///
-/// # Example
-///
-/// ```no_run
-/// use wecanencrypt::card::update_primary_expiry_on_card;
-///
-/// let public_key = std::fs::read("pubkey.asc").unwrap();
-///
-/// // Set expiry to 1 year from now (in seconds)
-/// let one_year = 365 * 24 * 60 * 60;
-/// let updated = update_primary_expiry_on_card(&public_key, one_year, b"123456", None).unwrap();
-///
-/// std::fs::write("updated_key.pub", &updated).unwrap();
-/// ```
 /// Rebuild hashed and unhashed subpackets for a smartcard primary-key expiry
 /// renewal signature (0x1F direct-key or 0x10..=0x13 UID self-certification).
 ///
@@ -1411,6 +1428,59 @@ fn uid_signatures_with_renewal(
     signatures
 }
 
+/// Update the primary key expiration time using the smart card.
+///
+/// Updates all signatures that contain key expiration information, signing
+/// with the primary key stored on the card's signature slot.
+///
+/// # Signatures Updated
+///
+/// This function updates two types of signatures that can contain key expiration:
+///
+/// 1. **Direct key signatures (signature type 0x1f)** - These are signatures
+///    directly on the primary key itself. GPG uses these as the authoritative
+///    source for primary key expiration when present.
+///
+/// 2. **User ID self-certifications (signature type 0x13)** - These are
+///    self-signatures on each user ID that also contain key expiration.
+///
+/// A V6 key requires a verified direct-key signature. Renewal selects the
+/// currently live verified direct-key signature when one exists and advances
+/// the timestamp if it shares a second with that signature. Hashed key
+/// metadata is preserved; unauthenticated unhashed metadata is rebuilt.
+///
+/// # Arguments
+///
+/// * `certdata` - The public key data (armored or binary)
+/// * `expirytime` - Expiration time as seconds from now
+/// * `pin` - The user PIN for the card
+///
+/// # Returns
+///
+/// The updated public key with new expiration signatures (armored).
+///
+/// # Errors
+///
+/// Returns an error if:
+/// - No smart card is connected
+/// - The primary key fingerprint doesn't match the card's signature slot
+/// - PIN verification fails
+/// - The key has no self-certification signatures
+/// - A V6 key has no verified direct-key self-signature
+///
+/// # Example
+///
+/// ```no_run
+/// use wecanencrypt::card::update_primary_expiry_on_card;
+///
+/// let public_key = std::fs::read("pubkey.asc").unwrap();
+///
+/// // Set expiry to 1 year from now (in seconds)
+/// let one_year = 365 * 24 * 60 * 60;
+/// let updated = update_primary_expiry_on_card(&public_key, one_year, b"123456", None).unwrap();
+///
+/// std::fs::write("updated_key.pub", &updated).unwrap();
+/// ```
 pub fn update_primary_expiry_on_card(
     certdata: &[u8],
     expirytime: u64,
@@ -2276,35 +2346,8 @@ pub fn decrypt_and_verify_on_card<F>(
 where
     F: FnMut(&[String]) -> Option<Vec<u8>>,
 {
-    let public_key = parse_public_key(public_key)?;
-    crate::internal::validate_direct_signature_for_decryption(
-        &public_key.primary_key,
-        &public_key.details,
-    )?;
-
-    check_message_input_metadata(data)?;
-    let message = match Message::from_armor(Cursor::new(data)) {
-        Ok((msg, _headers)) => msg,
-        Err(_) => Message::from_bytes(data).map_err(|e| Error::Parse(e.to_string()))?,
-    };
-
-    let esk_packets = match &message {
-        Message::Encrypted { esk, .. } => esk,
-        _ => return Err(Error::Crypto("Message is not encrypted".to_string())),
-    };
-
-    let card_fp = get_card_decryption_fingerprint(ident)?;
-    let enc_key_info = get_encryption_key_info(&public_key, &card_fp)?;
-    let session_key = card_message_session_key(esk_packets, &enc_key_info, pin, ident)?;
-
-    let decrypted = decrypt_message_bounded(message, &session_key, false, data.len())?;
-
-    let (mut decompressed, was_compressed) = decompress_message_bounded(decrypted)?;
-    let max_bytes = message_payload_limit(was_compressed, data.len());
-
-    // Drain the message with a strict size cap to prevent decompression bombs
-    // while populating the internal hash state needed by inner verification.
-    let plaintext = read_message_bounded(&mut decompressed, max_bytes)?;
+    let (decompressed, plaintext) =
+        decrypt_card_message_to_decompressed(data, public_key, pin, ident)?;
 
     let signature = crate::decrypt::inspect_inner_signatures(&decompressed, &mut resolve_signer)?;
 
@@ -2459,20 +2502,51 @@ mod tests {
 
     #[test]
     fn x25519_unwrap_known_answer_and_invalid_inputs() {
-        // Independently generated with Python cryptography's HKDF-SHA256 and
-        // aes_key_wrap, using the existing OpenPGP X25519 info string.
-        let shared_secret: Vec<u8> = (0..32).collect();
-        let wrapped = hex_literal::hex!("ced85ea71899e0b50691f35e20836eb702bdaa8396eb8b76");
+        // RFC 9580 §11.5: HKDF-SHA256(ephemeral || recipient_public || shared_secret,
+        // info = "OpenPGP X25519") -> 16-byte AES-128-KW KEK.
+        let ephemeral: [u8; 32] = core::array::from_fn(|i| i as u8);
+        let recipient_public: [u8; 32] = core::array::from_fn(|i| (i + 32) as u8);
+        let shared_secret: [u8; 32] = core::array::from_fn(|i| (i + 64) as u8);
+        let expected_key: Vec<u8> = (0..16).collect();
+        let okm = pgp::crypto::x25519::hkdf(&ephemeral, &recipient_public, &shared_secret).unwrap();
+        let wrapped = pgp::crypto::aes_kw::wrap(&*okm, &expected_key).unwrap();
+
         assert_eq!(
-            x25519_unwrap_session_key(&shared_secret, &wrapped).unwrap(),
-            (0..16).collect::<Vec<u8>>()
+            x25519_unwrap_session_key(
+                ephemeral,
+                recipient_public,
+                &shared_secret,
+                &wrapped,
+                None,
+                EskType::V6,
+            )
+            .unwrap(),
+            PlainSessionKey::V6 {
+                key: RawSessionKey::from(expected_key.as_slice()),
+            }
         );
 
-        let mut corrupted = wrapped;
+        let mut corrupted = wrapped.clone();
         corrupted[0] ^= 1;
-        assert!(x25519_unwrap_session_key(&shared_secret, &corrupted).is_err());
+        assert!(x25519_unwrap_session_key(
+            ephemeral,
+            recipient_public,
+            &shared_secret,
+            &corrupted,
+            None,
+            EskType::V6,
+        )
+        .is_err());
         for length in [0, 1, 7, 9, 15, 23] {
-            assert!(x25519_unwrap_session_key(&shared_secret, &wrapped[..length]).is_err());
+            assert!(x25519_unwrap_session_key(
+                ephemeral,
+                recipient_public,
+                &shared_secret,
+                &wrapped[..length],
+                None,
+                EskType::V6,
+            )
+            .is_err());
         }
     }
 
@@ -3101,5 +3175,233 @@ mod tests {
             decrypt_and_verify_on_card(b"not ciphertext", &bytes, b"", None, |_| None),
             Err(Error::InvalidInput(_))
         ));
+    }
+
+    #[test]
+    fn parse_checksummed_session_key_verifies_checksum_and_uniform_errors() {
+        let raw_key = [0x42u8; 32];
+        let checksum = pgp::crypto::checksum::calculate_simple(&raw_key).to_be_bytes();
+
+        // Valid V3/V4 AES-256 session key: sym_alg || key || checksum
+        let mut v4_buf = vec![u8::from(SymmetricKeyAlgorithm::AES256)];
+        v4_buf.extend_from_slice(&raw_key);
+        v4_buf.extend_from_slice(&checksum);
+        let parsed = parse_checksummed_session_key(&v4_buf, EskType::V3_4).unwrap();
+        assert_eq!(
+            parsed,
+            PlainSessionKey::V3_4 {
+                sym_alg: SymmetricKeyAlgorithm::AES256,
+                key: RawSessionKey::from(&raw_key[..]),
+            }
+        );
+
+        // Corrupted V3/V4 checksum must be rejected with uniform error
+        let mut bad_v4_checksum = v4_buf.clone();
+        *bad_v4_checksum.last_mut().unwrap() ^= 0x01;
+        let err = parse_checksummed_session_key(&bad_v4_checksum, EskType::V3_4).unwrap_err();
+        assert!(matches!(err, Error::Crypto(ref m) if m == "Decryption failed"));
+
+        // Plaintext algorithm, empty buffer, and wrong length all return the
+        // exact same uniform error (no oracle distinction).
+        let mut plaintext_buf = vec![u8::from(SymmetricKeyAlgorithm::Plaintext)];
+        plaintext_buf.extend_from_slice(&raw_key);
+        plaintext_buf.extend_from_slice(&checksum);
+        for bad in [&[][..], &plaintext_buf[..], &v4_buf[..v4_buf.len() - 1]] {
+            let err = parse_checksummed_session_key(bad, EskType::V3_4).unwrap_err();
+            assert!(matches!(err, Error::Crypto(ref m) if m == "Decryption failed"));
+        }
+
+        // Valid V6 RSA/ECDH session key: key || checksum
+        let mut v6_buf = raw_key.to_vec();
+        v6_buf.extend_from_slice(&checksum);
+        let parsed_v6 = parse_checksummed_session_key(&v6_buf, EskType::V6).unwrap();
+        assert_eq!(
+            parsed_v6,
+            PlainSessionKey::V6 {
+                key: RawSessionKey::from(&raw_key[..]),
+            }
+        );
+
+        // Corrupted V6 checksum or truncated buffer must fail uniformly
+        let mut bad_v6 = v6_buf.clone();
+        bad_v6[0] ^= 0x80;
+        for bad in [&bad_v6[..], &[0x01, 0x02][..]] {
+            let err = parse_checksummed_session_key(bad, EskType::V6).unwrap_err();
+            assert!(matches!(err, Error::Crypto(ref m) if m == "Decryption failed"));
+        }
+    }
+
+    #[test]
+    fn x25519_unwrap_matches_rfc9580_kdf_and_framing() {
+        let ephemeral = [0x11u8; 32];
+        let recipient_public = [0x22u8; 32];
+        let shared_secret = [0x33u8; 32];
+        let session_key = [0xABu8; 32];
+
+        // Wrap with rPGP's RFC 9580 X25519 HKDF (16-byte AES-128 KEK) + AES-KW
+        let okm = pgp::crypto::x25519::hkdf(&ephemeral, &recipient_public, &shared_secret).unwrap();
+        let wrapped = pgp::crypto::aes_kw::wrap(&*okm, &session_key).unwrap();
+
+        // V6 PKESK: no checksum, sym_alg == None
+        let v6 = x25519_unwrap_session_key(
+            ephemeral,
+            recipient_public,
+            &shared_secret,
+            &wrapped,
+            None,
+            EskType::V6,
+        )
+        .unwrap();
+        assert_eq!(
+            v6,
+            PlainSessionKey::V6 {
+                key: RawSessionKey::from(&session_key[..]),
+            }
+        );
+
+        // V3 PKESK: no checksum, sym_alg carried in PKESK header
+        let v3 = x25519_unwrap_session_key(
+            ephemeral,
+            recipient_public,
+            &shared_secret,
+            &wrapped,
+            Some(SymmetricKeyAlgorithm::AES256),
+            EskType::V3_4,
+        )
+        .unwrap();
+        assert_eq!(
+            v3,
+            PlainSessionKey::V3_4 {
+                sym_alg: SymmetricKeyAlgorithm::AES256,
+                key: RawSessionKey::from(&session_key[..]),
+            }
+        );
+
+        // Wrong recipient public key fails RFC 9580 HKDF binding
+        let err = x25519_unwrap_session_key(
+            ephemeral,
+            [0x99u8; 32],
+            &shared_secret,
+            &wrapped,
+            None,
+            EskType::V6,
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Crypto(ref m) if m == "Decryption failed"));
+
+        // Non-contributory all-zero shared secret is rejected
+        let err = x25519_unwrap_session_key(
+            ephemeral,
+            recipient_public,
+            &[0u8; 32],
+            &wrapped,
+            None,
+            EskType::V6,
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Crypto(ref m) if m == "Decryption failed"));
+
+        // Mismatched EskType / sym_alg combinations and Plaintext are rejected
+        for (esk_type, sym_alg) in [
+            (EskType::V6, Some(SymmetricKeyAlgorithm::AES256)),
+            (EskType::V3_4, None),
+            (EskType::V3_4, Some(SymmetricKeyAlgorithm::Plaintext)),
+            (EskType::V3_4, Some(SymmetricKeyAlgorithm::AES128)), // key is 32B, not 16B
+        ] {
+            let err = x25519_unwrap_session_key(
+                ephemeral,
+                recipient_public,
+                &shared_secret,
+                &wrapped,
+                sym_alg,
+                esk_type,
+            )
+            .unwrap_err();
+            assert!(matches!(err, Error::Crypto(ref m) if m == "Decryption failed"));
+        }
+    }
+
+    #[test]
+    fn pad_rsa_ciphertext_pads_short_mpi_and_rejects_oversized() {
+        let padded = pad_rsa_ciphertext(&[0x12, 0x34], 4).unwrap();
+        assert_eq!(padded, vec![0x00, 0x00, 0x12, 0x34]);
+
+        let exact = pad_rsa_ciphertext(&[0x12, 0x34, 0x56, 0x78], 4).unwrap();
+        assert_eq!(exact, vec![0x12, 0x34, 0x56, 0x78]);
+
+        let err = pad_rsa_ciphertext(&[1, 2, 3, 4, 5], 4).unwrap_err();
+        assert!(matches!(err, Error::Crypto(ref m) if m == "Decryption failed"));
+    }
+
+    #[test]
+    fn decipher_preserves_transport_failures_and_decodes_backend_status_words() {
+        use card_backend::SmartcardError;
+
+        let map = |err| map_decipher_error(openpgp_card::Error::Smartcard(err));
+        for err in [
+            SmartcardError::NoReaderFoundError,
+            SmartcardError::CardNotFound("reader".into()),
+            SmartcardError::Error("Transmit failed: RemovedCard".into()),
+        ] {
+            assert!(matches!(map(err), Error::Card(CardError::NotConnected)));
+        }
+        assert!(matches!(
+            map(SmartcardError::Error("Transmit failed: Timeout".into())),
+            Error::Card(CardError::Timeout)
+        ));
+        for err in [
+            SmartcardError::NotTransacted,
+            SmartcardError::SmartCardConnectionError("diagnostic".into()),
+            SmartcardError::Error("diagnostic".into()),
+        ] {
+            assert!(
+                matches!(map(err), Error::Card(CardError::CommunicationError(msg))
+                if !msg.contains("diagnostic"))
+            );
+        }
+
+        // A status word still belongs to the command even when a backend
+        // delivers it via the same error channel as a missing reader.
+        assert!(matches!(
+            map(SmartcardError::SmartCardStatus(0x63, 0xc2)),
+            Error::Card(CardError::PinIncorrect {
+                retries_remaining: 2
+            })
+        ));
+        assert!(matches!(
+            map(SmartcardError::SmartCardStatus(0x69, 0x83)),
+            Error::Card(CardError::PinBlocked)
+        ));
+        assert!(matches!(
+            map(SmartcardError::SmartCardStatus(0x6a, 0x80)),
+            Error::Crypto(msg) if msg == "Decryption failed"
+        ));
+    }
+
+    #[test]
+    fn map_decipher_error_hides_padding_oracle_but_preserves_pin_errors() {
+        use openpgp_card::ocard::StatusBytes;
+
+        // 6A80 (invalid RSA PKCS#1 v1.5 padding on card) collapses to uniform error
+        let err = map_decipher_error(openpgp_card::Error::CardStatus(
+            StatusBytes::IncorrectParametersCommandDataField,
+        ));
+        assert!(matches!(err, Error::Crypto(ref m) if m == "Decryption failed"));
+
+        // PIN errors remain distinct for caller UX
+        let err = map_decipher_error(openpgp_card::Error::CardStatus(
+            StatusBytes::PasswordNotChecked(2),
+        ));
+        assert!(matches!(
+            err,
+            Error::Card(CardError::PinIncorrect {
+                retries_remaining: 2
+            })
+        ));
+
+        let err = map_decipher_error(openpgp_card::Error::CardStatus(
+            StatusBytes::AuthenticationMethodBlocked,
+        ));
+        assert!(matches!(err, Error::Card(CardError::PinBlocked)));
     }
 }

@@ -378,6 +378,19 @@ pub(crate) const MAX_COMPRESSION_LAYERS: usize = 8;
 pub(crate) const MAX_MESSAGE_SIGNATURE_PACKETS: usize = 512;
 pub(crate) const MAX_MESSAGE_PACKETS: usize = 4_096;
 
+/// Keep decryption failures indistinguishable after parsing untrusted
+/// ciphertext. Resource bounds remain actionable for callers.
+pub(crate) fn normalize_decryption_error(error: Error) -> Error {
+    match error {
+        Error::InvalidInput(message)
+            if message.starts_with("OpenPGP ") && message.contains(" exceeds maximum ") =>
+        {
+            Error::InvalidInput(message)
+        }
+        _ => Error::Crypto("Decryption failed".into()),
+    }
+}
+
 /// All successfully recovered PKESKs for one message must carry the same key.
 /// rPGP enforces this when it decrypts a message through its key ring.
 pub(crate) fn accept_matching_session_key(

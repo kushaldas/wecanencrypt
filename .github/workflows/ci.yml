@@ -112,15 +112,15 @@ jobs:
       - name: Test DANE lookups over UDP and TCP
         run: cargo test --locked --no-default-features --features dane --test network_dane
 
-      - name: Run card tests
-        run: cargo test --features card --test card_tests -- --ignored --test-threads=1
-
-      # The virtual reader requires the PC/SC transport for actual signing.
-      - name: Check UTF-16 rejection and UTF-8 signing on the virtual card
-        run: cargo test --locked --features card-pcsc --test card_tests -- --ignored --exact card_tests::test_sign_bytes_cv25519
-
-      - name: Run card reset test
-        run: cargo test --features card --test card_reset_test -- --ignored --test-threads=1
+      # Both targets require PC/SC. A transport-free build can otherwise
+      # report success after running zero tests. Serialize access to jcecard.
+      - name: Run smart card and reset tests on the virtual reader
+        shell: bash
+        run: |
+          for suite in card_tests card_reset_test; do
+            cargo test --locked --features card-pcsc --test "$suite" -- --ignored --test-threads=1 | tee "$RUNNER_TEMP/$suite.log"
+            grep -Eq '^test result: ok[.] [1-9][0-9]* passed' "$RUNNER_TEMP/$suite.log"
+          done
 
       - name: Check that composite keys cannot be uploaded to card slots
         run: cargo test --locked --features card,pqc --lib composite_keys_have_no_card_representation
