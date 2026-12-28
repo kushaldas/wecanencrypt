@@ -23,7 +23,7 @@ use rand::rng;
 use crate::error::{Error, Result};
 use crate::internal::{
     parse_public_key, parse_secret_key, subkey_binding_can_encrypt,
-    verified_usable_subkey_binding_matching_budgeted, MessageFile, MessageInput,
+    verified_usable_subkey_binding_matching_budgeted, MessageFile, MessageInput, TrackedIo,
 };
 use crate::sign::signing_key;
 
@@ -584,7 +584,9 @@ impl Recipients {
         signer: Option<(&dyn pgp::types::SigningKey, Password)>,
     ) -> Result<()> {
         let mut rng = rng();
-        let mut builder = MessageBuilder::from_reader("", input);
+        let mut input = TrackedIo::new(input);
+        let mut out = TrackedIo::new(out);
+        let mut builder = MessageBuilder::from_reader("", &mut input);
         if let Some((key, password)) = signer {
             builder.sign(key, password, key.hash_alg());
         }
@@ -603,16 +605,17 @@ impl Recipients {
                         .encrypt_to_key_anonymous(&mut rng, key)
                         .map_err(|e| Error::Crypto(e.to_string()))?;
                 }
-                if armor {
+                let result = if armor {
                     encrypted.to_armored_writer(
                         &mut rng,
                         crate::internal::armor_options(self.version),
-                        out,
+                        &mut out,
                     )
                 } else {
-                    encrypted.to_writer(&mut rng, out)
+                    encrypted.to_writer(&mut rng, &mut out)
                 }
-                .map_err(|e| Error::Crypto(e.to_string()))
+                .map_err(|e| Error::Crypto(e.to_string()));
+                input.finish(out.finish(result))
             }};
         }
         if self.version == KeyVersion::V6 {
@@ -708,6 +711,8 @@ pub fn encrypt_file_to_multiple(
 }
 
 /// Encrypt data from a reader to a file.
+///
+/// Read and write failures preserve the underlying error in [`Error::Io`].
 ///
 /// # Arguments
 /// * `recipient_keys` - Slice of recipient public keys
@@ -810,6 +815,28 @@ mod tests {
         packet::{Packet, PacketParser},
     };
     use std::io::Cursor;
+
+    #[test]
+    fn encryption_io_errors_preserve_short_writes() {
+        let key = create_key_simple("", &["Alice"]).unwrap();
+        let recipients =
+            collect_visible_and_hidden_keys(&[key.public_key.as_bytes()], &[]).unwrap();
+        for armor in [false, true] {
+            let err = recipients
+                .write(
+                    &b"data"[..],
+                    &mut [0u8; 8][..],
+                    armor,
+                    SymmetricKeyAlgorithm::AES256,
+                    None,
+                )
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::Io(ref e) if e.kind() == std::io::ErrorKind::WriteZero),
+                "{err:?}"
+            );
+        }
+    }
 
     /// Walk every PKESK packet in a (possibly armored) ciphertext and
     /// return the parsed enum values. Unlike [`bytes_encrypted_for`],

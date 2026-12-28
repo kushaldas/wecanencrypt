@@ -120,7 +120,7 @@ fn failed_operations_leave_destination_untouched() {
     struct BrokenReader;
     impl Read for BrokenReader {
         fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
-            Err(io::Error::other("read failed"))
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "read failed"))
         }
     }
 
@@ -132,8 +132,22 @@ fn failed_operations_leave_destination_untouched() {
     let output = dir.path().join("output");
     fs::write(&input, vec![42; 131_075]).unwrap();
     fs::write(&output, b"preserve").unwrap();
-    let reader = fs::File::open(&input).unwrap().chain(BrokenReader);
-    assert!(encrypt_reader_to_file(&[public], reader, &output, false).is_err());
+    for armor in [false, true] {
+        let reader = fs::File::open(&input).unwrap().chain(BrokenReader);
+        let err = encrypt_reader_to_file(&[public], reader, &output, armor).unwrap_err();
+        assert!(
+            matches!(err, wecanencrypt::Error::Io(ref e)
+            if e.kind() == io::ErrorKind::BrokenPipe && e.to_string() == "read failed"),
+            "{err:?}"
+        );
+        assert_eq!(fs::read(&output).unwrap(), b"preserve");
+    }
+
+    // A directory can be opened as a file on Unix but fails on read.
+    assert!(matches!(
+        sign_file(&key.secret_key, dir.path(), &output, ""),
+        Err(wecanencrypt::Error::Io(_))
+    ));
     assert_eq!(fs::read(&output).unwrap(), b"preserve");
 
     encrypt_file(public, &input, &input, false).unwrap();

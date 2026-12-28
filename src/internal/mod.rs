@@ -6,7 +6,9 @@
 mod certificate;
 mod helpers;
 mod policy;
+mod stream;
 
 pub(crate) use certificate::*;
 pub(crate) use helpers::*;
 pub(crate) use policy::*;
+pub(crate) use stream::TrackedIo;

@@ -24,6 +24,7 @@ use crate::error::{Error, Result};
 use crate::internal::{
     can_secret_primary_sign, parse_secret_key, subkey_binding_can_sign,
     validate_secret_signing_usage, verified_usable_secret_subkey_binding_budgeted, SigningKeyUsage,
+    TrackedIo,
 };
 
 /// Choose the latest eligible subkey, falling back only to a signing primary.
@@ -464,6 +465,7 @@ pub(crate) fn detached_signature(
 /// Sign a file to an output file (binary signature).
 ///
 /// Reads the input file, signs it, and writes the signed message to the output file.
+/// Read and write failures return [`Error::Io`].
 ///
 /// # Arguments
 /// * `secret_key` - The signer's secret key (armored or binary)
@@ -581,21 +583,38 @@ fn sign_inline(
     input: impl Read,
     out: impl Write,
 ) -> Result<()> {
-    let mut builder = MessageBuilder::from_reader("", input);
+    let mut input = TrackedIo::new(input);
+    let mut out = TrackedIo::new(out);
+    let mut builder = MessageBuilder::from_reader("", &mut input);
     builder.sign(signer, password, signer.hash_alg());
-    builder
+    let result = builder
         .to_armored_writer(
             &mut rng(),
             crate::internal::armor_options(signer.version()),
-            out,
+            &mut out,
         )
-        .map_err(|e| Error::Crypto(e.to_string()))
+        .map_err(|e| Error::Crypto(e.to_string()));
+    input.finish(out.finish(result))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::create_key_simple;
+
+    #[test]
+    fn inline_signing_io_errors_are_distinct_from_wrong_passwords() {
+        let generated = create_key_simple("pw", &["Alice"]).unwrap();
+        let key = parse_secret_key(&generated.secret_key).unwrap();
+        let signer = signing_key(&key, false, &mut Default::default()).unwrap();
+        let err = sign_inline(signer, "pw".into(), &b"hello"[..], &mut [0u8; 8][..]).unwrap_err();
+        assert!(
+            matches!(err, Error::Io(ref e) if e.kind() == std::io::ErrorKind::WriteZero),
+            "{err:?}"
+        );
+        let err = sign_inline(signer, "wrong".into(), &b"hello"[..], std::io::sink()).unwrap_err();
+        assert!(matches!(err, Error::Crypto(_)), "{err:?}");
+    }
 
     #[test]
     fn verify_software_passphrase_accepts_correct() {

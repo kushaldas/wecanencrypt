@@ -6,13 +6,15 @@
 //! inspect the keyring and then import or store selected entries unchanged.
 
 use crate::error::{Error, Result};
-use crate::internal::parse_public_key;
+use crate::internal::{parse_public_key, TrackedIo};
 use crate::types::KeyInfo;
 use pgp::composed::PublicOrSecret;
 use pgp::ser::Serialize;
 use std::path::Path;
 
 /// Parse a keyring file containing multiple keys.
+///
+/// A read failure returns [`Error::Io`] even after some keys have been parsed.
 ///
 /// # Arguments
 /// * `path` - Path to the keyring file
@@ -32,7 +34,7 @@ use std::path::Path;
 /// }
 /// ```
 pub fn parse_keyring_file(path: impl AsRef<Path>) -> Result<Vec<(KeyInfo, Vec<u8>)>> {
-    parse_keyring(std::io::BufReader::new(std::fs::File::open(path)?))
+    parse_keyring(std::fs::File::open(path)?)
 }
 
 /// Parse keyring data containing multiple keys.
@@ -52,10 +54,16 @@ pub fn parse_keyring_file(path: impl AsRef<Path>) -> Result<Vec<(KeyInfo, Vec<u8
 /// println!("parsed {} keys", keys.len());
 /// ```
 pub fn parse_keyring_bytes(data: &[u8]) -> Result<Vec<(KeyInfo, Vec<u8>)>> {
-    parse_keyring(data)
+    parse_certificates(data)
 }
 
-fn parse_keyring(input: impl std::io::BufRead) -> Result<Vec<(KeyInfo, Vec<u8>)>> {
+fn parse_keyring(reader: impl std::io::Read) -> Result<Vec<(KeyInfo, Vec<u8>)>> {
+    let mut input = TrackedIo::new(reader);
+    let result = parse_certificates(std::io::BufReader::new(&mut input));
+    input.finish(result)
+}
+
+fn parse_certificates(input: impl std::io::BufRead) -> Result<Vec<(KeyInfo, Vec<u8>)>> {
     let mut results = Vec::new();
     let (keys, _) =
         PublicOrSecret::from_reader_many_buf(input).map_err(|e| Error::Parse(e.to_string()))?;
@@ -83,6 +91,8 @@ fn parse_keyring(input: impl std::io::BufRead) -> Result<Vec<(KeyInfo, Vec<u8>)>
 
 /// Export multiple keys to a keyring file.
 ///
+/// A write failure returns [`Error::Io`] and leaves the destination unchanged.
+///
 /// # Arguments
 /// * `keys` - Slice of key data
 /// * `output` - Path to write the keyring file
@@ -96,14 +106,17 @@ fn parse_keyring(input: impl std::io::BufRead) -> Result<Vec<(KeyInfo, Vec<u8>)>
 /// export_keyring_file(&[&key1, &key2], "combined.gpg").unwrap();
 /// ```
 pub fn export_keyring_file(keys: &[&[u8]], output: impl AsRef<Path>) -> Result<()> {
-    crate::internal::write_message_file(output, |out| {
-        for key_data in keys {
-            parse_public_key(key_data)?
-                .to_writer(&mut *out)
-                .map_err(|e| Error::Crypto(e.to_string()))?;
-        }
-        Ok(())
-    })
+    crate::internal::write_message_file(output, |out| write_keyring(keys, out))
+}
+
+fn write_keyring(keys: &[&[u8]], out: impl std::io::Write) -> Result<()> {
+    let mut out = TrackedIo::new(out);
+    let result = keys.iter().try_for_each(|key_data| {
+        parse_public_key(key_data)?
+            .to_writer(&mut out)
+            .map_err(|e| Error::Crypto(e.to_string()))
+    });
+    out.finish(result)
 }
 
 /// Export multiple keys to an armored keyring.
@@ -143,4 +156,55 @@ pub fn export_keyring_armored(keys: &[&[u8]]) -> Result<String> {
     )
     .map_err(|e| Error::Crypto(e.to_string()))?;
     String::from_utf8(armored).map_err(|e| Error::Crypto(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{self, Read};
+
+    struct ReadFailure(io::ErrorKind);
+
+    impl Read for ReadFailure {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::new(self.0, "keyring read failed"))
+        }
+    }
+
+    #[test]
+    fn keyring_io_errors_never_return_partial_results() {
+        let key = crate::create_key_simple("", &["Alice"]).unwrap();
+        let binary = parse_public_key(key.public_key.as_bytes())
+            .unwrap()
+            .to_bytes()
+            .unwrap();
+        let mut partial = binary.clone();
+        partial.extend_from_slice(&binary[..binary.len() / 2]);
+        for prefix in [&[][..], &binary, &partial] {
+            for kind in [io::ErrorKind::BrokenPipe, io::ErrorKind::UnexpectedEof] {
+                let reader = prefix.chain(ReadFailure(kind));
+                let result = parse_keyring(reader);
+                assert!(
+                    matches!(result, Err(Error::Io(ref e))
+                    if e.kind() == kind && e.to_string() == "keyring read failed"),
+                    "read failure after {} bytes was lost ({kind:?})",
+                    prefix.len()
+                );
+            }
+        }
+        assert!(matches!(
+            parse_keyring_bytes(b"not armor"),
+            Err(Error::Parse(_))
+        ));
+    }
+
+    #[test]
+    fn keyring_io_errors_preserve_short_writes() {
+        let key = crate::create_key_simple("", &["Alice"]).unwrap();
+        let err = write_keyring(&[key.public_key.as_bytes()], &mut [0u8; 8][..]).unwrap_err();
+        assert!(
+            matches!(err, Error::Io(ref e) if e.kind() == io::ErrorKind::WriteZero),
+            "{err:?}"
+        );
+    }
 }
