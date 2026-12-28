@@ -16,6 +16,8 @@ jobs:
     permissions:
       contents: read
       id-token: write
+    outputs:
+      notes: ${{ steps.release-notes.outputs.notes }}
 
     steps:
       - name: Checkout repository
@@ -24,22 +26,54 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Authenticate with crates.io
-        id: auth
-        uses: rust-lang/crates-io-auth-action@v1
-
-      - name: Verify tag matches crate version
+      - name: Verify release tag and extract changelog
+        id: release-notes
+        shell: bash
         run: |
-          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
-          if [ "v${version}" != "${GITHUB_REF_NAME}" ]; then
-            echo "Tag ${GITHUB_REF_NAME} does not match crate version v${version}" >&2
+          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[0].version')
+          if [[ "$GITHUB_REF" != "refs/tags/v$version" ]]; then
+            echo "Expected tag v$version, got $GITHUB_REF" >&2
             exit 1
           fi
+          notes=$(awk -v heading="[$version]" '
+            /^## / { if (found) exit; found = ($2 == heading) && ($3 == "-"); next }
+            found { print }
+          ' CHANGELOG.md)
+          if [[ -z "$notes" ]]; then
+            echo "Missing release notes for $version in CHANGELOG.md" >&2
+            exit 1
+          fi
+          printf 'notes=%s\n' "$(jq -Rs . <<< "$notes")" >> "$GITHUB_OUTPUT"
 
       - name: Verify publishable package
         run: cargo publish --locked --dry-run
+
+      - name: Authenticate with crates.io
+        id: auth
+        uses: rust-lang/crates-io-auth-action@v1
 
       - name: Publish to crates.io
         run: cargo publish --locked
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+
+  release:
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Publish GitHub release
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RELEASE_NOTES: ${{ fromJSON(needs.publish.outputs.notes) }}
+        shell: bash
+        run: |
+          jq -n --arg tag "$GITHUB_REF_NAME" --arg notes "$RELEASE_NOTES" \
+            '{tag_name: $tag, name: $tag, body: $notes, draft: false, prerelease: false, make_latest: "true"}' |
+            curl --fail-with-body --silent --show-error \
+              -H "Authorization: Bearer $GITHUB_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              -H "Content-Type: application/json" \
+              --data-binary @- "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases" |
+            jq -r '.html_url'

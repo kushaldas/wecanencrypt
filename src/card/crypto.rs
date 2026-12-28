@@ -8,42 +8,45 @@
 // Keep public examples attached to the exported operation when extracting helpers.
 #![deny(missing_docs)]
 
-use std::io::Cursor;
+use super::connection::pin_to_secret;
+#[cfg(test)]
+use crate::renewal::{
+    add_direct_renewal, primary_renewal_template, rebuild_expiry_subpackets,
+    subkey_renewal_subpackets, uid_signatures_with_renewal,
+};
+use crate::renewal::{renew_primary, renew_subkeys, Expiry};
 
 use super::CardHash as Hash;
 use openpgp_card::ocard::crypto::Cryptogram;
 use openpgp_card::Card;
-use secrecy::SecretString;
 
 use super::get_card_backend;
 use super::types::CardError;
 use crate::error::{Error, Result};
 use crate::internal::{
-    accept_matching_session_key, authoritative_direct_signature, can_primary_certify,
-    can_primary_sign, check_message_input_metadata, decompress_message_bounded,
-    decrypt_message_bounded, equivalent_binding_for_renewal, is_certification_signature,
-    is_subkey_revoked, keyid_to_hex, message_payload_limit, most_recent_verified_binding_sig,
+    accept_matching_session_key, can_primary_certify, can_primary_sign, decompress_message_bounded,
+    decrypt_message_bounded, message_payload_limit,
     most_recent_verified_binding_sig_with_backsig_budgeted, normalize_decryption_error,
     normalize_subkey_fingerprint_selectors, parse_public_key, read_message_bounded,
-    renewal_binding_timestamp_after, select_verified_renewal_backsig, subkey_binding_can_encrypt,
-    subkey_binding_can_sign, subkey_matches_fingerprint_selector, uid_renewal_template,
-    validate_primary_key_signing_usage, verified_uid_states_at,
-    verified_usable_subkey_binding_budgeted, verify_self_certification, RenewalBacksigBudget,
-    SigningKeyUsage, MAX_RENEWAL_BACKSIG_VERIFY_ATTEMPTS,
+    subkey_binding_can_encrypt, subkey_binding_can_sign, validate_primary_key_signing_usage,
+    verified_usable_subkey_binding_budgeted, MessageInput, SigningKeyUsage,
 };
+#[cfg(test)]
+use crate::internal::{
+    is_certification_signature, RenewalBacksigBudget, MAX_RENEWAL_BACKSIG_VERIFY_ATTEMPTS,
+};
+
 use pgp::composed::{
-    CleartextSignedMessage, DetachedSignature, Esk, Message, MessageBuilder, PlainSessionKey,
-    RawSessionKey, SignedPublicKey,
+    CleartextSignedMessage, Esk, Message, PlainSessionKey, RawSessionKey, SignedPublicKey,
 };
-use pgp::crypto::aead::{AeadAlgorithm, ChunkSize};
+
 use pgp::crypto::hash::HashAlgorithm;
 use pgp::crypto::sym::SymmetricKeyAlgorithm;
-use pgp::packet::{
-    Signature, SignatureConfig, SignatureType, SignatureVersionSpecific, Subpacket, SubpacketData,
-};
+#[cfg(test)]
+use pgp::packet::{Signature, SignatureConfig, SignatureType, Subpacket, SubpacketData};
 use pgp::types::{
-    EskType, Fingerprint, KeyDetails, KeyVersion, Mpi, Password, PkeskBytes, PkeskVersion,
-    PublicParams, SignatureBytes, Timestamp,
+    EskType, Fingerprint, KeyDetails, Mpi, Password, PkeskBytes, PkeskVersion, PublicParams,
+    SignatureBytes, Timestamp,
 };
 use rand::rng;
 use zeroize::Zeroizing;
@@ -82,115 +85,14 @@ pub fn sign_bytes_detached_on_card(
     pin: &[u8],
     ident: Option<&str>,
 ) -> Result<String> {
-    let public_key = parse_public_key(public_key)?;
-
-    // Get signing key info from the public key
-    let key_info = get_signing_key_info(&public_key, SigningKeyUsage::DataSignature, ident)?;
-
-    // Create the signature using the card
-    let signature = create_card_signature(data, &key_info, pin, ident)?;
-
-    // Wrap in DetachedSignature and armor
-    let detached = DetachedSignature::new(signature);
-    detached
-        .to_armored_string(None.into())
-        .map_err(|e| Error::Crypto(e.to_string()))
-}
-
-/// Convert a PIN byte slice to SecretString, zeroizing the intermediate allocation.
-fn pin_to_secret(pin: &[u8]) -> Result<SecretString> {
-    let pin_str = std::str::from_utf8(pin).map_err(|_| {
-        Error::Card(CardError::InvalidData(
-            "PIN must be valid UTF-8".to_string(),
-        ))
-    })?;
-    let mut pin_owned = pin_str.to_string();
-    let secret = pin_owned.clone().into();
-    zeroize::Zeroize::zeroize(&mut pin_owned);
-    Ok(secret)
-}
-
-/// Signing key info extracted from a public key
-struct SigningKeyInfo {
-    algorithm: pgp::crypto::public_key::PublicKeyAlgorithm,
-    public_params: PublicParams,
-    fingerprint: Fingerprint,
-    key_id: pgp::types::KeyId,
-    hash_alg: HashAlgorithm,
+    let public = parse_public_key(public_key)?;
+    let signer = get_card_signing_key(&public, pin, ident, SigningKeyUsage::DataSignature)?;
+    Ok(crate::sign::detached_signature(&signer, &Password::empty(), data, None)?.armored)
 }
 
 fn card_primary_authorized_for_usage(public_key: &SignedPublicKey, usage: SigningKeyUsage) -> bool {
     can_primary_sign(public_key)
         || (usage == SigningKeyUsage::KeyMaintenance && can_primary_certify(public_key))
-}
-
-/// Get signing key info by matching the card's signing slot fingerprint against the public key.
-///
-/// This queries the card to get the actual fingerprint of the key in the signing slot,
-/// then finds the matching key in the public key.
-fn get_signing_key_info(
-    public_key: &SignedPublicKey,
-    usage: SigningKeyUsage,
-    ident: Option<&str>,
-) -> Result<SigningKeyInfo> {
-    validate_primary_key_signing_usage(public_key, usage)?;
-
-    // First, query the card to get the fingerprint of the key in the signing slot
-    let card_fp = get_card_signing_fingerprint(ident)?;
-
-    // Try to match against the primary key
-    let primary = &public_key.primary_key;
-    let primary_fp = hex::encode(primary.fingerprint().as_bytes());
-    let primary_can_sign = card_primary_authorized_for_usage(public_key, usage);
-    if primary_fp == card_fp && can_sign(primary.public_params()) && primary_can_sign {
-        let params = primary.public_params();
-        let hash_alg = select_hash_for_params(params);
-        return Ok(SigningKeyInfo {
-            algorithm: primary.algorithm(),
-            public_params: params.clone(),
-            fingerprint: primary.fingerprint(),
-            key_id: primary.legacy_key_id(),
-            hash_alg,
-        });
-    }
-
-    // Try to match against subkeys
-    let mut policy_budget = crate::internal::PolicyVerifyBudget::default();
-    for subkey in &public_key.public_subkeys {
-        let key = &subkey.key;
-        let subkey_fp = hex::encode(key.fingerprint().as_bytes());
-        if subkey_fp != card_fp || !can_sign(key.public_params()) {
-            continue;
-        }
-
-        let allow_expired = matches!(usage, SigningKeyUsage::KeyMaintenance);
-        let Some(binding) = verified_usable_subkey_binding_budgeted(
-            &public_key.primary_key,
-            subkey,
-            allow_expired,
-            &mut policy_budget,
-        ) else {
-            continue;
-        };
-        if !subkey_binding_can_sign(binding) {
-            continue;
-        }
-
-        let params = key.public_params();
-        let hash_alg = select_hash_for_params(params);
-        return Ok(SigningKeyInfo {
-            algorithm: key.algorithm(),
-            public_params: params.clone(),
-            fingerprint: key.fingerprint(),
-            key_id: key.legacy_key_id(),
-            hash_alg,
-        });
-    }
-
-    Err(Error::Crypto(format!(
-        "No key in key matches card signing slot fingerprint: {}",
-        card_fp
-    )))
 }
 
 /// Get the fingerprint of the key currently in the card's signing slot.
@@ -226,191 +128,6 @@ fn can_sign(params: &PublicParams) -> bool {
             | PublicParams::Ed25519(_)
             | PublicParams::Ed448(_)
     )
-}
-
-/// Select appropriate hash algorithm based on key parameters.
-fn select_hash_for_params(params: &PublicParams) -> HashAlgorithm {
-    match params {
-        PublicParams::ECDSA(ecdsa) => {
-            use pgp::types::EcdsaPublicParams;
-            match ecdsa {
-                EcdsaPublicParams::P256 { .. } => HashAlgorithm::Sha256,
-                EcdsaPublicParams::P384 { .. } => HashAlgorithm::Sha384,
-                EcdsaPublicParams::P521 { .. } => HashAlgorithm::Sha512,
-                _ => HashAlgorithm::Sha256,
-            }
-        }
-        PublicParams::EdDSALegacy(_) | PublicParams::Ed25519(_) => HashAlgorithm::Sha256,
-        PublicParams::Ed448(_) => HashAlgorithm::Sha512,
-        PublicParams::RSA(_) => HashAlgorithm::Sha256,
-        _ => HashAlgorithm::Sha256,
-    }
-}
-
-/// Create a signature using the smart card.
-fn create_card_signature(
-    data: &[u8],
-    key_info: &SigningKeyInfo,
-    pin: &[u8],
-    ident: Option<&str>,
-) -> Result<Signature> {
-    let config = card_data_signature_config(key_info, pin, ident)?;
-
-    // Diagnostic: dump sha256 of the data buffer + hash bytes the card will sign.
-    // Captures the stdin-vs-hasher divergence reported on tumpa-cli BAD-sig
-    // incidents. Enable with `RUST_LOG=wecanencrypt=debug`.
-    log_card_sign_diag("create_card_signature", data, &config, key_info);
-
-    // Compute the hash for the signature
-    let hash_data = compute_signature_hash(data, &config, key_info.hash_alg)?;
-    let signed_hash_value = [hash_data[0], hash_data[1]];
-
-    log::debug!(
-        target: "wecanencrypt::card::sign",
-        "hash_data ({} bytes) = {}; signed_hash_value left16 = {:02x}{:02x}",
-        hash_data.len(),
-        hex::encode(&hash_data),
-        hash_data[0],
-        hash_data[1],
-    );
-
-    // Sign on the card
-    let raw_signature = sign_on_card(
-        &hash_data,
-        key_info.hash_alg,
-        &key_info.public_params,
-        pin,
-        ident,
-    )?;
-
-    // Create the SignatureBytes from raw card output
-    let signature_bytes = create_signature_bytes(&raw_signature, &key_info.public_params)?;
-
-    // Build the signature
-    Signature::from_config(config, signed_hash_value, signature_bytes)
-        .map_err(|e| Error::Crypto(e.to_string()))
-}
-
-fn card_data_signature_config(
-    key_info: &SigningKeyInfo,
-    pin: &[u8],
-    ident: Option<&str>,
-) -> Result<SignatureConfig> {
-    let version = key_info
-        .fingerprint
-        .version()
-        .filter(|version| matches!(version, KeyVersion::V4 | KeyVersion::V6))
-        .ok_or_else(|| Error::Crypto("Unsupported card signing key version".into()))?;
-    let signer = CardSigningKey {
-        public_params: key_info.public_params.clone(),
-        fingerprint: key_info.fingerprint.clone(),
-        key_id: key_info.key_id,
-        algorithm: key_info.algorithm,
-        version,
-        created_at: Timestamp::now(),
-        hash_alg: key_info.hash_alg,
-        pin,
-        ident,
-    };
-    let mut config = SignatureConfig::from_key(&mut rng(), &signer, SignatureType::Binary)
-        .map_err(|e| Error::Crypto(e.to_string()))?;
-
-    // Add subpackets
-    let now = Timestamp::now();
-    config.hashed_subpackets.push(
-        Subpacket::regular(SubpacketData::SignatureCreationTime(now))
-            .map_err(|e| Error::Crypto(e.to_string()))?,
-    );
-
-    // Add issuer fingerprint
-    config.hashed_subpackets.push(
-        Subpacket::regular(SubpacketData::IssuerFingerprint(
-            key_info.fingerprint.clone(),
-        ))
-        .map_err(|e| Error::Crypto(e.to_string()))?,
-    );
-
-    if version == KeyVersion::V4 {
-        config.unhashed_subpackets.push(
-            Subpacket::regular(SubpacketData::IssuerKeyId(key_info.key_id))
-                .map_err(|e| Error::Crypto(e.to_string()))?,
-        );
-    }
-
-    Ok(config)
-}
-
-/// Log the inputs the card-sign path is about to hash.
-///
-/// Cheap, non-secret diagnostic. Output appears at `debug` level under the
-/// `wecanencrypt::card::sign` target - enable with
-/// `RUST_LOG=wecanencrypt::card::sign=debug` (or just `wecanencrypt=debug`).
-fn log_card_sign_diag(
-    site: &str,
-    data: &[u8],
-    config: &SignatureConfig,
-    key_info: &SigningKeyInfo,
-) {
-    if !log::log_enabled!(target: "wecanencrypt::card::sign", log::Level::Debug) {
-        return;
-    }
-    use sha2::{Digest, Sha256};
-    let data_sha256 = Sha256::digest(data);
-    let head = &data[..data.len().min(48)];
-    let tail = if data.len() > 48 {
-        &data[data.len().saturating_sub(48)..]
-    } else {
-        &[][..]
-    };
-    log::debug!(
-        target: "wecanencrypt::card::sign",
-        "{site}: fp={fp} hash_alg={ha:?} data_len={dl} data_sha256={ds} \
-         data_head_hex={head} data_tail_hex={tail} \
-         hashed_subpackets={hsubs} unhashed_subpackets={usubs}",
-        fp = hex::encode(key_info.fingerprint.as_bytes()),
-        ha = key_info.hash_alg,
-        dl = data.len(),
-        ds = hex::encode(data_sha256),
-        head = hex::encode(head),
-        tail = hex::encode(tail),
-        hsubs = config.hashed_subpackets.len(),
-        usubs = config.unhashed_subpackets.len(),
-    );
-}
-
-/// Compute the hash for the signature packet.
-fn compute_signature_hash(
-    data: &[u8],
-    config: &SignatureConfig,
-    hash_alg: HashAlgorithm,
-) -> Result<Vec<u8>> {
-    // Create hasher
-    let mut hasher = hash_alg
-        .new_hasher()
-        .map_err(|e| Error::Crypto(e.to_string()))?;
-
-    // V6 data signatures hash their salt before the signed data.
-    if let SignatureVersionSpecific::V6 { salt } = &config.version_specific {
-        hasher.update(salt.as_ref());
-    }
-
-    // Hash the data
-    config
-        .hash_data_to_sign(&mut hasher, Cursor::new(data))
-        .map_err(|e| Error::Crypto(e.to_string()))?;
-
-    // Hash the signature packet metadata
-    let sig_len = config
-        .hash_signature_data(&mut hasher)
-        .map_err(|e| Error::Crypto(e.to_string()))?;
-
-    // Add trailer
-    let trailer = config
-        .trailer(sig_len)
-        .map_err(|e| Error::Crypto(e.to_string()))?;
-    hasher.update(&trailer);
-
-    Ok(hasher.finalize_reset().to_vec())
 }
 
 /// Sign a hash on the smart card using openpgp-card.
@@ -518,13 +235,6 @@ fn create_signature_bytes(raw_sig: &[u8], public_params: &PublicParams) -> Resul
 }
 
 /// Accept both armored and binary input with the same public parse error.
-fn parse_encrypted_card_message(data: &[u8]) -> Result<Message<'_>> {
-    match Message::from_armor(Cursor::new(data)) {
-        Ok((msg, _headers)) => Ok(msg),
-        Err(_) => Message::from_bytes(data).map_err(|_| Error::Crypto("Decryption failed".into())),
-    }
-}
-
 fn decrypt_card_message_to_decompressed<'a>(
     data: &'a [u8],
     public_key: &[u8],
@@ -537,9 +247,7 @@ fn decrypt_card_message_to_decompressed<'a>(
         &public_key.details,
     )?;
 
-    // Parse the encrypted message (try armored first, then binary)
-    check_message_input_metadata(data).map_err(normalize_decryption_error)?;
-    let message = parse_encrypted_card_message(data)?;
+    let message = data.checked_message().map_err(normalize_decryption_error)?;
 
     // Extract the encrypted message with its ESK packets
     let esk_packets = match &message {
@@ -1059,12 +767,25 @@ struct CardSigningKey<'a> {
     version: pgp::types::KeyVersion,
     /// Creation timestamp
     created_at: Timestamp,
-    /// Hash algorithm to use
-    hash_alg: HashAlgorithm,
     /// PIN for card operations
     pin: &'a [u8],
     /// Optional card ident for multi-card setups
     ident: Option<&'a str>,
+}
+
+impl<'a> CardSigningKey<'a> {
+    fn new(key: &impl KeyDetails, pin: &'a [u8], ident: Option<&'a str>) -> Self {
+        Self {
+            public_params: key.public_params().clone(),
+            fingerprint: key.fingerprint(),
+            key_id: key.legacy_key_id(),
+            algorithm: key.algorithm(),
+            version: key.version(),
+            created_at: key.created_at(),
+            pin,
+            ident,
+        }
+    }
 }
 
 impl std::fmt::Debug for CardSigningKey<'_> {
@@ -1113,16 +834,15 @@ impl pgp::types::SigningKey for CardSigningKey<'_> {
         hash: HashAlgorithm,
         data: &[u8],
     ) -> pgp::errors::Result<pgp::types::SignatureBytes> {
-        // Sign on the card instead of using software key
+        // Preserve the typed card error through pgp's SigningKey interface.
         let raw_signature = sign_on_card(data, hash, &self.public_params, self.pin, self.ident)
-            .map_err(|e| -> String { e.to_string() })?;
-
+            .map_err(std::io::Error::other)?;
         create_signature_bytes(&raw_signature, &self.public_params)
-            .map_err(|e| -> pgp::errors::Error { e.to_string().into() })
+            .map_err(|e| e.to_string().into())
     }
 
     fn hash_alg(&self) -> HashAlgorithm {
-        self.hash_alg
+        self.public_params.hash_alg()
     }
 }
 
@@ -1131,7 +851,7 @@ impl pgp::types::SigningKey for CardSigningKey<'_> {
 /// This retrieves the primary key from the key and verifies it matches
 /// the card's signing slot fingerprint.
 fn get_primary_key_for_card_signing<'a>(
-    public_key: &'a SignedPublicKey,
+    public_key: &SignedPublicKey,
     pin: &'a [u8],
     ident: Option<&'a str>,
 ) -> Result<CardSigningKey<'a>> {
@@ -1151,281 +871,7 @@ fn get_primary_key_for_card_signing<'a>(
         )));
     }
 
-    let params = primary.public_params();
-    let hash_alg = select_hash_for_params(params);
-
-    Ok(CardSigningKey {
-        public_params: params.clone(),
-        fingerprint: primary.fingerprint(),
-        key_id: primary.legacy_key_id(),
-        algorithm: primary.algorithm(),
-        version: primary.version(),
-        created_at: primary.created_at(),
-        hash_alg,
-        pin,
-        ident,
-    })
-}
-
-/// Rebuild hashed and unhashed subpackets for a smartcard primary-key expiry
-/// renewal signature (0x1F direct-key or 0x10..=0x13 UID self-certification).
-///
-/// Mirrors software `rebuild_expiry_subpackets`: preserves key flags,
-/// preferences, and primary-UID markers, drops any prior
-/// `SignatureExpirationTime`, ensures `IssuerFingerprint`, and never clones
-/// attacker-modifiable unhashed subpackets verbatim (emitting only `IssuerKeyId`
-/// for `<= V4`).
-fn build_card_primary_renewal_subpackets(
-    existing_config: &SignatureConfig,
-    primary: &pgp::packet::PublicKey,
-    now: Timestamp,
-    expiry_duration: pgp::types::ExpirationDuration,
-) -> Result<(Vec<Subpacket>, Vec<Subpacket>)> {
-    let mut new_hashed_subpackets: Vec<Subpacket> = Vec::new();
-    let mut has_creation_time = false;
-    let mut has_expiry_time = false;
-    let mut has_issuer_fingerprint = false;
-
-    for subpacket in existing_config.hashed_subpackets() {
-        match &subpacket.data {
-            SubpacketData::SignatureCreationTime(_) => {
-                new_hashed_subpackets.push(
-                    Subpacket::regular(SubpacketData::SignatureCreationTime(now))
-                        .map_err(|e| Error::Crypto(e.to_string()))?,
-                );
-                has_creation_time = true;
-            }
-            SubpacketData::KeyExpirationTime(_) => {
-                new_hashed_subpackets.push(
-                    Subpacket::regular(SubpacketData::KeyExpirationTime(expiry_duration))
-                        .map_err(|e| Error::Crypto(e.to_string()))?,
-                );
-                has_expiry_time = true;
-            }
-            SubpacketData::SignatureExpirationTime(_) => {
-                // Drop any prior signature-expiration limit so the renewed
-                // self-signature stays live for the new key expiry.
-            }
-            SubpacketData::IssuerFingerprint(_) => {
-                new_hashed_subpackets.push(subpacket.clone());
-                has_issuer_fingerprint = true;
-            }
-            _ => {
-                new_hashed_subpackets.push(subpacket.clone());
-            }
-        }
-    }
-
-    if !has_creation_time {
-        new_hashed_subpackets.push(
-            Subpacket::regular(SubpacketData::SignatureCreationTime(now))
-                .map_err(|e| Error::Crypto(e.to_string()))?,
-        );
-    }
-
-    if !has_issuer_fingerprint {
-        new_hashed_subpackets.push(
-            Subpacket::regular(SubpacketData::IssuerFingerprint(primary.fingerprint()))
-                .map_err(|e| Error::Crypto(e.to_string()))?,
-        );
-    }
-
-    if !has_expiry_time {
-        new_hashed_subpackets.push(
-            Subpacket::regular(SubpacketData::KeyExpirationTime(expiry_duration))
-                .map_err(|e| Error::Crypto(e.to_string()))?,
-        );
-    }
-
-    let mut new_unhashed_subpackets: Vec<Subpacket> = Vec::new();
-    if primary.version() <= KeyVersion::V4 {
-        new_unhashed_subpackets.push(
-            Subpacket::regular(SubpacketData::IssuerKeyId(primary.legacy_key_id()))
-                .map_err(|e| Error::Crypto(e.to_string()))?,
-        );
-    }
-
-    Ok((new_hashed_subpackets, new_unhashed_subpackets))
-}
-
-/// Rebuild hashed and unhashed subpackets for a smartcard subkey-binding
-/// expiry renewal signature (0x18), matching software `renew_subkey_binding`:
-/// - Replaces `SignatureCreationTime` and `KeyExpirationTime` and drops prior
-///   `SignatureExpirationTime` and raw `EmbeddedSignature` entries.
-/// - Scans ALL `EmbeddedSignature` subpackets across both hashed and unhashed
-///   areas via [`select_verified_renewal_backsig`] under the shared finite
-///   `backsig_budget`, failing closed on exhaustion or invalid back-signatures.
-/// - Bounds the verified back-signature's own unauthenticated unhashed area
-///   before embedding it into the renewed signature's hashed area.
-/// - Emits only the V4 `IssuerKeyId` hint in unhashed subpackets (never
-///   cloning attacker-modifiable unhashed metadata verbatim).
-fn build_card_subkey_renewal_subpackets(
-    primary: &pgp::packet::PublicKey,
-    subkey: &pgp::packet::PublicSubkey,
-    existing_binding: &Signature,
-    now: Timestamp,
-    expiry_duration: pgp::types::ExpirationDuration,
-    backsig_budget: &mut RenewalBacksigBudget,
-) -> Result<(Vec<Subpacket>, Vec<Subpacket>)> {
-    use pgp::ser::Serialize as _;
-
-    let existing_config = existing_binding.config().ok_or_else(|| {
-        Error::Crypto("Cannot read existing binding signature config".to_string())
-    })?;
-
-    let mut new_hashed_subpackets: Vec<Subpacket> = Vec::new();
-    let mut has_creation_time = false;
-    let mut has_expiry_time = false;
-    let mut has_issuer_fingerprint = false;
-
-    for subpacket in existing_config.hashed_subpackets() {
-        match &subpacket.data {
-            SubpacketData::SignatureCreationTime(_) => {
-                new_hashed_subpackets.push(
-                    Subpacket::regular(SubpacketData::SignatureCreationTime(now))
-                        .map_err(|e| Error::Crypto(e.to_string()))?,
-                );
-                has_creation_time = true;
-            }
-            SubpacketData::KeyExpirationTime(_) => {
-                new_hashed_subpackets.push(
-                    Subpacket::regular(SubpacketData::KeyExpirationTime(expiry_duration))
-                        .map_err(|e| Error::Crypto(e.to_string()))?,
-                );
-                has_expiry_time = true;
-            }
-            SubpacketData::SignatureExpirationTime(_) | SubpacketData::EmbeddedSignature(_) => {
-                // Prior signature expirations are dropped; embedded back-sigs
-                // are verified across both hashed & unhashed areas below so an
-                // invalid earlier hashed entry is never carried forward.
-            }
-            SubpacketData::IssuerFingerprint(_) => {
-                new_hashed_subpackets.push(subpacket.clone());
-                has_issuer_fingerprint = true;
-            }
-            _ => {
-                new_hashed_subpackets.push(subpacket.clone());
-            }
-        }
-    }
-
-    if !has_creation_time {
-        new_hashed_subpackets.push(
-            Subpacket::regular(SubpacketData::SignatureCreationTime(now))
-                .map_err(|e| Error::Crypto(e.to_string()))?,
-        );
-    }
-
-    if !has_issuer_fingerprint {
-        new_hashed_subpackets.push(
-            Subpacket::regular(SubpacketData::IssuerFingerprint(primary.fingerprint()))
-                .map_err(|e| Error::Crypto(e.to_string()))?,
-        );
-    }
-
-    if !has_expiry_time {
-        new_hashed_subpackets.push(
-            Subpacket::regular(SubpacketData::KeyExpirationTime(expiry_duration))
-                .map_err(|e| Error::Crypto(e.to_string()))?,
-        );
-    }
-
-    if let Some(backsig) =
-        select_verified_renewal_backsig(primary, subkey, existing_binding, backsig_budget)?
-    {
-        let hashed_bytes: usize = new_hashed_subpackets.iter().map(|sp| sp.write_len()).sum();
-        let max_hashed_bytes = if primary.version() <= KeyVersion::V4 {
-            u16::MAX as usize
-        } else {
-            u32::MAX as usize
-        };
-        let sanitized = crate::keyring::sanitize_renewal_backsig(
-            backsig,
-            subkey,
-            max_hashed_bytes.saturating_sub(hashed_bytes),
-        )
-        .ok_or_else(|| Error::Crypto("Cannot sanitize renewal back-signature".into()))?;
-        new_hashed_subpackets.push(
-            Subpacket::regular(SubpacketData::EmbeddedSignature(Box::new(sanitized)))
-                .map_err(|e| Error::Crypto(e.to_string()))?,
-        );
-    } else if subkey_binding_can_sign(existing_binding) {
-        return Err(Error::Crypto(
-            "Signing subkey binding is missing a valid primary-key binding back-signature".into(),
-        ));
-    }
-
-    let mut new_unhashed_subpackets: Vec<Subpacket> = Vec::new();
-    if primary.version() <= KeyVersion::V4 {
-        new_unhashed_subpackets.push(
-            Subpacket::regular(SubpacketData::IssuerKeyId(primary.legacy_key_id()))
-                .map_err(|e| Error::Crypto(e.to_string()))?,
-        );
-    }
-
-    Ok((new_hashed_subpackets, new_unhashed_subpackets))
-}
-
-fn card_primary_renewal_template<'a>(
-    public_key: &'a SignedPublicKey,
-    now: &mut Timestamp,
-) -> Result<Option<&'a Signature>> {
-    let mut template =
-        authoritative_direct_signature(&public_key.primary_key, &public_key.details, *now);
-    if public_key.primary_key.version() != KeyVersion::V6 {
-        return Ok(template);
-    }
-    let Some(existing) = template else {
-        return Err(Error::InvalidInput(
-            "V6 certificate lacks a verified direct-key self-signature".into(),
-        ));
-    };
-    if existing.created() == Some(*now) {
-        let next = std::time::SystemTime::from(*now) + std::time::Duration::from_secs(1);
-        if let Ok(delay) = next.duration_since(std::time::SystemTime::now()) {
-            std::thread::sleep(delay.min(std::time::Duration::from_secs(1)));
-        }
-        let previous = *now;
-        *now = Timestamp::now();
-        if *now <= previous {
-            return Err(Error::InvalidInput(
-                "Clock did not advance for V6 renewal".into(),
-            ));
-        }
-        template =
-            authoritative_direct_signature(&public_key.primary_key, &public_key.details, *now);
-    }
-    Ok(template)
-}
-
-fn direct_signatures_with_renewal(
-    renewal: Option<Signature>,
-    existing: &[Signature],
-) -> Vec<Signature> {
-    let mut signatures = Vec::with_capacity(existing.len() + usize::from(renewal.is_some()));
-    if let Some(signature) = renewal {
-        signatures.push(signature);
-    }
-    signatures.extend(existing.iter().cloned());
-    signatures
-}
-
-fn uid_signatures_with_renewal(
-    primary: &pgp::packet::PublicKey,
-    user: &pgp::types::SignedUser,
-    renewal: Signature,
-) -> Vec<Signature> {
-    let mut signatures = vec![renewal];
-    for existing in &user.signatures {
-        // rPGP includes CertRevocation in `is_certification`, so use the
-        // narrower predicate to retain revocations on reactivated UIDs.
-        let is_verified_self_cert = is_certification_signature(existing)
-            && verify_self_certification(existing, primary, pgp::types::Tag::UserId, &user.id);
-        if !is_verified_self_cert {
-            signatures.push(existing.clone());
-        }
-    }
-    signatures
+    Ok(CardSigningKey::new(primary, pin, ident))
 }
 
 /// Update the primary key expiration time using the smart card.
@@ -1487,118 +933,19 @@ pub fn update_primary_expiry_on_card(
     pin: &[u8],
     ident: Option<&str>,
 ) -> Result<Vec<u8>> {
-    use pgp::types::{ExpirationDuration, KeyDetails, Tag};
-
-    let public_key = parse_public_key(certdata)?;
-
-    // Calculate the expiry duration from key creation
-    let key_creation = public_key.primary_key.created_at();
-    let mut now_ts = Timestamp::now();
-    let template = card_primary_renewal_template(&public_key, &mut now_ts)?;
-    let card_signer = get_primary_key_for_card_signing(&public_key, pin, ident)?;
-
-    // Calculate seconds from key creation to (now + expirytime)
-    let creation_secs: u64 = key_creation.as_secs() as u64;
-    let now_secs: u64 = now_ts.as_secs() as u64;
-    let expiry_secs = now_secs
-        .saturating_sub(creation_secs)
-        .saturating_add(expirytime);
-    let expiry_duration = ExpirationDuration::try_from(std::time::Duration::from_secs(expiry_secs))
-        .map_err(|e| Error::InvalidInput(e.to_string()))?;
-
-    let password = pgp::types::Password::from(""); // Not used for card signing
-
-    // Add the renewal while preserving every published direct-key signature,
-    // including historical and future-dated self-signatures.
-    let renewal_direct_signature = if let Some(existing_sig) = template {
-        let existing_config = existing_sig.config().ok_or_else(|| {
-            Error::Crypto("Cannot read existing direct signature config".to_string())
-        })?;
-        let (new_hashed, new_unhashed) = build_card_primary_renewal_subpackets(
-            existing_config,
-            &public_key.primary_key,
-            now_ts,
-            expiry_duration,
-        )?;
-        let mut config = SignatureConfig::from_key(&mut rng(), &card_signer, SignatureType::Key)
-            .map_err(|e| Error::Crypto(e.to_string()))?;
-        config.hashed_subpackets = new_hashed;
-        config.unhashed_subpackets = new_unhashed;
-
-        let sig = config
-            .sign_key(&card_signer, &password, &public_key.primary_key)
-            .map_err(|e| Error::Crypto(e.to_string()))?;
-        Some(sig)
-    } else {
-        None
-    };
-    let new_direct_signatures = direct_signatures_with_renewal(
-        renewal_direct_signature,
-        &public_key.details.direct_signatures,
-    );
-
-    // Renew each certified UID packet from its grouped live certification
-    // while preserving third-party certifications and revocations.
-    let mut new_users: Vec<pgp::types::SignedUser> = Vec::new();
-    let uid_states = verified_uid_states_at(&public_key.primary_key, &public_key.details, now_ts);
-
-    for signed_user in &public_key.details.users {
-        let state = uid_states.get(signed_user.id.id());
-        let Some(existing_self_sig) =
-            uid_renewal_template(&public_key.primary_key, signed_user, state)
-        else {
-            new_users.push(signed_user.clone());
-            continue;
-        };
-
-        let existing_config = existing_self_sig
-            .config()
-            .ok_or_else(|| Error::Crypto("Cannot read existing signature config".to_string()))?;
-
-        let (new_hashed, new_unhashed) = build_card_primary_renewal_subpackets(
-            existing_config,
-            &public_key.primary_key,
-            now_ts,
-            expiry_duration,
-        )?;
-
-        let mut config = SignatureConfig::from_key(&mut rng(), &card_signer, existing_config.typ())
-            .map_err(|e| Error::Crypto(e.to_string()))?;
-        config.hashed_subpackets = new_hashed;
-        config.unhashed_subpackets = new_unhashed;
-
-        let sig = config
-            .sign_certification_third_party(
-                &card_signer,
-                &password,
-                &public_key.primary_key,
-                Tag::UserId,
-                &signed_user.id,
-            )
-            .map_err(|e| Error::Crypto(e.to_string()))?;
-
-        let combined_sigs = uid_signatures_with_renewal(&public_key.primary_key, signed_user, sig);
-        new_users.push(pgp::types::SignedUser::new(
-            signed_user.id.clone(),
-            combined_sigs,
-        ));
-    }
-
-    // Rebuild the public key with new signatures
-    let updated_key = SignedPublicKey {
-        primary_key: public_key.primary_key.clone(),
-        details: pgp::composed::SignedKeyDetails::new(
-            public_key.details.revocation_signatures.clone(),
-            new_direct_signatures,
-            new_users,
-            public_key.details.user_attributes.clone(),
-        ),
-        public_subkeys: public_key.public_subkeys.clone(),
-    };
-
-    // Serialize to armored format
-    let armored = crate::internal::public_key_to_armored(&updated_key)?;
-    Ok(armored.into_bytes())
+    let mut key = parse_public_key(certdata)?;
+    // Reject a missing V6 direct signature before opening a card session.
+    crate::internal::validate_direct_signature_for_decryption(&key.primary_key, &key.details)?;
+    let signer = get_primary_key_for_card_signing(&key, pin, ident)?;
+    renew_primary(
+        &key.primary_key,
+        &mut key.details,
+        &signer,
+        &Password::empty(),
+        Expiry::After(expirytime),
+        false,
+    )?;
+    Ok(crate::internal::public_key_to_armored(&key)?.into_bytes())
 }
 
 /// Update the expiration time for specific subkeys using the smart card.
@@ -1675,113 +1022,21 @@ pub fn update_subkeys_expiry_on_card(
     pin: &[u8],
     ident: Option<&str>,
 ) -> Result<Vec<u8>> {
-    use pgp::types::{ExpirationDuration, KeyDetails};
-
-    let public_key = parse_public_key(certdata)?;
-    // Validate fingerprint selectors before performing any card I/O.
-    let normalized_fps = normalize_subkey_fingerprint_selectors(fingerprints)?;
-    for subkey in &public_key.public_subkeys {
-        let subkey_fp = hex::encode(subkey.key.fingerprint().as_bytes()).to_uppercase();
-        let subkey_key_id = keyid_to_hex(&subkey.key);
-        if subkey_matches_fingerprint_selector(&subkey_fp, &subkey_key_id, &normalized_fps)
-            && is_subkey_revoked(&public_key.primary_key, subkey)
-        {
-            return Err(Error::KeyRevoked);
-        }
-    }
-    let card_signer = get_primary_key_for_card_signing(&public_key, pin, ident)?;
-
-    let password = pgp::types::Password::from(""); // Not used for card signing
-
-    // Share one finite embedded back-signature verification budget across all
-    // subkeys renewed in this call, matching software `update_subkeys_expiry`.
-    let mut backsig_budget = RenewalBacksigBudget::new(MAX_RENEWAL_BACKSIG_VERIFY_ATTEMPTS);
-    let mut binding_budget = crate::internal::PolicyVerifyBudget::default();
-
-    // Update public subkeys
-    let mut new_public_subkeys = Vec::new();
-    for subkey in &public_key.public_subkeys {
-        let subkey_fp = hex::encode(subkey.key.fingerprint().as_bytes()).to_uppercase();
-        let subkey_key_id = keyid_to_hex(&subkey.key);
-        let should_update =
-            subkey_matches_fingerprint_selector(&subkey_fp, &subkey_key_id, &normalized_fps);
-
-        if should_update {
-            // Select the most recent cryptographically verified binding signature.
-            let existing_binding_sig = most_recent_verified_binding_sig(
-                &public_key.primary_key,
-                subkey,
-                &mut binding_budget,
-            )
-            .ok_or_else(|| {
-                Error::Crypto("No verified binding signature found for subkey".to_string())
-            })?;
-            let existing_binding_sig = equivalent_binding_for_renewal(
-                &public_key.primary_key,
-                &subkey.key,
-                &subkey.signatures,
-                existing_binding_sig,
-                &mut backsig_budget,
-            )?;
-            let now_ts = renewal_binding_timestamp_after(existing_binding_sig)?;
-            // Calculate duration from subkey creation to (now + expirytime)
-            // after any same-second wait, so the requested lifetime is exact.
-            let creation_secs: u64 = subkey.key.created_at().as_secs() as u64;
-            let expiry_secs = u64::from(now_ts.as_secs())
-                .saturating_sub(creation_secs)
-                .saturating_add(expirytime);
-            let expiry_duration =
-                ExpirationDuration::try_from(std::time::Duration::from_secs(expiry_secs))
-                    .map_err(|e| Error::InvalidInput(e.to_string()))?;
-
-            let (new_hashed_subpackets, new_unhashed_subpackets) =
-                build_card_subkey_renewal_subpackets(
-                    &public_key.primary_key,
-                    &subkey.key,
-                    existing_binding_sig,
-                    now_ts,
-                    expiry_duration,
-                    &mut backsig_budget,
-                )?;
-
-            let mut config =
-                SignatureConfig::from_key(&mut rng(), &card_signer, SignatureType::SubkeyBinding)
-                    .map_err(|e| Error::Crypto(e.to_string()))?;
-            config.hashed_subpackets = new_hashed_subpackets;
-            config.unhashed_subpackets = new_unhashed_subpackets;
-
-            let sig = config
-                .sign_subkey_binding(
-                    &card_signer,
-                    &public_key.primary_key,
-                    &password,
-                    &subkey.key,
-                )
-                .map_err(|e| Error::Crypto(e.to_string()))?;
-
-            // Preserve binding history for verification of older signatures.
-            let mut new_sigs = vec![sig];
-            new_sigs.extend(subkey.signatures.iter().cloned());
-
-            new_public_subkeys.push(pgp::composed::SignedPublicSubKey {
-                key: subkey.key.clone(),
-                signatures: new_sigs,
-            });
-        } else {
-            new_public_subkeys.push(subkey.clone());
-        }
-    }
-
-    // Rebuild the public key with updated subkeys
-    let updated_key = SignedPublicKey {
-        primary_key: public_key.primary_key.clone(),
-        details: public_key.details.clone(),
-        public_subkeys: new_public_subkeys,
-    };
-
-    // Serialize to armored format
-    let armored = crate::internal::public_key_to_armored(&updated_key)?;
-    Ok(armored.into_bytes())
+    let mut key = parse_public_key(certdata)?;
+    let selectors = normalize_subkey_fingerprint_selectors(fingerprints)?;
+    let mut subkeys = std::mem::take(&mut key.public_subkeys);
+    renew_subkeys(
+        &key.primary_key,
+        subkeys
+            .iter_mut()
+            .map(|sub| (&sub.key, &mut sub.signatures)),
+        Some(&selectors),
+        Expiry::After(expirytime),
+        || get_primary_key_for_card_signing(&key, pin, ident),
+        &Password::empty(),
+    )?;
+    key.public_subkeys = subkeys;
+    Ok(crate::internal::public_key_to_armored(&key)?.into_bytes())
 }
 
 /// Perform an SSH authentication operation using the card's authentication key.
@@ -1820,13 +1075,7 @@ pub fn ssh_authenticate_on_card(data: &[u8], pin: &[u8], ident: Option<&str>) ->
         .transaction()
         .map_err(|e| Error::Card(CardError::CommunicationError(e.to_string())))?;
 
-    // Verify user PIN - zeroize the intermediate String
-    let pin_utf8 = std::str::from_utf8(pin)
-        .map_err(|_| Error::Card(CardError::InvalidData("PIN is not valid UTF-8".into())))?;
-    let mut pin_owned = pin_utf8.to_string();
-    let pin_secret: SecretString = pin_owned.clone().into();
-    zeroize::Zeroize::zeroize(&mut pin_owned);
-    tx.verify_user_pin(pin_secret)
+    tx.verify_user_pin(pin_to_secret(pin)?)
         .map_err(|e| Error::Card(CardError::from(e)))?;
 
     // Perform internal authenticate via the inner ocard::Transaction
@@ -1880,13 +1129,7 @@ pub fn ssh_authenticate_for_hash_on_card(
         .transaction()
         .map_err(|e| Error::Card(CardError::CommunicationError(e.to_string())))?;
 
-    // Verify user PIN - zeroize the intermediate String
-    let pin_utf8 = std::str::from_utf8(pin)
-        .map_err(|_| Error::Card(CardError::InvalidData("PIN is not valid UTF-8".into())))?;
-    let mut pin_owned = pin_utf8.to_string();
-    let pin_secret: SecretString = pin_owned.clone().into();
-    zeroize::Zeroize::zeroize(&mut pin_owned);
-    tx.verify_user_pin(pin_secret)
+    tx.verify_user_pin(pin_to_secret(pin)?)
         .map_err(|e| Error::Card(CardError::from(e)))?;
 
     // Perform authenticate with hash via the inner ocard::Transaction
@@ -1905,15 +1148,12 @@ pub fn ssh_authenticate_for_hash_on_card(
 
 /// Build a [`CardSigningKey`] over the public-key entry that matches the
 /// card's signing-slot fingerprint. Picks the primary or whichever subkey
-/// matches; mirrors the lookup in [`get_signing_key_info`] but yields a
-/// `CardSigningKey<'a>` so it can plug into [`MessageBuilder::sign`] /
-/// [`CleartextSignedMessage::sign`] for sign-then-encrypt and cleartext
-/// signing on the card.
+/// matches and supplies a signer for all card-backed data signatures.
 ///
 /// `usage` is `DataSignature` for sign / sign+encrypt / cleartext-sign and
 /// `KeyMaintenance` only for certifying-on-card paths (e.g. expiry update).
 fn get_card_signing_key<'a>(
-    public_key: &'a SignedPublicKey,
+    public_key: &SignedPublicKey,
     pin: &'a [u8],
     ident: Option<&'a str>,
     usage: SigningKeyUsage,
@@ -1923,7 +1163,7 @@ fn get_card_signing_key<'a>(
 }
 
 fn get_card_signing_key_budgeted<'a>(
-    public_key: &'a SignedPublicKey,
+    public_key: &SignedPublicKey,
     pin: &'a [u8],
     ident: Option<&'a str>,
     usage: SigningKeyUsage,
@@ -1938,19 +1178,7 @@ fn get_card_signing_key_budgeted<'a>(
     let primary_fp = hex::encode(primary.fingerprint().as_bytes());
     let primary_can_sign = card_primary_authorized_for_usage(public_key, usage);
     if primary_fp == card_fp && can_sign(primary.public_params()) && primary_can_sign {
-        let params = primary.public_params();
-        let hash_alg = select_hash_for_params(params);
-        return Ok(CardSigningKey {
-            public_params: params.clone(),
-            fingerprint: primary.fingerprint(),
-            key_id: primary.legacy_key_id(),
-            algorithm: primary.algorithm(),
-            version: primary.version(),
-            created_at: primary.created_at(),
-            hash_alg,
-            pin,
-            ident,
-        });
+        return Ok(CardSigningKey::new(primary, pin, ident));
     }
 
     // Try each subkey.
@@ -1976,19 +1204,7 @@ fn get_card_signing_key_budgeted<'a>(
             continue;
         }
 
-        let params = key.public_params();
-        let hash_alg = select_hash_for_params(params);
-        return Ok(CardSigningKey {
-            public_params: params.clone(),
-            fingerprint: key.fingerprint(),
-            key_id: key.legacy_key_id(),
-            algorithm: key.algorithm(),
-            version: key.version(),
-            created_at: key.created_at(),
-            hash_alg,
-            pin,
-            ident,
-        });
+        return Ok(CardSigningKey::new(key, pin, ident));
     }
 
     Err(Error::Crypto(format!(
@@ -2046,71 +1262,15 @@ pub fn sign_and_encrypt_to_multiple_on_card(
     plaintext: &[u8],
     armor: bool,
 ) -> Result<Vec<u8>> {
-    if recipient_keys.is_empty() {
-        return Err(Error::InvalidInput("No recipients specified".to_string()));
-    }
-    let public_key = parse_public_key(signer_public_key)?;
-    let mut policy_budget = crate::internal::PolicyVerifyBudget::default();
-    let card_signing_key = get_card_signing_key_budgeted(
-        &public_key,
+    sign_and_encrypt_to_multiple_on_card_with_hidden(
+        signer_public_key,
         pin,
         ident,
-        SigningKeyUsage::DataSignature,
-        &mut policy_budget,
-    )?;
-
-    let (encryption_keys, recipients_version) =
-        crate::encrypt::collect_encryption_keys_budgeted(recipient_keys, &mut policy_budget)?;
-
-    let mut rng = rng();
-    // CardSigningKey ignores the password (PIN flows through self.pin), but
-    // MessageBuilder::sign still requires a Password - pass an empty one.
-    let empty_pwd: Password = "".into();
-    let hash_alg = card_signing_key.hash_alg;
-
-    if recipients_version == KeyVersion::V6 {
-        let mut builder = MessageBuilder::from_bytes("", plaintext.to_vec()).seipd_v2(
-            &mut rng,
-            SymmetricKeyAlgorithm::AES256,
-            AeadAlgorithm::Ocb,
-            ChunkSize::default(),
-        );
-        builder.sign(&card_signing_key, empty_pwd, hash_alg);
-        for key in &encryption_keys {
-            builder
-                .encrypt_to_key(&mut rng, key)
-                .map_err(|e| Error::Crypto(e.to_string()))?;
-        }
-        if armor {
-            builder
-                .to_armored_string(&mut rng, None.into())
-                .map(|s| s.into_bytes())
-                .map_err(|e| Error::Crypto(e.to_string()))
-        } else {
-            builder
-                .to_vec(&mut rng)
-                .map_err(|e| Error::Crypto(e.to_string()))
-        }
-    } else {
-        let mut builder = MessageBuilder::from_bytes("", plaintext.to_vec())
-            .seipd_v1(&mut rng, SymmetricKeyAlgorithm::AES256);
-        builder.sign(&card_signing_key, empty_pwd, hash_alg);
-        for key in &encryption_keys {
-            builder
-                .encrypt_to_key(&mut rng, key)
-                .map_err(|e| Error::Crypto(e.to_string()))?;
-        }
-        if armor {
-            builder
-                .to_armored_string(&mut rng, None.into())
-                .map(|s| s.into_bytes())
-                .map_err(|e| Error::Crypto(e.to_string()))
-        } else {
-            builder
-                .to_vec(&mut rng)
-                .map_err(|e| Error::Crypto(e.to_string()))
-        }
-    }
+        recipient_keys,
+        &[],
+        plaintext,
+        armor,
+    )
 }
 
 /// Card-backed sign-and-encrypt to a mixed visible/hidden recipient set.
@@ -2175,12 +1335,11 @@ pub fn sign_and_encrypt_to_multiple_on_card_with_hidden(
     // `get_card_signing_key` first would surface a card-comm or
     // fingerprint error instead, hiding the real problem.
     let mut policy_budget = crate::internal::PolicyVerifyBudget::default();
-    let (visible_subkeys, hidden_subkeys, recipients_version) =
-        crate::encrypt::collect_visible_and_hidden_keys_budgeted(
-            visible_recipient_keys,
-            hidden_recipient_keys,
-            &mut policy_budget,
-        )?;
+    let recipients = crate::encrypt::collect_visible_and_hidden_keys_budgeted(
+        visible_recipient_keys,
+        hidden_recipient_keys,
+        &mut policy_budget,
+    )?;
 
     let public_key = parse_public_key(signer_public_key)?;
     let card_signing_key = get_card_signing_key_budgeted(
@@ -2191,63 +1350,7 @@ pub fn sign_and_encrypt_to_multiple_on_card_with_hidden(
         &mut policy_budget,
     )?;
 
-    let mut rng = rng();
-    let empty_pwd: Password = "".into();
-    let hash_alg = card_signing_key.hash_alg;
-
-    if recipients_version == KeyVersion::V6 {
-        let mut builder = MessageBuilder::from_bytes("", plaintext.to_vec()).seipd_v2(
-            &mut rng,
-            SymmetricKeyAlgorithm::AES256,
-            AeadAlgorithm::Ocb,
-            ChunkSize::default(),
-        );
-        builder.sign(&card_signing_key, empty_pwd, hash_alg);
-        for key in &visible_subkeys {
-            builder
-                .encrypt_to_key(&mut rng, key)
-                .map_err(|e| Error::Crypto(e.to_string()))?;
-        }
-        for key in &hidden_subkeys {
-            builder
-                .encrypt_to_key_anonymous(&mut rng, key)
-                .map_err(|e| Error::Crypto(e.to_string()))?;
-        }
-        if armor {
-            builder
-                .to_armored_string(&mut rng, None.into())
-                .map(|s| s.into_bytes())
-                .map_err(|e| Error::Crypto(e.to_string()))
-        } else {
-            builder
-                .to_vec(&mut rng)
-                .map_err(|e| Error::Crypto(e.to_string()))
-        }
-    } else {
-        let mut builder = MessageBuilder::from_bytes("", plaintext.to_vec())
-            .seipd_v1(&mut rng, SymmetricKeyAlgorithm::AES256);
-        builder.sign(&card_signing_key, empty_pwd, hash_alg);
-        for key in &visible_subkeys {
-            builder
-                .encrypt_to_key(&mut rng, key)
-                .map_err(|e| Error::Crypto(e.to_string()))?;
-        }
-        for key in &hidden_subkeys {
-            builder
-                .encrypt_to_key_anonymous(&mut rng, key)
-                .map_err(|e| Error::Crypto(e.to_string()))?;
-        }
-        if armor {
-            builder
-                .to_armored_string(&mut rng, None.into())
-                .map(|s| s.into_bytes())
-                .map_err(|e| Error::Crypto(e.to_string()))
-        } else {
-            builder
-                .to_vec(&mut rng)
-                .map_err(|e| Error::Crypto(e.to_string()))
-        }
-    }
+    recipients.encrypt_signed(plaintext, armor, &card_signing_key, Password::empty())
 }
 
 /// Sign `text` with a key on the card, producing a cleartext-signed
@@ -2296,7 +1399,7 @@ pub fn sign_text_cleartext_on_card(
     let csm = CleartextSignedMessage::sign(&mut rng, text, &card_signing_key, &empty_pwd)
         .map_err(|e| Error::Crypto(e.to_string()))?;
 
-    csm.to_armored_string(None.into())
+    csm.to_armored_string(crate::internal::armor_options(card_signing_key.version()))
         .map(|s| s.into_bytes())
         .map_err(|e| Error::Crypto(e.to_string()))
 }
@@ -2474,10 +1577,11 @@ mod tests {
             .unwrap();
         public.details.direct_signatures.push(future.clone());
         let history = public.details.direct_signatures.clone();
-        let renewed = direct_signatures_with_renewal(Some(live.clone()), &history);
+        let mut renewed = history.clone();
+        add_direct_renewal(&mut renewed, live.clone(), Expiry::After(86400));
         assert_eq!(&renewed[1..], history);
         let mut at = now;
-        let selected = card_primary_renewal_template(&public, &mut at)
+        let selected = primary_renewal_template(&public.primary_key, &public.details, &mut at)
             .unwrap()
             .unwrap();
         assert_eq!(selected, &live);
@@ -2485,16 +1589,16 @@ mod tests {
         // A same-second V6 renewal must use a later whole-second timestamp.
         let previous = live.created().unwrap();
         let mut same_second = previous;
-        card_primary_renewal_template(&public, &mut same_second).unwrap();
+        primary_renewal_template(&public.primary_key, &public.details, &mut same_second).unwrap();
         assert!(same_second > previous);
 
         public.details.direct_signatures = vec![future];
         let mut at = now;
-        assert!(card_primary_renewal_template(&public, &mut at).is_err());
+        assert!(primary_renewal_template(&public.primary_key, &public.details, &mut at).is_err());
 
         public.details.direct_signatures.clear();
         let mut at = now;
-        assert!(card_primary_renewal_template(&public, &mut at).is_err());
+        assert!(primary_renewal_template(&public.primary_key, &public.details, &mut at).is_err());
         let bytes = public.to_bytes().unwrap();
         let err = update_primary_expiry_on_card(&bytes, 86_400, b"", None).unwrap_err();
         assert!(matches!(err, Error::InvalidInput(_)));
@@ -2700,7 +1804,7 @@ mod tests {
 
         let expiry = ExpirationDuration::try_from(std::time::Duration::from_secs(86400)).unwrap();
         let mut budget = RenewalBacksigBudget::new(MAX_RENEWAL_BACKSIG_VERIFY_ATTEMPTS);
-        let (hashed, unhashed) = build_card_subkey_renewal_subpackets(
+        let (hashed, unhashed) = subkey_renewal_subpackets(
             primary.public_key(),
             alice_sign.key.public_key(),
             &multi_hashed_binding,
@@ -2767,7 +1871,7 @@ mod tests {
             )
             .unwrap();
         let mut large_budget = RenewalBacksigBudget::new(MAX_RENEWAL_BACKSIG_VERIFY_ATTEMPTS);
-        let (large_hashed, _) = build_card_subkey_renewal_subpackets(
+        let (large_hashed, _) = subkey_renewal_subpackets(
             primary.public_key(),
             alice_sign.key.public_key(),
             &large_binding,
@@ -2812,7 +1916,7 @@ mod tests {
         // Signing subkey binding with zero embedded back-signatures must be rejected.
         let mut missing_budget = RenewalBacksigBudget::new(MAX_RENEWAL_BACKSIG_VERIFY_ATTEMPTS);
         assert!(
-            build_card_subkey_renewal_subpackets(
+            subkey_renewal_subpackets(
                 primary.public_key(),
                 alice_sign.key.public_key(),
                 &flooded_binding,
@@ -2841,7 +1945,7 @@ mod tests {
 
         crate::internal::reset_renewal_backsig_verify_calls();
         let mut flood_budget = RenewalBacksigBudget::new(MAX_RENEWAL_BACKSIG_VERIFY_ATTEMPTS);
-        let err = build_card_subkey_renewal_subpackets(
+        let err = subkey_renewal_subpackets(
             primary.public_key(),
             alice_sign.key.public_key(),
             &flooded_binding,
@@ -2868,7 +1972,7 @@ mod tests {
                 .unwrap(),
             )
             .unwrap();
-        let (_p_hashed, p_unhashed) = build_card_primary_renewal_subpackets(
+        let (_p_hashed, p_unhashed) = rebuild_expiry_subpackets(
             stuffed_cert.config().unwrap(),
             primary.public_key(),
             Timestamp::now(),
@@ -3073,7 +2177,6 @@ mod tests {
     #[test]
     fn card_data_signatures_follow_v4_and_v6_key_versions() {
         use pgp::packet::SignatureVersion;
-        use pgp::types::SigningKey;
 
         for (generated, version) in [
             (
@@ -3113,37 +2216,31 @@ mod tests {
                 .iter()
                 .find(|sub| sub.signatures.iter().any(|sig| sig.key_flags().sign()))
                 .unwrap();
-            let info = SigningKeyInfo {
-                algorithm: subkey.key.algorithm(),
-                public_params: subkey.key.public_params().clone(),
-                fingerprint: subkey.key.fingerprint(),
-                key_id: subkey.key.legacy_key_id(),
-                hash_alg: select_hash_for_params(subkey.key.public_params()),
-            };
-            let config = card_data_signature_config(&info, b"", None).unwrap();
+            // Exercise the same detached-signature assembly with a software
+            // signer, so both versions can be tested without a card.
+            let secret = crate::internal::parse_secret_key(&generated.secret_key).unwrap();
+            let signer = secret
+                .secret_subkeys
+                .iter()
+                .find(|sub| sub.key.fingerprint() == subkey.key.fingerprint())
+                .unwrap();
+            let data = b"card detached signature digest";
+            let output =
+                crate::sign::detached_signature(&signer.key, &Password::empty(), &data[..], None)
+                    .unwrap();
+            use pgp::composed::{Deserializable, DetachedSignature};
+            let (detached, _) = DetachedSignature::from_string(&output.armored).unwrap();
+            let config = detached.signature.config().unwrap();
             assert_eq!(config.version(), version);
             assert_eq!(
                 config.unhashed_subpackets.len(),
                 usize::from(version == SignatureVersion::V4)
             );
-
-            // Exercise the same digest and packet construction used after a
-            // card returns its raw signature, then verify the complete packet.
-            let secret = crate::internal::parse_secret_key(&generated.secret_key).unwrap();
-            let signer = secret
-                .secret_subkeys
-                .iter()
-                .find(|sub| sub.key.fingerprint() == info.fingerprint)
-                .unwrap();
-            let data = b"card detached signature digest";
-            let hash = compute_signature_hash(data, &config, info.hash_alg).unwrap();
-            let signature_bytes =
-                SigningKey::sign(&signer.key, &Password::empty(), info.hash_alg, &hash).unwrap();
-            let signature =
-                Signature::from_config(config, [hash[0], hash[1]], signature_bytes).unwrap();
-            signature
-                .verify(&signer.key.public_key(), Cursor::new(data))
-                .unwrap();
+            assert_eq!(
+                output.armored.lines().any(|line| line.starts_with('=')),
+                version == SignatureVersion::V4
+            );
+            detached.signature.verify(&subkey.key, &data[..]).unwrap();
         }
     }
 

@@ -9,29 +9,21 @@
 //! without MDC/AEAD integrity protection are rejected unless callers explicitly
 //! choose [`decrypt_bytes_legacy`].
 
-use std::io::{Cursor, Read};
+#[cfg(test)]
+use std::io::Cursor;
+use std::io::Read;
 use std::path::Path;
 
-use pgp::composed::{Esk, Message, PlainSessionKey, SignedPublicKey, SignedSecretKey, TheRing};
-use pgp::types::{DecryptionKey, EskType, KeyDetails, Password, PkeskVersion};
+use pgp::composed::{Esk, Message, PlainSessionKey, SignedSecretKey, TheRing};
+use pgp::types::{DecryptionKey, EskType, Password, PkeskVersion};
 
 use crate::error::{Error, Result};
 use crate::internal::{
-    accept_matching_session_key, can_subkey_sign_at_budgeted, check_message_input_metadata,
-    check_message_signature_count, check_signed_encrypted_message_bounded,
-    decompress_message_bounded, decrypt_message_bounded, is_subkey_revoked_budgeted,
+    accept_matching_session_key, check_message_signature_count,
+    check_signed_encrypted_message_bounded, decompress_message_bounded, decrypt_message_bounded,
     message_payload_limit, normalize_decryption_error, parse_secret_key, read_message_bounded,
-    verification_scope, VerificationScope,
+    MessageFile, MessageInput,
 };
-
-fn parse_encrypted_message(ciphertext: &[u8]) -> Result<Message<'_>> {
-    match Message::from_armor(Cursor::new(ciphertext)) {
-        Ok((message, _)) => Ok(message),
-        Err(_) => {
-            Message::from_bytes(ciphertext).map_err(|_| Error::Crypto("Decryption failed".into()))
-        }
-    }
-}
 
 /// Recover a PKESK session key without parsing the encrypted packet stream.
 /// This follows rPGP's PKESK order and tries the primary key and then subkeys.
@@ -105,7 +97,7 @@ fn decrypt_software_message_bounded<'a>(
     message: Message<'a>,
     secret_key: &SignedSecretKey,
     password: &Password,
-    ciphertext: &'a [u8],
+    ciphertext: &'a (impl MessageInput + ?Sized),
     allow_legacy: bool,
 ) -> Result<Message<'a>> {
     let session_key = message_session_key(&message, secret_key, password)?;
@@ -119,7 +111,8 @@ fn decrypt_software_message_bounded<'a>(
             ciphertext.len(),
         )
         .map_err(normalize_decryption_error)?;
-        let fresh = parse_encrypted_message(ciphertext)?;
+        let (fresh, _) = Message::from_reader(ciphertext.reader()?)
+            .map_err(|_| Error::Crypto("Decryption failed".into()))?;
         let options = if allow_legacy {
             pgp::composed::DecryptionOptions::new().enable_legacy()
         } else {
@@ -230,26 +223,35 @@ pub fn decrypt_with_key(
     password: &str,
     allow_legacy: bool,
 ) -> Result<Vec<u8>> {
+    let (mut message, limit) = decrypt_input(secret_key, ciphertext, password, allow_legacy)?;
+    read_message_bounded(&mut message, limit).map_err(normalize_decryption_error)
+}
+
+/// Enforce the same packet, decompression and session-key checks before
+/// handing a plaintext reader to byte, file and signature consumers.
+fn decrypt_input<'a>(
+    secret_key: &SignedSecretKey,
+    ciphertext: &'a (impl MessageInput + ?Sized),
+    password: &str,
+    allow_legacy: bool,
+) -> Result<(Message<'a>, usize)> {
     crate::internal::validate_direct_signature_for_decryption(
         secret_key.primary_key.public_key(),
         &secret_key.details,
     )?;
-    let password: Password = password.into();
-
-    // Parse the encrypted message (try armored first, then binary)
-    check_message_input_metadata(ciphertext).map_err(normalize_decryption_error)?;
-    let message = parse_encrypted_message(ciphertext)?;
-
-    // Scan the decrypted packet stream before rPGP constructs a signed Message.
-    let decrypted =
-        decrypt_software_message_bounded(message, secret_key, &password, ciphertext, allow_legacy)?;
-
-    // Handle compression (bounded depth) and read plaintext with a strict
-    // upper bound to prevent decompression bombs (OOM DoS).
-    let (mut decompressed, was_compressed) =
+    let message = ciphertext
+        .checked_message()
+        .map_err(normalize_decryption_error)?;
+    let decrypted = decrypt_software_message_bounded(
+        message,
+        secret_key,
+        &password.into(),
+        ciphertext,
+        allow_legacy,
+    )?;
+    let (message, compressed) =
         decompress_message_bounded(decrypted).map_err(normalize_decryption_error)?;
-    let max_bytes = message_payload_limit(was_compressed, ciphertext.len());
-    read_message_bounded(&mut decompressed, max_bytes).map_err(normalize_decryption_error)
+    Ok((message, message_payload_limit(compressed, ciphertext.len())))
 }
 
 /// Outcome of [`decrypt_and_verify`].
@@ -342,22 +344,7 @@ where
     F: FnMut(&[String]) -> Option<Vec<u8>>,
 {
     let secret_key = parse_secret_key(secret_key)?;
-    crate::internal::validate_direct_signature_for_decryption(
-        secret_key.primary_key.public_key(),
-        &secret_key.details,
-    )?;
-    let password: Password = password.into();
-
-    // Parse the encrypted message (try armored first, then binary).
-    check_message_input_metadata(ciphertext).map_err(normalize_decryption_error)?;
-    let message = parse_encrypted_message(ciphertext)?;
-
-    let decrypted =
-        decrypt_software_message_bounded(message, &secret_key, &password, ciphertext, false)?;
-
-    let (mut decompressed, was_compressed) =
-        decompress_message_bounded(decrypted).map_err(normalize_decryption_error)?;
-    let max_bytes = message_payload_limit(was_compressed, ciphertext.len());
+    let (mut decompressed, max_bytes) = decrypt_input(&secret_key, ciphertext, password, false)?;
 
     // Drain the message with a strict size cap to prevent decompression bombs
     // while populating the internal hash state needed by inner verification.
@@ -400,13 +387,8 @@ where
     let mut all_unknown_issuers: Vec<String> = Vec::new();
     let mut saw_resolvable = false;
     let mut policy_budget = crate::internal::PolicyVerifyBudget::default();
-    let mut primary_caches =
-        std::collections::HashMap::<[u8; 32], crate::internal::PrimaryVerificationCache>::new();
-    // The resolver may return the same certificate for every co-signature.
-    // Key by certificate content as a fingerprint alone does not capture
-    // added or removed revocation packets.
-    let mut revocations =
-        std::collections::HashMap::<([u8; 32], pgp::types::Fingerprint), bool>::new();
+    // Distinct revisions of the same certificate may carry different revocations.
+    let mut caches = std::collections::HashMap::<[u8; 32], crate::verify::VerificationCache>::new();
 
     for index in 0..n {
         let Some(sig) = reader.signature(index)? else {
@@ -416,13 +398,13 @@ where
 
         let mut issuer_ids: Vec<String> = Vec::new();
         for fp in cfg.issuer_fingerprint() {
-            let id = hex::encode(fp.as_bytes()).to_uppercase();
+            let id = hex::encode_upper(fp.as_bytes());
             if !issuer_ids.contains(&id) {
                 issuer_ids.push(id);
             }
         }
         for kid in cfg.issuer_key_id() {
-            let id = hex::encode(kid).to_uppercase();
+            let id = hex::encode_upper(kid);
             if !issuer_ids.contains(&id) {
                 issuer_ids.push(id);
             }
@@ -444,59 +426,17 @@ where
 
         use sha2::Digest as _;
         let cert_digest: [u8; 32] = sha2::Sha256::digest(&cert_bytes).into();
-        let cert = parse_verifying_cert(&cert_bytes)?;
-
-        // Apply the same certificate and binding checks as detached verification.
-        let primary_cache = primary_caches.entry(cert_digest).or_default();
-        let Some(scope) = verification_scope(&cert, sig, &mut policy_budget, primary_cache)? else {
-            continue;
-        };
-
-        // Try primary first, then each subkey. We need to find which
-        // specific key was used so we can report its fingerprint.
-        let primary_fp = hex::encode(cert.primary_key.fingerprint().as_bytes()).to_uppercase();
-        let primary_kid = hex::encode(cert.primary_key.legacy_key_id()).to_uppercase();
-
-        if issuer_matches(&issuer_ids, &primary_fp, &primary_kid)
-            && scope == VerificationScope::PrimaryAndSubkeys
-            && policy_budget.take_data_attempt()
-            && message
-                .verify_nested_explicit(index, &cert.primary_key)
-                .is_ok()
-        {
+        let cert = crate::internal::parse_public_key(&cert_bytes)?;
+        if let Some(fp) = caches.entry(cert_digest).or_default().verify(
+            &cert,
+            sig,
+            crate::verify::SignedData::Inline(message, index),
+            Some(&issuer_ids),
+            &mut policy_budget,
+        )? {
             return Ok(DecryptVerifySignature::Good {
-                verifier_fingerprint: primary_fp,
+                verifier_fingerprint: hex::encode_upper(fp.as_bytes()),
             });
-        }
-        for sub in &cert.public_subkeys {
-            let sub_fp = hex::encode(sub.fingerprint().as_bytes()).to_uppercase();
-            let sub_kid = hex::encode(sub.legacy_key_id()).to_uppercase();
-            if !issuer_matches(&issuer_ids, &sub_fp, &sub_kid) {
-                continue;
-            }
-            let cache_key = (cert_digest, sub.fingerprint());
-            let revoked = if let Some(&revoked) = revocations.get(&cache_key) {
-                revoked
-            } else {
-                let revoked =
-                    is_subkey_revoked_budgeted(&cert.primary_key, sub, &mut policy_budget)?;
-                revocations.insert(cache_key, revoked);
-                revoked
-            };
-            if !revoked
-                && policy_budget.take_data_attempt()
-                && message.verify_nested_explicit(index, &sub.key).is_ok()
-                && can_subkey_sign_at_budgeted(
-                    &cert.primary_key,
-                    sub,
-                    sig.created(),
-                    &mut policy_budget,
-                )
-            {
-                return Ok(DecryptVerifySignature::Good {
-                    verifier_fingerprint: sub_fp,
-                });
-            }
         }
     }
 
@@ -507,19 +447,6 @@ where
             issuer_ids: all_unknown_issuers,
         })
     }
-}
-
-fn issuer_matches(issuer_ids: &[String], fingerprint: &str, key_id: &str) -> bool {
-    issuer_ids
-        .iter()
-        .any(|id| id.eq_ignore_ascii_case(fingerprint) || id.eq_ignore_ascii_case(key_id))
-}
-
-/// Parse caller-supplied bytes as a public key, accepting armored, binary,
-/// and secret-key forms (we only consume the public component for
-/// verification).
-fn parse_verifying_cert(cert_bytes: &[u8]) -> Result<SignedPublicKey> {
-    crate::internal::parse_public_key(cert_bytes)
 }
 
 /// Decrypt a file using a secret key.
@@ -543,10 +470,7 @@ pub fn decrypt_file(
     output: impl AsRef<Path>,
     password: &str,
 ) -> Result<()> {
-    let ciphertext = std::fs::read(input.as_ref())?;
-    let plaintext = decrypt_bytes(secret_key, &ciphertext, password)?;
-    std::fs::write(output.as_ref(), plaintext)?;
-    Ok(())
+    decrypt_reader_to_file(secret_key, std::fs::File::open(input)?, output, password)
 }
 
 /// Decrypt data from a reader to a file.
@@ -568,15 +492,19 @@ pub fn decrypt_file(
 /// ```
 pub fn decrypt_reader_to_file<R: Read>(
     secret_key: &[u8],
-    mut reader: R,
+    reader: R,
     output: impl AsRef<Path>,
     password: &str,
 ) -> Result<()> {
-    let mut ciphertext = Vec::new();
-    reader.read_to_end(&mut ciphertext)?;
-    let plaintext = decrypt_bytes(secret_key, &ciphertext, password)?;
-    std::fs::write(output.as_ref(), plaintext)?;
-    Ok(())
+    let input = MessageFile::snapshot(reader)?;
+    let key = parse_secret_key(secret_key)?;
+    let (mut message, limit) = decrypt_input(&key, &input, password, false)?;
+    crate::internal::write_message_file(output, |out| {
+        crate::internal::write_message_bounded(&mut message, limit, out).map_err(|e| match e {
+            Error::Io(_) => e,
+            other => normalize_decryption_error(other),
+        })
+    })
 }
 
 #[cfg(test)]

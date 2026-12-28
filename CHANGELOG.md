@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-28
+
 ### Security
 
 - Harden network key discovery (`F-09`, `F-10`):
@@ -118,13 +120,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   in `certify_key`; reject empty, short, or non-hex subkey fingerprint
   selectors and revoked subkeys in `update_subkeys_expiry` and
   `update_subkeys_expiry_on_card`.
-
-### Changed
-
-- Optimize the crypto dependencies used by debug and test builds to keep V6
-  key generation and adversarial signature tests responsive.
-
-## [0.19.2] - 2026-12-24
+- Apply the same binding hash requirements and handling of unhashed issuer
+  hints to embedded back-signatures during merge, renewal and verification.
+- Use authenticated OpenPGP card transactions for admin writes and uploads
+  so the card library applies its PIN derivation and field validation.
 
 ### Fixed
 
@@ -147,9 +146,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Fingerprint and key ID lookups continue to work without User IDs.
 - Distinguish missing keys from rate limits and other HTTP errors. Enforce
   the HTTP response limit while reading, even without a content length.
+- Export all public certificates in one ASCII armor block so keyring
+  readers can recover every key from a multi-key export.
 
 ### Changed
 
+- Use the `pgp` parsers and signing defaults across software and card
+  operations. Ed448 uses SHA3-512 and Brainpool P-384 uses SHA-384 by
+  default. Omit CRC24 on V6 signatures and SEIPD v2 messages.
+- Share signing, encryption, signature verification and expiry renewal
+  across backends. Generate expiring keys in memory and reuse verified
+  User ID signatures when computing certificate summaries.
+- Split certificate merging into focused modules and share the handling
+  of duplicate subkeys and unsigned signature metadata.
+- Stream file operations through readers and writers. File verification
+  and decryption use temporary storage to check the same input they parse.
+  Stage output until signing, encryption or authentication succeeds.
+- Initialize new keystores directly at schema v10 and share index refresh
+  and summary queries with existing stores.
+- Optimize the crypto dependencies used by debug and test builds to keep V6
+  key generation and adversarial signature tests responsive.
 - Raise the HTTP key response limit from 10 MiB to 64 MiB to accommodate
   large ASCII-armored V6 post-quantum certificates.
 

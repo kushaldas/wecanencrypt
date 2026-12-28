@@ -62,7 +62,7 @@ fn directory_email_key(bodies: impl IntoIterator<Item = Vec<u8>>, email: &str) -
                 .entry(key.primary_key.fingerprint())
                 .or_insert(certificates.len());
             if let Some((existing, _)) = certificates.get_mut(index) {
-                crate::keyring::merge_public_key(existing, key);
+                crate::merge::merge_public_key(existing, key);
             } else {
                 certificates.push((key, armored));
             }

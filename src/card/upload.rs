@@ -25,10 +25,10 @@
 
 use std::cell::RefCell;
 
+use crate::internal::parse_secret_key;
+use openpgp_card::ocard::algorithm::Curve;
 use openpgp_card::ocard::crypto::{CardUploadableKey, EccType, PrivateKeyMaterial};
 use openpgp_card::ocard::data::{Fingerprint, KeyGenerationTime};
-use openpgp_card::Card;
-use secrecy::SecretString;
 use zeroize::Zeroizing;
 
 use crate::error::{Error, Result};
@@ -39,8 +39,6 @@ use crate::internal::{
 };
 use pgp::composed::SignedSecretKey;
 use pgp::types::{KeyDetails, Password, PlainSecretParams, PublicParams};
-
-use super::types::CardError;
 
 /// Key slot on the card
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,12 +51,22 @@ pub enum CardKeySlot {
     Authentication,
 }
 
-impl CardKeySlot {
-    fn to_openpgp_key_type(self) -> openpgp_card::ocard::KeyType {
-        match self {
-            CardKeySlot::Signing => openpgp_card::ocard::KeyType::Signing,
-            CardKeySlot::Decryption => openpgp_card::ocard::KeyType::Decryption,
-            CardKeySlot::Authentication => openpgp_card::ocard::KeyType::Authentication,
+impl From<CardKeySlot> for openpgp_card::ocard::KeyType {
+    fn from(slot: CardKeySlot) -> Self {
+        match slot {
+            CardKeySlot::Signing => Self::Signing,
+            CardKeySlot::Decryption => Self::Decryption,
+            CardKeySlot::Authentication => Self::Authentication,
+        }
+    }
+}
+
+impl From<super::KeySlot> for CardKeySlot {
+    fn from(slot: super::KeySlot) -> Self {
+        match slot {
+            super::KeySlot::Signature => Self::Signing,
+            super::KeySlot::Encryption => Self::Decryption,
+            super::KeySlot::Authentication => Self::Authentication,
         }
     }
 }
@@ -101,14 +109,7 @@ pub fn upload_key_to_card(
     ident: Option<&str>,
 ) -> Result<()> {
     let secret_key = parse_secret_key(secret_key_data)?;
-    let password = if key_password.is_empty() {
-        Password::empty()
-    } else {
-        Password::from(
-            std::str::from_utf8(key_password)
-                .map_err(|_| Error::Parse("Password must be valid UTF-8".to_string()))?,
-        )
-    };
+    let password = upload_password(key_password)?;
 
     let key_info = find_key_for_slot(&secret_key, &password, slot)?;
     upload_via_openpgp_card(key_info, slot, admin_pin, ident)
@@ -149,14 +150,7 @@ pub fn upload_primary_key_to_card(
     ident: Option<&str>,
 ) -> Result<()> {
     let secret_key = parse_secret_key(secret_key_data)?;
-    let password = if key_password.is_empty() {
-        Password::empty()
-    } else {
-        Password::from(
-            std::str::from_utf8(key_password)
-                .map_err(|_| Error::Parse("Password must be valid UTF-8".to_string()))?,
-        )
-    };
+    let password = upload_password(key_password)?;
 
     let key_info = extract_primary_key_info_for_slot(&secret_key, &password, slot)?;
     upload_via_openpgp_card(key_info, slot, admin_pin, ident)
@@ -197,14 +191,7 @@ pub fn upload_subkey_by_fingerprint(
     ident: Option<&str>,
 ) -> Result<()> {
     let secret_key = parse_secret_key(secret_key_data)?;
-    let password = if key_password.is_empty() {
-        Password::empty()
-    } else {
-        Password::from(
-            std::str::from_utf8(key_password)
-                .map_err(|_| Error::Parse("Password must be valid UTF-8".to_string()))?,
-        )
-    };
+    let password = upload_password(key_password)?;
 
     let key_info = find_subkey_by_fingerprint(&secret_key, &password, fingerprint, slot)?;
     upload_via_openpgp_card(key_info, slot, admin_pin, ident)
@@ -262,15 +249,7 @@ fn find_subkey_by_fingerprint(
                     "Subkey is not valid for this card slot".into(),
                 ));
             }
-            let timestamp = subkey.key.created_at().as_secs();
-            let fp_bytes = subkey.key.fingerprint().as_bytes().to_vec();
-
-            return Ok(subkey
-                .key
-                .unlock(password, |pub_p, priv_key| {
-                    extract_key_info(pub_p, priv_key, timestamp, fp_bytes.clone())
-                })
-                .map_err(|e| Error::Crypto(e.to_string()))??);
+            return unlock_subkey_info(subkey, password);
         }
     }
 
@@ -419,7 +398,7 @@ fn upload_via_openpgp_card(
     admin_pin: &[u8],
     ident: Option<&str>,
 ) -> Result<()> {
-    let key_type = slot.to_openpgp_key_type();
+    let key_type = slot.into();
 
     // Build the PrivateKeyMaterial
     let material = match key_info.key_material {
@@ -467,48 +446,17 @@ fn upload_via_openpgp_card(
     };
 
     // Connect to card
-    let backend = super::connection::get_card_backend(ident)?;
-    let mut card = Card::new(backend)
-        .map_err(|e| Error::Card(CardError::CommunicationError(e.to_string())))?;
-    let mut tx = card
-        .transaction()
-        .map_err(|e| Error::Card(CardError::CommunicationError(e.to_string())))?;
-
-    // Verify admin PIN and get admin card - zeroize the intermediate String
-    let pin_str = std::str::from_utf8(admin_pin).map_err(|_| {
-        Error::Card(CardError::InvalidData(
-            "Admin PIN must be valid UTF-8".to_string(),
-        ))
-    })?;
-    let mut pin_owned = pin_str.to_string();
-    let pin_secret: SecretString = pin_owned.clone().into();
-    zeroize::Zeroize::zeroize(&mut pin_owned);
-
-    let mut admin = tx
-        .as_admin_card(pin_secret)
-        .map_err(|e| Error::Card(CardError::from(e)))?;
-
-    // Import the key
-    admin.import_key(&uploadable, key_type).map_err(|e| {
-        Error::Card(CardError::CommunicationError(format!(
-            "Key import failed: {}",
-            e
-        )))
-    })?;
-
-    Ok(())
+    super::connection::with_admin_transaction(admin_pin, ident, |admin| {
+        admin.import_key(&uploadable, key_type)
+    })
 }
 
-// ---------------------------------------------------------------------------
-// Key parsing and extraction
-// ---------------------------------------------------------------------------
-
-/// Parse a secret key from armored or binary format
-fn parse_secret_key(data: &[u8]) -> Result<SignedSecretKey> {
-    crate::internal::parse_secret_key(data)
+fn upload_password(bytes: &[u8]) -> Result<Password> {
+    std::str::from_utf8(bytes)
+        .map(Password::from)
+        .map_err(|_| Error::Parse("Password must be valid UTF-8".into()))
 }
 
-/// Find the appropriate key material for the requested slot
 fn find_key_for_slot(
     secret_key: &SignedSecretKey,
     password: &Password,
@@ -620,16 +568,7 @@ fn find_signing_primary_key(
     let primary = &secret_key.primary_key;
     let pub_params = primary.public_params();
     if is_signing_algorithm(pub_params) {
-        let timestamp = primary.created_at().as_secs();
-        let fingerprint = primary.fingerprint().as_bytes().to_vec();
-
-        let info = primary
-            .unlock(password, |pub_p, priv_key| {
-                extract_key_info(pub_p, priv_key, timestamp, fingerprint.clone())
-            })
-            .map_err(|e| Error::Crypto(e.to_string()))??;
-
-        return Ok(info);
+        return extract_primary_key_info(secret_key, password);
     }
 
     Err(Error::Crypto("No signing-capable key found".to_string()))
@@ -652,32 +591,13 @@ fn find_encryption_key(secret_key: &SignedSecretKey, password: &Password) -> Res
             continue;
         };
 
-        let timestamp = subkey.key.created_at().as_secs();
-        let fingerprint = subkey.key.fingerprint().as_bytes().to_vec();
-
-        let info = subkey
-            .key
-            .unlock(password, |pub_p, priv_key| {
-                extract_key_info(pub_p, priv_key, timestamp, fingerprint.clone())
-            })
-            .map_err(|e| Error::Crypto(e.to_string()))??;
-
-        return Ok(info);
+        return unlock_subkey_info(subkey, password);
     }
 
     let primary = &secret_key.primary_key;
     let pub_params = primary.public_params();
     if is_encryption_algorithm(pub_params) {
-        let timestamp = primary.created_at().as_secs();
-        let fingerprint = primary.fingerprint().as_bytes().to_vec();
-
-        let info = primary
-            .unlock(password, |pub_p, priv_key| {
-                extract_key_info(pub_p, priv_key, timestamp, fingerprint.clone())
-            })
-            .map_err(|e| Error::Crypto(e.to_string()))??;
-
-        return Ok(info);
+        return extract_primary_key_info(secret_key, password);
     }
 
     Err(Error::Crypto("No encryption-capable key found".to_string()))
@@ -699,13 +619,6 @@ fn extract_primary_key_info(
         .map_err(|e| Error::Crypto(e.to_string()))?
         .map_err(|e| Error::Crypto(e.to_string()))
 }
-
-// OID constants matching openpgp-card's oid module
-const OID_ED25519: &[u8] = &[0x2B, 0x06, 0x01, 0x04, 0x01, 0xDA, 0x47, 0x0F, 0x01];
-const OID_CV25519: &[u8] = &[0x2B, 0x06, 0x01, 0x04, 0x01, 0x97, 0x55, 0x01, 0x05, 0x01];
-const OID_NIST_P256: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07];
-const OID_NIST_P384: &[u8] = &[0x2B, 0x81, 0x04, 0x00, 0x22];
-const OID_NIST_P521: &[u8] = &[0x2B, 0x81, 0x04, 0x00, 0x23];
 
 /// Normalize a Curve25519 public key to the 33-byte `0x40 || x` form that
 /// OpenPGP card firmware requires (spec v3.4.1 §B.5).
@@ -782,7 +695,7 @@ fn extract_key_info(
                 key_material: KeyMaterial::Ecc {
                     scalar: Zeroizing::new(ed_priv.to_bytes().to_vec()),
                     public_key,
-                    oid: OID_ED25519.to_vec(),
+                    oid: Curve::Ed25519.oid().to_vec(),
                     ecc_type: EccType::EdDSA,
                 },
             })
@@ -793,7 +706,7 @@ fn extract_key_info(
             key_material: KeyMaterial::Ecc {
                 scalar: Zeroizing::new(ed_priv.to_bytes().to_vec()),
                 public_key: ensure_curve25519_card_public_key_format(ed_pub.key.as_bytes())?,
-                oid: OID_ED25519.to_vec(),
+                oid: Curve::Ed25519.oid().to_vec(),
                 ecc_type: EccType::EdDSA,
             },
         }),
@@ -809,7 +722,7 @@ fn extract_key_info(
                     public_key: ensure_curve25519_card_public_key_format(
                         x25519_pub.key.as_bytes(),
                     )?,
-                    oid: OID_CV25519.to_vec(),
+                    oid: Curve::Curve25519.oid().to_vec(),
                     ecc_type: EccType::ECDH,
                 },
             })
@@ -828,7 +741,7 @@ fn extract_key_info(
                         key_material: KeyMaterial::Ecc {
                             scalar: Zeroizing::new(scalar_be),
                             public_key: ensure_curve25519_card_public_key_format(p.as_bytes())?,
-                            oid: OID_CV25519.to_vec(),
+                            oid: Curve::Curve25519.oid().to_vec(),
                             ecc_type: EccType::ECDH,
                         },
                     })
@@ -839,7 +752,7 @@ fn extract_key_info(
                     key_material: KeyMaterial::Ecc {
                         scalar: Zeroizing::new(ecdh_priv.to_bytes()),
                         public_key: p.to_sec1_bytes().to_vec(),
-                        oid: OID_NIST_P256.to_vec(),
+                        oid: Curve::NistP256r1.oid().to_vec(),
                         ecc_type: EccType::ECDH,
                     },
                 }),
@@ -849,7 +762,7 @@ fn extract_key_info(
                     key_material: KeyMaterial::Ecc {
                         scalar: Zeroizing::new(ecdh_priv.to_bytes()),
                         public_key: p.to_sec1_bytes().to_vec(),
-                        oid: OID_NIST_P384.to_vec(),
+                        oid: Curve::NistP384r1.oid().to_vec(),
                         ecc_type: EccType::ECDH,
                     },
                 }),
@@ -859,7 +772,7 @@ fn extract_key_info(
                     key_material: KeyMaterial::Ecc {
                         scalar: Zeroizing::new(ecdh_priv.to_bytes()),
                         public_key: p.to_sec1_bytes().to_vec(),
-                        oid: OID_NIST_P521.to_vec(),
+                        oid: Curve::NistP521r1.oid().to_vec(),
                         ecc_type: EccType::ECDH,
                     },
                 }),
@@ -909,7 +822,7 @@ fn extract_key_info(
                         key_material: KeyMaterial::Ecc {
                             scalar: Zeroizing::new(ecdsa_priv.to_bytes()),
                             public_key: key.to_sec1_point(false).as_bytes().to_vec(),
-                            oid: OID_NIST_P256.to_vec(),
+                            oid: Curve::NistP256r1.oid().to_vec(),
                             ecc_type: EccType::ECDSA,
                         },
                     })
@@ -922,7 +835,7 @@ fn extract_key_info(
                         key_material: KeyMaterial::Ecc {
                             scalar: Zeroizing::new(ecdsa_priv.to_bytes()),
                             public_key: key.to_sec1_point(false).as_bytes().to_vec(),
-                            oid: OID_NIST_P384.to_vec(),
+                            oid: Curve::NistP384r1.oid().to_vec(),
                             ecc_type: EccType::ECDSA,
                         },
                     })
@@ -935,7 +848,7 @@ fn extract_key_info(
                         key_material: KeyMaterial::Ecc {
                             scalar: Zeroizing::new(ecdsa_priv.to_bytes()),
                             public_key: key.to_sec1_point(false).as_bytes().to_vec(),
-                            oid: OID_NIST_P521.to_vec(),
+                            oid: Curve::NistP521r1.oid().to_vec(),
                             ecc_type: EccType::ECDSA,
                         },
                     })
@@ -1059,7 +972,7 @@ mod tests {
                 ..
             } => {
                 assert_eq!(ecc_type, EccType::EdDSA);
-                assert_eq!(oid, OID_ED25519);
+                assert_eq!(oid, Curve::Ed25519.oid());
                 assert_eq!(public_key.len(), 33);
                 assert_eq!(public_key[0], 0x40);
             }
@@ -1082,7 +995,7 @@ mod tests {
                 ..
             } => {
                 assert_eq!(ecc_type, EccType::ECDH);
-                assert_eq!(oid, OID_CV25519);
+                assert_eq!(oid, Curve::Curve25519.oid());
                 assert_eq!(public_key.len(), 33);
                 assert_eq!(public_key[0], 0x40);
             }
@@ -1114,7 +1027,7 @@ mod tests {
                 ..
             } => {
                 assert_eq!(ecc_type, EccType::ECDH);
-                assert_eq!(oid, OID_CV25519);
+                assert_eq!(oid, Curve::Curve25519.oid());
                 assert_eq!(public_key.len(), 33);
                 assert_eq!(public_key[0], 0x40);
             }

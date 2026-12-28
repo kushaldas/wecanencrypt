@@ -1,6 +1,6 @@
 [package]
 name = "wecanencrypt"
-version = "0.19.2"
+version = "0.20.0"
 edition = "2021"
 license = "MIT"
 description = "Simple Rust OpenPGP library for encryption, signing, and key management."
@@ -74,8 +74,12 @@ anyhow = "1.0.105"
 # Random number generation
 rand = "0.10"
 
-# Hex encoding (used in card module for fingerprints)
+# Temporary storage for streaming file operations
+tempfile = "3.27.0"
+
+# Fingerprint and SSH key encoding
 hex = "0.4.3"
+base64 = "0.23"
 
 # Crypto dependencies for SSH key export and card operations
 rsa = { version = "0.10", features = ["pkcs1v15"] }
@@ -112,7 +116,6 @@ card-backend-pcsc = { version = "0.5.2", optional = true }
 secrecy = { version = "0.10.3", optional = true }
 
 [dev-dependencies]
-tempfile = "3.27.0"
 hex-literal = "1.1.0"
 pretty_assertions = "1.4.1"
 testresult = "0.4.2"

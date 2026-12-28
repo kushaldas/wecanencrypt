@@ -119,7 +119,9 @@ mod decrypt;
 mod encrypt;
 mod key;
 mod keyring;
+mod merge;
 mod parse;
+mod renewal;
 mod sign;
 mod ssh;
 mod verify;
@@ -199,9 +201,9 @@ pub use key::{
 
 // Re-export keyring functions
 pub use keyring::{
-    export_keyring_armored, export_keyring_file, merge_keys, parse_keyring_bytes,
-    parse_keyring_file,
+    export_keyring_armored, export_keyring_file, parse_keyring_bytes, parse_keyring_file,
 };
+pub use merge::merge_keys;
 
 // Re-export SSH functions
 pub use ssh::{get_signing_pubkey, get_ssh_pubkey, ssh_sign_raw, SshHashAlgorithm, SshSignResult};
