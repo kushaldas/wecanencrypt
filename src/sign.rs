@@ -520,8 +520,7 @@ pub fn sign_file_cleartext(
 ) -> Result<()> {
     let data = std::fs::read(input.as_ref())?;
     let signed = sign_bytes_cleartext(secret_key, &data, password)?;
-    std::fs::write(output.as_ref(), signed)?;
-    Ok(())
+    crate::internal::write_message_file(output, |out| Ok(out.write_all(&signed)?))
 }
 
 /// Create a detached signature for a file.

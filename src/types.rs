@@ -512,8 +512,11 @@ pub struct KeyCipherDetails {
 
 /// Lightweight view of a key suitable for list rendering. Populated
 /// entirely from normalized SQL columns (schema v4+), with no OpenPGP
-/// parse on the hot path. See [`crate::KeyStore::list_keys_summary`] and
-/// [`crate::KeyStore::get_key_summary`].
+/// parse on the hot path.
+#[cfg_attr(
+    feature = "keystore",
+    doc = "See [`crate::KeyStore::list_keys_summary`] and [`crate::KeyStore::get_key_summary`]."
+)]
 #[derive(Debug, Clone)]
 pub struct KeySummary {
     /// Primary key fingerprint (hex).
@@ -538,11 +541,12 @@ pub struct KeySummary {
     pub revocation_time: Option<Timestamp>,
 }
 
-/// One UID in a [`KeySummary`]. This is deliberately thinner than
-/// [`UserIDInfo`] - it carries only what the SQL `user_ids` table
-/// caches (no revocation status, no third-party certifications),
-/// because callers who need those details already know to call
-/// [`crate::KeyStore::get_key_info`] / [`crate::KeyStore::get_key`].
+/// One UID in a [`KeySummary`]. The cached fields omit the revocation
+/// status and third-party certifications available in [`UserIDInfo`].
+#[cfg_attr(
+    feature = "keystore",
+    doc = "For details, use [`crate::KeyStore::get_key_info`] or [`crate::KeyStore::get_key`]."
+)]
 #[derive(Debug, Clone)]
 pub struct UserIdSummary {
     /// Raw UID string (e.g. `"Alice <alice@example.com>"`).

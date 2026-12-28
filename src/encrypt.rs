@@ -13,7 +13,7 @@
 use std::io::{BufReader, Read, Write};
 use std::path::Path;
 
-use pgp::composed::{Esk, Message, MessageBuilder, SignedPublicSubKey};
+use pgp::composed::{Esk, MessageBuilder, SignedPublicSubKey};
 use pgp::crypto::aead::{AeadAlgorithm, ChunkSize};
 use pgp::crypto::sym::SymmetricKeyAlgorithm;
 use pgp::packet::PublicKeyEncryptedSessionKey;
@@ -738,6 +738,9 @@ pub fn encrypt_reader_to_file<R: Read>(
 
 /// Get the key IDs that a message was encrypted for.
 ///
+/// This follows outer signatures to find the encrypted message without
+/// verifying those signatures. Unencrypted messages return an empty list.
+///
 /// # Arguments
 /// * `ciphertext` - The encrypted message (armored or binary)
 ///
@@ -758,11 +761,9 @@ pub fn bytes_encrypted_for(ciphertext: &[u8]) -> Result<Vec<String>> {
 }
 
 fn encrypted_for(input: &(impl MessageInput + ?Sized)) -> Result<Vec<String>> {
-    let Message::Encrypted { esk, .. } = input.checked_message()? else {
-        return Ok(Vec::new());
-    };
-    Ok(esk
-        .into_iter()
+    let message = input.checked_message()?;
+    Ok(crate::internal::message_esks(&message)?
+        .iter()
         .filter_map(|packet| {
             let Esk::PublicKeyEncryptedSessionKey(pkesk) = packet else {
                 return None;
@@ -780,6 +781,8 @@ fn encrypted_for(input: &(impl MessageInput + ?Sized)) -> Result<Vec<String>> {
 }
 
 /// Get the key IDs that a file was encrypted for.
+///
+/// Like [`bytes_encrypted_for`], this follows outer signatures without verifying them.
 ///
 /// # Arguments
 /// * `path` - Path to the encrypted file

@@ -264,10 +264,11 @@ impl BacksigCache {
         if !available {
             return Ok(BacksigCheck::BudgetExhausted);
         }
-        charge();
         let Some(normalized) = normalized_backsig(backsig, subkey) else {
             return Ok(BacksigCheck::Invalid);
         };
+        // A policy rejection requires no cryptographic verification.
+        charge();
         let result = normalized.verify_primary_key_binding(subkey, primary);
         self.checked.insert(fp.clone());
         self.entries
@@ -524,14 +525,16 @@ where
         if *remaining_attempts == 0 {
             return None;
         }
+        let Some(normalized) = normalized_backsig(backsig, subkey_key) else {
+            continue;
+        };
         *remaining_attempts -= 1;
         #[cfg(all(test, feature = "card"))]
         POLICY_BACKSIG_VERIFY_CALLS.with(|calls| calls.set(calls.get() + 1));
-        if normalized_backsig(backsig, subkey_key).is_some_and(|normalized| {
-            normalized
-                .verify_primary_key_binding(subkey_key, primary)
-                .is_ok()
-        }) {
+        if normalized
+            .verify_primary_key_binding(subkey_key, primary)
+            .is_ok()
+        {
             return Some(backsig);
         }
     }
@@ -1807,6 +1810,64 @@ mod tests {
     use pgp::types::{ExpirationDuration, Password};
     use std::num::NonZeroU32;
     use std::time::Duration;
+
+    #[cfg(feature = "pqc")]
+    #[test]
+    fn rejected_backsig_hashes_leave_an_attempt_for_the_valid_signature() {
+        let generated =
+            crate::create_key_v6_simple("", &["Alice"], CipherSuite::MlDsa65Ed25519).unwrap();
+        let secret = crate::internal::parse_secret_key(&generated.secret_key).unwrap();
+        let cert = secret.to_public_key();
+        let (subkey, valid) = cert
+            .public_subkeys
+            .iter()
+            .find_map(|sub| {
+                sub.signatures
+                    .iter()
+                    .flat_map(subkey_binding_embedded_signatures)
+                    .next()
+                    .map(|sig| (&sub.key, sig))
+            })
+            .unwrap();
+        let mut config = valid.config().unwrap().clone();
+        config.hash_alg = pgp::crypto::hash::HashAlgorithm::Sha1;
+        let rejected = Signature::from_config(
+            config,
+            valid.signed_hash_value().unwrap(),
+            valid.signature().unwrap().clone(),
+        )
+        .unwrap();
+
+        // A binding may carry its back-signature in the unhashed area.
+        let primary = &cert.primary_key;
+        let mut binding = SignatureConfig::from_key(
+            &mut rand::rng(),
+            &secret.primary_key,
+            SignatureType::SubkeyBinding,
+        )
+        .unwrap()
+        .sign_subkey_binding(&secret.primary_key, primary, &Password::empty(), subkey)
+        .unwrap();
+        for sig in [&rejected, &rejected, valid] {
+            let embedded = SubpacketData::EmbeddedSignature(Box::new(sig.clone()));
+            binding
+                .unhashed_subpacket_push(Subpacket::regular(embedded).unwrap())
+                .unwrap();
+        }
+        // Renewal and merge share a cache. Ordinary verification has its own budget.
+        let mut budget = RenewalBacksigBudget::new(1);
+        assert_eq!(
+            select_verified_renewal_backsig(primary, subkey, &binding, &mut budget).unwrap(),
+            Some(valid)
+        );
+        assert_eq!(budget.remaining_attempts, 0);
+        let mut attempts = 1;
+        assert_eq!(
+            verified_subkey_backsig_budgeted(primary, subkey, &binding, &mut attempts),
+            Some(valid)
+        );
+        assert_eq!(attempts, 0);
+    }
 
     #[test]
     fn uid_renewal_skips_packets_without_verified_self_certification() {

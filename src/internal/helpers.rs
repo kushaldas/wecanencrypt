@@ -20,24 +20,62 @@ pub(crate) fn armor_options(
     }
 }
 
-/// Stage streamed output so a signing or encryption failure leaves the destination
-/// intact, including when input and output refer to the same file.
+/// Publish only a complete file, even when input and output are the same path.
+/// Follow existing symlinks but refuse dangling links and non-regular targets.
 pub(crate) fn write_message_file(
     path: impl AsRef<std::path::Path>,
     write: impl FnOnce(&mut std::fs::File) -> Result<()>,
 ) -> Result<()> {
-    use std::io::Seek;
-    // Signed messages and verified output may contain plaintext. Keep their
-    // anonymous staging file on the destination filesystem.
+    use std::io::{Error as IoError, ErrorKind};
+
     let path = path.as_ref();
+    let resolved;
+    let (path, metadata) = match path.symlink_metadata() {
+        Ok(meta) if meta.is_symlink() => {
+            resolved = path.canonicalize()?;
+            (resolved.as_path(), Some(resolved.metadata()?))
+        }
+        Ok(meta) => (path, Some(meta)),
+        Err(e) if e.kind() == ErrorKind::NotFound => (path, None),
+        Err(e) => return Err(e.into()),
+    };
+    if let Some(meta) = &metadata {
+        if !meta.is_file() {
+            return Err(
+                IoError::new(ErrorKind::InvalidInput, "Output must be a regular file").into(),
+            );
+        }
+        // Rename permission on the directory alone must not grant write access.
+        if meta.permissions().readonly() {
+            return Err(IoError::new(ErrorKind::PermissionDenied, "Output is read-only").into());
+        }
+        std::fs::OpenOptions::new().write(true).open(path)?;
+    }
+
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| std::path::Path::new("."));
-    let mut file = tempfile::tempfile_in(dir)?;
-    write(&mut file)?;
-    file.rewind()?;
-    std::io::copy(&mut file, &mut std::fs::File::create(path)?)?;
+    let mut staged = tempfile::NamedTempFile::new_in(dir)?;
+    write(staged.as_file_mut())?;
+    // Keep plaintext private until authentication succeeds. Preserve ordinary
+    // access bits on replacement, never setuid/setgid bits on new content.
+    if let Some(meta) = &metadata {
+        let permissions = meta.permissions();
+        #[cfg(unix)]
+        let permissions = {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::Permissions::from_mode(permissions.mode() & 0o777)
+        };
+        staged.as_file().set_permissions(permissions)?;
+    }
+    staged.as_file().sync_all()?;
+    if metadata.is_some() {
+        staged.persist(path)
+    } else {
+        staged.persist_noclobber(path)
+    }
+    .map_err(|e| e.error)?;
     Ok(())
 }
 
@@ -556,6 +594,21 @@ fn decrypt_edata_bounded<'a>(
     check_message_packet_metadata(&decoded)?;
     pgp::composed::Message::from_bytes(Cursor::new(decoded))
         .map_err(|e| Error::Parse(e.to_string()))
+}
+
+/// Locate the session-key packets inside any outer signatures without
+/// consuming the message or implying that the signatures have been verified.
+pub(crate) fn message_esks<'a>(
+    mut message: &'a pgp::composed::Message<'_>,
+) -> std::io::Result<&'a [pgp::composed::Esk]> {
+    use pgp::composed::Message;
+    while let Message::Signed { reader, .. } = message {
+        message = reader.get_ref()?;
+    }
+    match message {
+        Message::Encrypted { esk, .. } => Ok(esk),
+        _ => Ok(&[]),
+    }
 }
 
 /// A repeatable input for packet preflight and parsing. Readers are consumed

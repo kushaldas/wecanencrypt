@@ -32,18 +32,8 @@ fn message_session_key(
     secret_key: &SignedSecretKey,
     password: &Password,
 ) -> Result<PlainSessionKey> {
-    let mut inner = message;
-    let esk = loop {
-        match inner {
-            Message::Encrypted { esk, .. } => break esk,
-            Message::Signed { reader, .. } => {
-                inner = reader
-                    .get_ref()
-                    .map_err(|_| Error::Crypto("Decryption failed".into()))?;
-            }
-            _ => return Err(Error::Crypto("Decryption failed".into())),
-        }
-    };
+    let esk = crate::internal::message_esks(message)
+        .map_err(|_| Error::Crypto("Decryption failed".into()))?;
     let empty_password = Password::empty();
     let mut selected = None;
     for packet in esk {
@@ -565,6 +555,27 @@ mod tests {
         prefix.extend_from_slice(ciphertext);
         prefix.extend_from_slice(&suffix);
         prefix
+    }
+
+    #[test]
+    fn recipient_discovery_follows_outer_signatures() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("signed.pgp");
+        for key in [
+            create_key_simple("pw", &["Alice"]).unwrap(),
+            create_key_v6_simple("pw", &["Bob"], CipherSuite::Cv25519Modern).unwrap(),
+        ] {
+            let secret = parse_secret_key(&key.secret_key).unwrap();
+            let ciphertext = encrypt_bytes(key.public_key.as_bytes(), b"hello", false).unwrap();
+            let expected = crate::bytes_encrypted_for(&ciphertext).unwrap();
+            assert_eq!(expected.len(), 1);
+            let signed = with_outer_signature(&secret, &ciphertext);
+            std::fs::write(&path, &signed).unwrap();
+            assert_eq!(crate::bytes_encrypted_for(&signed).unwrap(), expected);
+            assert_eq!(crate::file_encrypted_for(&path).unwrap(), expected);
+            let plain = sign_bytes(&key.secret_key, b"hello", "pw").unwrap();
+            assert!(crate::bytes_encrypted_for(&plain).unwrap().is_empty());
+        }
     }
 
     #[test]

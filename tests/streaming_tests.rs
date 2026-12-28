@@ -45,6 +45,77 @@ fn file_round_trips_preserve_binary_data_and_allow_same_path() {
 }
 
 #[test]
+fn detached_verification_distinguishes_read_errors_from_bad_signatures() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("data");
+    let key = create_key_simple("", &["Alice"]).unwrap();
+    let public = key.public_key.as_bytes();
+    fs::write(&path, b"signed").unwrap();
+    let sig = sign_file_detached(&key.secret_key, &path, "").unwrap();
+    fs::write(&path, b"changed").unwrap();
+    assert!(!verify_file_detached(public, &path, sig.as_bytes()).unwrap());
+    // On Linux the directory opens and rewinds successfully, then fails on read.
+    assert!(matches!(
+        verify_file_detached(public, dir.path(), sig.as_bytes()),
+        Err(wecanencrypt::Error::Io(_))
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn file_publication_replaces_the_target_and_preserves_the_link_and_mode() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let dir = tempdir().unwrap();
+    let target = dir.path().join("data");
+    let original = dir.path().join("original");
+    let link = dir.path().join("link");
+    fs::write(&target, b"original").unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+    fs::hard_link(&target, &original).unwrap();
+    symlink("data", &link).unwrap();
+
+    let key = create_key_simple("", &["Alice"]).unwrap();
+    sign_file(&key.secret_key, &link, &link, "").unwrap();
+    assert_eq!(fs::read(&original).unwrap(), b"original");
+    assert!(link.is_symlink());
+    assert_eq!(
+        target.metadata().unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+    assert!(verify_file(key.public_key.as_bytes(), &link).unwrap());
+}
+
+#[test]
+#[cfg(unix)]
+fn file_publication_respects_read_only_files_and_dangling_links() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("output");
+    let link = dir.path().join("link");
+    let key = create_key_simple("", &["Alice"]).unwrap();
+    let encrypt = |output: &std::path::Path| {
+        encrypt_reader_to_file(&[key.public_key.as_bytes()], &b"data"[..], output, false)
+    };
+    symlink("output", &link).unwrap();
+    assert!(matches!(encrypt(&link), Err(wecanencrypt::Error::Io(_))));
+    assert!(link.is_symlink());
+    assert!(!path.exists());
+
+    fs::write(&path, b"preserve").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+    for output in [&path, &link] {
+        assert!(matches!(
+            encrypt(output),
+            Err(wecanencrypt::Error::Io(e)) if e.kind() == io::ErrorKind::PermissionDenied
+        ));
+    }
+    assert_eq!(fs::read(&path).unwrap(), b"preserve");
+    assert!(link.is_symlink());
+}
+
+#[test]
 fn failed_operations_leave_destination_untouched() {
     struct BrokenReader;
     impl Read for BrokenReader {

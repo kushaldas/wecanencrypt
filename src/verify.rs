@@ -135,7 +135,11 @@ impl SignedData<'_, '_> {
             Self::Bytes(data) => sig.verify(key, *data).is_ok(),
             Self::File(file) => {
                 file.rewind()?;
-                sig.verify(key, BufReader::new(file)).is_ok()
+                match sig.verify(key, BufReader::new(file)) {
+                    Ok(()) => true,
+                    Err(pgp::errors::Error::IO { source, .. }) => return Err(Error::Io(source)),
+                    Err(_) => false,
+                }
             }
         })
     }
@@ -252,6 +256,8 @@ pub fn verify_and_extract_file(
 }
 
 /// Verify a detached signature on a file.
+///
+/// File open, seek and read failures return [`Error::Io`].
 ///
 /// # Arguments
 /// * `signer_key` - The signer's public key

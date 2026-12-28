@@ -32,6 +32,19 @@
 //! assert_eq!(plaintext, b"Hello!");
 //! ```
 //!
+//! ## File output
+//!
+//! File signing, encryption, decryption, verified extraction and keyring export
+//! write to a temporary file in the destination directory. After success they
+//! replace the destination atomically, so input and output can share a path.
+//! The directory must be writable and have room for the staged file.
+//!
+//! An existing symlink must resolve to a writable regular file. Replacement
+//! preserves the symlink and replaces its target. Other hard links continue
+//! to refer to the original file. On Unix, new files are private by default
+//! and replacements keep the original read, write and execute bits. Ownership
+//! and access control lists may change.
+//!
 //! ## Key Versions
 //!
 //! [`create_key_simple`] and [`create_key`] produce broadly compatible V4
