@@ -258,6 +258,11 @@ A custom VKS must be trusted to enforce that policy. The response carries no
 separate proof of mailbox control. WKD relies on the email domain's publication
 policy. Neither lookup falls back to the other.
 
+WKD connects directly over HTTPS and ignores system proxy settings.
+For both the initial lookup and each redirect, WKD rejects non-global IP
+literals and DNS answers that contain any non-global address. It uses the
+checked addresses to connect and keeps the original hostname for TLS.
+
 Email lookups through VKS, WKD and DANE require a matching User ID with a
 current self-certification and no verified self-revocation. They exclude
 revoked or expired primary keys. The returned certificate keeps all User IDs

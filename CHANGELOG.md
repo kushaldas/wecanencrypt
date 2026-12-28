@@ -15,9 +15,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     and question section on both UDP and TCP DNS answers, set EDNS0 `DO` and
     query `AD` bits, add TCP/UDP write timeouts, and bracket IPv6 resolver
     addresses properly from `/etc/resolv.conf`, `scutil`, and PowerShell.
-  - Restrict WKD (`fetch_key_by_email`) redirects to HTTPS targets on globally
-    routable non-local hosts (blocking HTTPS-to-HTTP downgrades, `localhost`,
-    non-global IP literals, embedded credentials, and excessive redirect hops).
+  - Require direct HTTPS connections for WKD (`fetch_key_by_email`) and
+    its redirects. Reject non-global IP literals and DNS answers containing
+    non-global addresses. Connect using the checked addresses without a
+    second lookup or a system proxy. Reject embedded credentials,
+    `localhost`, and more than five redirects.
   - Require `https://` for remote VKS keyserver URLs (permitting plaintext
     `http://` only for loopback hosts such as `127.0.0.1`, `::1`, and
     `localhost`).

@@ -173,10 +173,9 @@ fn is_loopback_host(url: &reqwest::Url) -> bool {
     normalized.eq_ignore_ascii_case("localhost")
 }
 
-/// Validate a redirect target during WKD lookup: require HTTPS, cap hops, and
-/// reject non-global IP literals, `localhost`, and embedded credentials.
+/// Check both initial URLs and redirects. The connector skips DNS for IP literals.
 #[cfg(feature = "network")]
-fn validate_wkd_redirect_target(
+fn validate_wkd_target(
     url: &reqwest::Url,
     previous_count: usize,
 ) -> std::result::Result<(), &'static str> {
@@ -185,13 +184,13 @@ fn validate_wkd_redirect_target(
         return Err("too many WKD redirects");
     }
     if url.scheme() != "https" {
-        return Err("WKD redirect must use HTTPS");
+        return Err("WKD target must use HTTPS");
     }
     if !url.username().is_empty() || url.password().is_some() {
-        return Err("WKD redirect must not contain credentials");
+        return Err("WKD target must not contain credentials");
     }
     let Some(host) = url.host_str() else {
-        return Err("WKD redirect missing host");
+        return Err("WKD target missing host");
     };
     let unbracketed = host
         .strip_prefix('[')
@@ -199,7 +198,7 @@ fn validate_wkd_redirect_target(
         .unwrap_or(host);
     if let Ok(ip) = unbracketed.parse::<std::net::IpAddr>() {
         if is_non_global_ip(ip) {
-            return Err("WKD redirect to non-global IP address is forbidden");
+            return Err("WKD request to non-global IP address is forbidden");
         }
         return Ok(());
     }
@@ -209,7 +208,7 @@ fn validate_wkd_redirect_target(
             .rsplit_once('.')
             .is_some_and(|(_, tld)| tld.eq_ignore_ascii_case("localhost"))
     {
-        return Err("WKD redirect to localhost is forbidden");
+        return Err("WKD request to localhost is forbidden");
     }
     Ok(())
 }
@@ -217,24 +216,69 @@ fn validate_wkd_redirect_target(
 #[cfg(feature = "network")]
 fn wkd_redirect_policy() -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(|attempt| {
-        match validate_wkd_redirect_target(attempt.url(), attempt.previous().len()) {
+        match validate_wkd_target(attempt.url(), attempt.previous().len()) {
             Ok(()) => attempt.follow(),
             Err(reason) => attempt.error(reason),
         }
     })
 }
 
+/// Validate the entire answer before reqwest can try any of its addresses.
+/// The connector receives those same addresses, with no second DNS lookup.
 #[cfg(feature = "network")]
-fn fetch_wkd_urls(urls: &[String], email: &str) -> Result<Vec<u8>> {
-    let client = reqwest::blocking::Client::builder()
+struct WkdResolver<F>(F);
+
+#[cfg(feature = "network")]
+impl<F, Fut> reqwest::dns::Resolve for WkdResolver<F>
+where
+    F: Fn(reqwest::dns::Name) -> Fut + Send + Sync,
+    Fut: std::future::Future<Output = std::io::Result<Vec<std::net::SocketAddr>>> + Send + 'static,
+{
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let lookup = (self.0)(name);
+        Box::pin(async move {
+            let addresses = lookup.await?;
+            if addresses.is_empty() || addresses.iter().any(|addr| is_non_global_ip(addr.ip())) {
+                return Err("WKD requires exclusively global DNS addresses".into());
+            }
+            Ok(Box::new(addresses.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+#[cfg(feature = "network")]
+async fn lookup_wkd_host(name: reqwest::dns::Name) -> std::io::Result<Vec<std::net::SocketAddr>> {
+    // Let reqwest supply the port from the original HTTPS URL.
+    Ok(tokio::net::lookup_host((name.as_str(), 0)).await?.collect())
+}
+
+#[cfg(feature = "network")]
+fn wkd_client<F>(resolver: WkdResolver<F>) -> Result<reqwest::blocking::Client>
+where
+    WkdResolver<F>: reqwest::dns::Resolve + 'static,
+{
+    reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
+        // A proxy could resolve the destination independently of our resolver.
+        .no_proxy()
+        .dns_resolver(std::sync::Arc::new(resolver))
         .redirect(wkd_redirect_policy())
         .build()
-        .map_err(|e| Error::Network(e.to_string()))?;
+        .map_err(|e| Error::Network(e.to_string()))
+}
 
+#[cfg(feature = "network")]
+fn fetch_wkd_urls(urls: &[String], email: &str) -> Result<Vec<u8>> {
+    let client = wkd_client(WkdResolver(lookup_wkd_host))?;
     let mut last_error = None;
 
     for url in urls {
+        let url =
+            reqwest::Url::parse(url).map_err(|_| Error::InvalidInput("Invalid WKD URL".into()))?;
+        if let Err(reason) = validate_wkd_target(&url, 0) {
+            last_error = Some(reason.to_string());
+            continue;
+        }
         match client.get(url).send() {
             Ok(response) if response.status() == reqwest::StatusCode::OK => {
                 return directory_email_key([read_response_limited(response)?], email);
@@ -257,7 +301,9 @@ fn fetch_wkd_urls(urls: &[String], email: &str) -> Result<Vec<u8>> {
 ///
 /// WKD is a standard for distributing OpenPGP keys via HTTPS. It uses the
 /// domain from the email address to construct URLs where keys can be found.
-/// Redirects are restricted to HTTPS targets on non-local hosts.
+/// Initial requests and redirects use direct HTTPS connections without system
+/// proxies. WKD rejects non-global IP literals and DNS answers containing any
+/// non-global address.
 ///
 /// # Arguments
 /// * `email` - Email address to look up
@@ -1677,7 +1723,7 @@ mod tests {
         for raw in allowed {
             let url = reqwest::Url::parse(raw).unwrap();
             assert!(
-                validate_wkd_redirect_target(&url, 1).is_ok(),
+                validate_wkd_target(&url, 1).is_ok(),
                 "expected allowed WKD redirect: {raw}"
             );
         }
@@ -1720,7 +1766,7 @@ mod tests {
         for raw in blocked {
             let url = reqwest::Url::parse(raw).unwrap();
             assert!(
-                validate_wkd_redirect_target(&url, 1).is_err(),
+                validate_wkd_target(&url, 1).is_err(),
                 "expected blocked WKD redirect: {raw}"
             );
         }
@@ -1730,10 +1776,52 @@ mod tests {
     #[cfg(feature = "network")]
     fn wkd_redirect_limit_allows_five_hops_and_rejects_the_sixth() {
         let url = reqwest::Url::parse("https://wkd.example.org/key").unwrap();
-        assert_eq!(validate_wkd_redirect_target(&url, 5), Ok(()));
+        assert_eq!(validate_wkd_target(&url, 5), Ok(()));
+        assert_eq!(validate_wkd_target(&url, 6), Err("too many WKD redirects"));
+    }
+
+    #[test]
+    #[cfg(feature = "network")]
+    fn wkd_resolver_returns_only_the_checked_answer_and_rechecks_each_lookup() {
+        use reqwest::dns::Resolve;
+        use std::net::SocketAddr;
+
+        let public: SocketAddr = "93.184.216.34:0".parse().unwrap();
+        let public_v6: SocketAddr = "[2606:2800:220:1:248:1893:25c8:1946]:0".parse().unwrap();
+        let private: SocketAddr = "10.0.0.1:0".parse().unwrap();
+        let answer = std::sync::Mutex::new(vec![public, public_v6]);
+        let resolver = WkdResolver(|_| std::future::ready(Ok(answer.lock().unwrap().clone())));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let resolve = || runtime.block_on(resolver.resolve("wkd.example.org".parse().unwrap()));
+        assert_eq!(resolve().unwrap().collect::<Vec<_>>(), [public, public_v6]);
+        for blocked in [
+            vec![private],
+            vec![public, private],
+            vec![private, public_v6],
+            vec!["[::1]:0".parse().unwrap()],
+            vec!["[::ffff:127.0.0.1]:0".parse().unwrap()],
+            vec![],
+        ] {
+            *answer.lock().unwrap() = blocked.clone();
+            assert!(resolve().is_err(), "unexpectedly accepted {blocked:?}");
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "network")]
+    fn wkd_rejects_initial_non_global_literals_before_connecting() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("https://{}/wkd", listener.local_addr().unwrap());
+        assert!(matches!(
+            fetch_wkd_urls(&[url], "alice@example.org"),
+            Err(Error::Network(message)) if message.contains("non-global")
+        ));
         assert_eq!(
-            validate_wkd_redirect_target(&url, 6),
-            Err("too many WKD redirects")
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
         );
     }
 
@@ -1774,44 +1862,73 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
     }
 
-    #[test]
     #[cfg(feature = "network")]
-    fn wkd_client_refuses_http_downgrade_and_loopback_redirects() {
+    fn wkd_redirect_error(client: &reqwest::blocking::Client, location: &str) -> reqwest::Error {
         use std::io::{BufRead, BufReader, Write};
         use std::net::TcpListener;
 
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/wkd", listener.local_addr().unwrap());
+        std::thread::scope(|scope| {
+            let server = scope.spawn(|| {
+                let mut socket = accept_wkd_client(&listener, std::time::Duration::from_secs(5))
+                    .expect("waiting for WKD request");
+                let mut lines = BufReader::new(&socket).lines();
+                for line in &mut lines {
+                    if line.unwrap().is_empty() {
+                        break;
+                    }
+                }
+                write!(
+                    socket,
+                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+            });
+            // Only the test's origin skips the initial HTTPS and IP checks.
+            let err = client.get(url).send().unwrap_err();
+            server.join().unwrap();
+            err
+        })
+    }
+
+    #[test]
+    #[cfg(feature = "network")]
+    fn wkd_client_refuses_http_downgrade_and_loopback_redirects() {
+        let client = wkd_client(WkdResolver(lookup_wkd_host)).unwrap();
         for location in [
             "http://openpgpkey.example.org/downgraded",
             "https://127.0.0.1/ssrf",
             "https://169.254.169.254/latest/meta-data/",
         ] {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let url = format!("http://{}/wkd", listener.local_addr().unwrap());
-            std::thread::scope(|scope| {
-                let server = scope.spawn(|| {
-                    let mut socket =
-                        accept_wkd_client(&listener, std::time::Duration::from_secs(5))
-                            .expect("waiting for WKD request");
-                    let mut lines = BufReader::new(&socket).lines();
-                    for line in &mut lines {
-                        if line.unwrap().is_empty() {
-                            break;
-                        }
-                    }
-                    write!(
-                        socket,
-                        "HTTP/1.1 302 Found\r\nLocation: {location}\r\nConnection: close\r\n\r\n"
-                    )
-                    .unwrap();
-                });
-                let err = fetch_wkd_urls(&[url], "alice@example.org").unwrap_err();
-                server.join().unwrap();
-                assert!(
-                    matches!(err, Error::Network(_)),
-                    "redirect to {location} must fail as network error, got: {err:?}"
-                );
-            });
+            let err = wkd_redirect_error(&client, location);
+            assert!(
+                err.is_redirect(),
+                "expected redirect rejection for {location}: {err:?}"
+            );
         }
+    }
+
+    #[test]
+    #[cfg(feature = "network")]
+    fn wkd_client_blocks_resolved_loopback_before_connecting_on_first_request_and_redirect() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (sender, calls) = std::sync::mpsc::channel();
+        let client = wkd_client(WkdResolver(move |name: reqwest::dns::Name| {
+            sender.send(name.as_str().to_owned()).unwrap();
+            std::future::ready(Ok(vec![addr]))
+        }))
+        .unwrap();
+        let url = format!("https://wkd.example.org:{}/key", addr.port());
+        assert!(client.get(&url).send().unwrap_err().is_dns());
+        assert!(wkd_redirect_error(&client, &url).is_dns());
+        assert_eq!(calls.try_iter().collect::<Vec<_>>(), ["wkd.example.org"; 2]);
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
 
     #[test]
