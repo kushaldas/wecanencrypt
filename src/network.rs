@@ -125,6 +125,9 @@ fn is_non_global_ip(ip: std::net::IpAddr) -> bool {
                 || v4.is_documentation()
                 || octets[0] == 0
                 || (octets[0] == 100 && (octets[1] & 0xc0) == 64)
+                // 192.0.0.0/24 except the PCP and TURN anycast addresses.
+                || (octets[..3] == [192, 0, 0] && !matches!(octets[3], 9 | 10))
+                || matches!(octets, [198, 18 | 19, ..]) // 198.18.0.0/15 benchmarking
                 || octets[0] >= 240
         }
         std::net::IpAddr::V6(v6) => {
@@ -137,6 +140,9 @@ fn is_non_global_ip(ip: std::net::IpAddr) -> bool {
                 || v6.is_multicast()
                 || (segments[0] & 0xfe00) == 0xfc00
                 || (segments[0] & 0xffc0) == 0xfe80
+                || (segments[0] & 0xffc0) == 0xfec0 // fec0::/10 site-local
+                || segments[..4] == [0x100, 0, 0, 0] // 100::/64 discard-only
+                || segments[..3] == [0x2001, 2, 0] // 2001:2::/48 benchmarking
                 || (segments[0] == 0x2001 && segments[1] == 0x0db8)
         }
     }
@@ -1652,6 +1658,13 @@ mod tests {
         let allowed = [
             "https://wkd.provider.example/.well-known/openpgpkey/example.org/hu/abc",
             "https://93.184.216.34/.well-known/openpgpkey/hu/abc",
+            "https://192.0.0.9/",
+            "https://192.0.0.10/",
+            "https://[::ffff:192.0.0.9]/",
+            "https://[::ffff:192.0.0.10]/",
+            "https://198.17.255.255/",
+            "https://198.20.0.0/",
+            "https://[2001:3::1]/",
             "https://[2606:2800:220:1:248:1893:25c8:1946]/.well-known/openpgpkey/hu/abc",
         ];
         for raw in allowed {
@@ -1676,11 +1689,24 @@ mod tests {
             "https://192.168.1.1/internal",
             "https://169.254.169.254/latest/meta-data/",
             "https://100.64.0.1/cgnat",
+            "https://192.0.0.8/",
+            "https://192.0.0.11/",
+            "https://192.0.0.255/",
+            "https://198.18.0.0/",
+            "https://198.19.255.255/",
             "https://0.0.0.0/",
             "https://[::1]/",
             "https://[fe80::1]/",
+            "https://[fec0::1]/",
+            "https://[feff:ffff:ffff:ffff:ffff:ffff:ffff:ffff]/",
+            "https://[2001:2::1]/",
+            "https://[2001:2:0:ffff:ffff:ffff:ffff:ffff]/",
+            "https://[100::1]/",
+            "https://[100::ffff:ffff:ffff:ffff]/",
             "https://[fc00::1]/",
             "https://[::ffff:127.0.0.1]/",
+            "https://[::ffff:192.0.0.8]/",
+            "https://[::ffff:198.19.0.1]/",
             "https://localhost/key",
             "https://sub.localhost./key",
         ];
