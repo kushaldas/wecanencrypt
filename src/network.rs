@@ -105,10 +105,150 @@ fn encode_public_key(key: &SignedPublicKey, armored: bool) -> Result<Vec<u8>> {
     }
 }
 
+/// Maximum number of HTTPS redirects followed during a WKD lookup.
+#[cfg(feature = "network")]
+const MAX_WKD_REDIRECTS: usize = 5;
+
+/// Return true if `ip` is loopback, private, link-local, unspecified, or
+/// otherwise not globally routable (used to block WKD SSRF redirects).
+#[cfg(feature = "network")]
+fn is_non_global_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_documentation()
+                || octets[0] == 0
+                || (octets[0] == 100 && (octets[1] & 0xc0) == 64)
+                || octets[0] >= 240
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_non_global_ip(std::net::IpAddr::V4(v4));
+            }
+            let segments = v6.segments();
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (segments[0] & 0xfe00) == 0xfc00
+                || (segments[0] & 0xffc0) == 0xfe80
+                || (segments[0] == 0x2001 && segments[1] == 0x0db8)
+        }
+    }
+}
+
+/// Return true if `url` points at a loopback host (`127.0.0.0/8`, `::1`,
+/// IPv4-mapped loopback, or `localhost`).
+#[cfg(feature = "network")]
+fn is_loopback_host(url: &reqwest::Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let unbracketed = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(ip) = unbracketed.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => v4.is_loopback(),
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+            }
+        };
+    }
+    let normalized = host.trim_end_matches('.');
+    normalized.eq_ignore_ascii_case("localhost")
+}
+
+/// Validate a redirect target during WKD lookup: require HTTPS, cap hops, and
+/// reject non-global IP literals, `localhost`, and embedded credentials.
+#[cfg(feature = "network")]
+fn validate_wkd_redirect_target(
+    url: &reqwest::Url,
+    previous_count: usize,
+) -> std::result::Result<(), &'static str> {
+    if previous_count >= MAX_WKD_REDIRECTS {
+        return Err("too many WKD redirects");
+    }
+    if url.scheme() != "https" {
+        return Err("WKD redirect must use HTTPS");
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("WKD redirect must not contain credentials");
+    }
+    let Some(host) = url.host_str() else {
+        return Err("WKD redirect missing host");
+    };
+    let unbracketed = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(ip) = unbracketed.parse::<std::net::IpAddr>() {
+        if is_non_global_ip(ip) {
+            return Err("WKD redirect to non-global IP address is forbidden");
+        }
+        return Ok(());
+    }
+    let normalized = host.trim_end_matches('.');
+    if normalized.eq_ignore_ascii_case("localhost")
+        || normalized
+            .rsplit_once('.')
+            .is_some_and(|(_, tld)| tld.eq_ignore_ascii_case("localhost"))
+    {
+        return Err("WKD redirect to localhost is forbidden");
+    }
+    Ok(())
+}
+
+#[cfg(feature = "network")]
+fn wkd_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        match validate_wkd_redirect_target(attempt.url(), attempt.previous().len()) {
+            Ok(()) => attempt.follow(),
+            Err(reason) => attempt.error(reason),
+        }
+    })
+}
+
+#[cfg(feature = "network")]
+fn fetch_wkd_urls(urls: &[String], email: &str) -> Result<Vec<u8>> {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .redirect(wkd_redirect_policy())
+        .build()
+        .map_err(|e| Error::Network(e.to_string()))?;
+
+    let mut last_error = None;
+
+    for url in urls {
+        match client.get(url).send() {
+            Ok(response) if response.status() == reqwest::StatusCode::OK => {
+                return directory_email_key([read_response_limited(response)?], email);
+            }
+            Ok(response) if response.status() == reqwest::StatusCode::NOT_FOUND => {}
+            Ok(response) => {
+                last_error = Some(format!("WKD lookup failed (HTTP {})", response.status()))
+            }
+            Err(err) => last_error = Some(err.without_url().to_string()),
+        }
+    }
+
+    match last_error {
+        Some(message) => Err(Error::Network(message)),
+        None => Err(Error::KeyNotFound(format!("No WKD key for {email}"))),
+    }
+}
+
 /// Fetch a key from Web Key Directory (WKD) by email address.
 ///
 /// WKD is a standard for distributing OpenPGP keys via HTTPS. It uses the
 /// domain from the email address to construct URLs where keys can be found.
+/// Redirects are restricted to HTTPS targets on non-local hosts.
 ///
 /// # Arguments
 /// * `email` - Email address to look up
@@ -135,31 +275,7 @@ pub fn fetch_key_by_email(email: &str) -> Result<Vec<u8>> {
 
     // Try advanced method first, then direct method
     let urls = wkd_urls(&local, &domain);
-
-    let client = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .map_err(|e| Error::Network(e.to_string()))?;
-
-    let mut last_error = None;
-
-    for url in urls {
-        match client.get(&url).send() {
-            Ok(response) if response.status() == reqwest::StatusCode::OK => {
-                return directory_email_key([read_response_limited(response)?], email);
-            }
-            Ok(response) if response.status() == reqwest::StatusCode::NOT_FOUND => {}
-            Ok(response) => {
-                last_error = Some(format!("WKD lookup failed (HTTP {})", response.status()))
-            }
-            Err(err) => last_error = Some(err.without_url().to_string()),
-        }
-    }
-
-    match last_error {
-        Some(message) => Err(Error::Network(message)),
-        None => Err(Error::KeyNotFound(format!("No WKD key for {email}"))),
-    }
+    fetch_wkd_urls(&urls, email)
 }
 
 /// Fetch a public certificate by primary or bound subkey fingerprint via VKS.
@@ -348,6 +464,31 @@ fn encode_component(value: &str) -> String {
     utf8_percent_encode(value, RESERVED).to_string()
 }
 
+/// Validate a VKS base URL: require HTTPS for all remote keyservers, permitting
+/// plaintext HTTP only for loopback hosts (`127.0.0.0/8`, `::1`, `localhost`).
+#[cfg(feature = "network")]
+fn validate_vks_base_url(server: &str) -> Result<reqwest::Url> {
+    let url = reqwest::Url::parse(server)
+        .map_err(|_| Error::InvalidInput("Invalid VKS server URL".into()))?;
+    if url.query().is_some()
+        || url.fragment().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.host_str().is_none()
+    {
+        return Err(Error::InvalidInput("Invalid VKS base URL".into()));
+    }
+    match url.scheme() {
+        "https" => Ok(url),
+        "http" if is_loopback_host(&url) => Ok(url),
+        "http" => Err(Error::InvalidInput(
+            "VKS server URL must use HTTPS (plaintext HTTP is only permitted for loopback hosts)"
+                .into(),
+        )),
+        _ => Err(Error::InvalidInput("Expected an HTTPS VKS base URL".into())),
+    }
+}
+
 /// Keep lookups on the chosen VKS endpoint. A redirect could bypass the
 /// server's by-email publication policy or disclose the query elsewhere.
 #[cfg(feature = "network")]
@@ -357,16 +498,7 @@ fn vks_get(
     value: &str,
 ) -> Result<(SignedPublicKey, bool)> {
     let server = keyserver.unwrap_or("https://keys.openpgp.org");
-    let mut url = reqwest::Url::parse(server)
-        .map_err(|_| Error::InvalidInput("Invalid VKS server URL".into()))?;
-    if !matches!(url.scheme(), "http" | "https")
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        return Err(Error::InvalidInput(
-            "Expected an HTTP(S) VKS base URL".into(),
-        ));
-    }
+    let mut url = validate_vks_base_url(server)?;
     url.set_path(&format!(
         "{}/vks/v1/{endpoint}/{}",
         url.path().trim_end_matches('/'),
@@ -524,6 +656,39 @@ fn openpgpkey_name(local: &str, domain: &str) -> String {
     format!("{}._openpgpkey.{}", hex, domain)
 }
 
+/// Format a raw resolver IP or socket address as a valid `SocketAddr` string
+/// (defaulting to port 53 and properly bracketing IPv6 addresses).
+#[cfg(feature = "dane")]
+fn format_resolver_addr(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(sock) = trimmed.parse::<std::net::SocketAddr>() {
+        return Some(sock.to_string());
+    }
+    if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+        return Some(std::net::SocketAddr::new(ip, 53).to_string());
+    }
+    None
+}
+
+/// Parse the first usable nameserver from `/etc/resolv.conf` content.
+#[cfg(feature = "dane")]
+fn parse_resolv_conf_resolver(contents: &str) -> Option<String> {
+    for line in contents.lines() {
+        let line = line.trim();
+        if !line.starts_with('#') && line.starts_with("nameserver") {
+            if let Some(addr) = line.split_whitespace().nth(1) {
+                if let Some(formatted) = format_resolver_addr(addr) {
+                    return Some(formatted);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Get the system's configured DNS resolver address.
 ///
 /// Reads the system DNS configuration in a platform-appropriate way:
@@ -538,13 +703,8 @@ fn get_system_resolver() -> String {
     #[cfg(unix)]
     {
         if let Ok(contents) = std::fs::read_to_string("/etc/resolv.conf") {
-            for line in contents.lines() {
-                let line = line.trim();
-                if !line.starts_with('#') && line.starts_with("nameserver") {
-                    if let Some(addr) = line.split_whitespace().nth(1) {
-                        return format!("{}:53", addr);
-                    }
-                }
+            if let Some(resolved) = parse_resolv_conf_resolver(&contents) {
+                return resolved;
             }
         }
     }
@@ -558,11 +718,10 @@ fn get_system_resolver() -> String {
             for line in stdout.lines() {
                 let trimmed = line.trim();
                 if trimmed.starts_with("nameserver[") {
-                    // Format: "nameserver[0] : 10.64.0.1"
-                    if let Some(addr) = trimmed.split(':').nth(1) {
-                        let addr = addr.trim();
-                        if !addr.is_empty() {
-                            return format!("{}:53", addr);
+                    // Format: "nameserver[0] : 10.64.0.1" or "nameserver[0] : 2001:4860:4860::8888"
+                    if let Some((_, addr)) = trimmed.split_once(':') {
+                        if let Some(formatted) = format_resolver_addr(addr) {
+                            return formatted;
                         }
                     }
                 }
@@ -580,9 +739,9 @@ fn get_system_resolver() -> String {
             ])
             .output()
         {
-            let addr = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            if !addr.is_empty() {
-                return format!("{}:53", addr);
+            let addr = String::from_utf8_lossy(&output.stdout);
+            if let Some(formatted) = format_resolver_addr(&addr) {
+                return formatted;
             }
         }
     }
@@ -591,51 +750,106 @@ fn get_system_resolver() -> String {
     "1.1.1.1:53".to_string()
 }
 
+/// Verify that a DNS response matches our query transaction ID, message type,
+/// opcode, and question section (name, `OPENPGPKEY` type, and `IN` class).
+#[cfg(feature = "dane")]
+fn validate_dns_response(
+    response: &hickory_proto::op::Message,
+    expected_id: u16,
+    expected_name: &hickory_proto::rr::Name,
+) -> Result<()> {
+    use hickory_proto::op::{MessageType, OpCode};
+    use hickory_proto::rr::{DNSClass, RecordType};
+
+    if response.metadata.id != expected_id {
+        return Err(Error::Network(
+            "DNS response transaction ID does not match query".into(),
+        ));
+    }
+    if response.metadata.message_type != MessageType::Response {
+        return Err(Error::Network(
+            "DNS packet is not a valid response message".into(),
+        ));
+    }
+    if response.metadata.op_code != OpCode::Query {
+        return Err(Error::Network("Unexpected DNS response opcode".into()));
+    }
+    if response.queries.len() != 1 {
+        return Err(Error::Network(
+            "DNS response question count does not match query".into(),
+        ));
+    }
+    let question = &response.queries[0];
+    if question.name() != expected_name
+        || question.query_type() != RecordType::OPENPGPKEY
+        || question.query_class() != DNSClass::IN
+    {
+        return Err(Error::Network(
+            "DNS response question does not match query".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Send a DNS query over UDP, falling back to TCP if the response is truncated.
 #[cfg(feature = "dane")]
 fn dns_query(name: &str, resolver: &str) -> Result<Vec<Vec<u8>>> {
-    use hickory_proto::op::{Message, MessageType, OpCode, Query};
+    use hickory_proto::op::{Edns, Message, MessageType, OpCode, Query, ResponseCode};
     use hickory_proto::rr::{Name, RecordType};
     use hickory_proto::serialize::binary::BinDecodable;
-    use std::net::UdpSocket;
+    use std::net::{SocketAddr, UdpSocket};
     use std::str::FromStr;
     use std::time::Duration;
 
-    let dns_name = Name::from_str(name)
+    let mut dns_name = Name::from_str(name)
         .map_err(|e| Error::Network(format!("Invalid DNS name '{}': {}", name, e)))?;
+    dns_name.set_fqdn(true);
 
-    // Build the query message
-    let mut msg = Message::new(rand::random::<u16>(), MessageType::Query, OpCode::Query);
+    // Build the query message with DNSSEC DO/AD bits set (RFC 6840 §5.7)
+    let tx_id = rand::random::<u16>();
+    let mut msg = Message::new(tx_id, MessageType::Query, OpCode::Query);
     msg.metadata.recursion_desired = true;
+    msg.metadata.authentic_data = true;
 
     let mut query = Query::new();
     query.set_name(dns_name.clone());
     query.set_query_type(RecordType::OPENPGPKEY);
     msg.add_query(query);
 
-    // Add EDNS(0) OPT record for larger UDP buffer
-    use hickory_proto::op::Edns;
+    // Add EDNS(0) OPT record for larger UDP buffer and DNSSEC OK (DO) flag
     let mut edns = Edns::new();
     edns.set_max_payload(4096);
     edns.set_version(0);
+    edns.set_dnssec_ok(true);
     msg.set_edns(edns);
 
     let wire = msg
         .to_vec()
         .map_err(|e| Error::Network(format!("Failed to serialize DNS query: {}", e)))?;
 
-    let resolver_addr: std::net::SocketAddr = resolver
+    let resolver_addr: SocketAddr = resolver
         .parse()
         .map_err(|e| Error::Network(format!("Invalid resolver address '{}': {}", resolver, e)))?;
 
-    // UDP query
-    let socket = UdpSocket::bind("0.0.0.0:0")
+    // Bind matching IPv4/IPv6 family and connect() to the resolver so the OS
+    // kernel filters out UDP datagrams from any other source address/port.
+    let bind_addr = match resolver_addr {
+        SocketAddr::V4(_) => "0.0.0.0:0",
+        SocketAddr::V6(_) => "[::]:0",
+    };
+    let socket = UdpSocket::bind(bind_addr)
         .map_err(|e| Error::Network(format!("Failed to bind UDP socket: {}", e)))?;
     socket
         .set_read_timeout(Some(Duration::from_secs(10)))
-        .map_err(|e| Error::Network(format!("Failed to set socket timeout: {}", e)))?;
+        .map_err(|e| Error::Network(format!("Failed to set socket read timeout: {}", e)))?;
     socket
-        .send_to(&wire, resolver_addr)
+        .set_write_timeout(Some(Duration::from_secs(10)))
+        .map_err(|e| Error::Network(format!("Failed to set socket write timeout: {}", e)))?;
+    socket
+        .connect(resolver_addr)
+        .map_err(|e| Error::Network(format!("Failed to connect UDP socket: {}", e)))?;
+    socket
+        .send(&wire)
         .map_err(|e| Error::Network(format!("Failed to send DNS query: {}", e)))?;
 
     let mut buf = vec![0u8; 65535];
@@ -644,18 +858,26 @@ fn dns_query(name: &str, resolver: &str) -> Result<Vec<Vec<u8>>> {
         .map_err(|e| Error::Network(format!("Failed to receive DNS response: {}", e)))?;
     let mut response = Message::from_bytes(&buf[..len])
         .map_err(|e| Error::Network(format!("Failed to parse DNS response: {}", e)))?;
+    validate_dns_response(&response, tx_id, &dns_name)?;
 
     // Check if truncated - retry over TCP
-    if response.truncation {
+    if response.metadata.truncation {
         response = dns_query_tcp(resolver_addr, &wire)?;
-        if response.truncation {
+        validate_dns_response(&response, tx_id, &dns_name)?;
+        if response.metadata.truncation {
             return Err(Error::Network("Truncated DNS response over TCP".into()));
         }
     }
 
+    if !response.metadata.authentic_data {
+        log::debug!(
+            "DANE OPENPGPKEY response for {} did not set DNSSEC AD flag",
+            name
+        );
+    }
+
     // Check response code
-    use hickory_proto::op::ResponseCode;
-    match response.response_code {
+    match response.metadata.response_code {
         ResponseCode::NoError => {}
         ResponseCode::NXDomain => {
             return Err(Error::KeyNotFound(format!(
@@ -697,14 +919,19 @@ fn dns_query_tcp(
     use std::net::TcpStream;
     use std::time::Duration;
 
+    let wire_len = u16::try_from(wire.len())
+        .map_err(|_| Error::Network("DNS query exceeds maximum TCP message size".into()))?;
     let mut stream = TcpStream::connect_timeout(&resolver_addr, Duration::from_secs(10))
         .map_err(|e| Error::Network(format!("TCP connection to DNS resolver failed: {}", e)))?;
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
-        .map_err(|e| Error::Network(format!("Failed to set TCP timeout: {}", e)))?;
+        .map_err(|e| Error::Network(format!("Failed to set TCP read timeout: {}", e)))?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(10)))
+        .map_err(|e| Error::Network(format!("Failed to set TCP write timeout: {}", e)))?;
 
     // TCP DNS: 2-byte length prefix
-    let len_bytes = (wire.len() as u16).to_be_bytes();
+    let len_bytes = wire_len.to_be_bytes();
     stream
         .write_all(&len_bytes)
         .map_err(|e| Error::Network(format!("Failed to write DNS query length: {}", e)))?;
@@ -1377,8 +1604,8 @@ mod tests {
     fn test_get_system_resolver() {
         let resolver = get_system_resolver();
         assert!(
-            resolver.contains(':'),
-            "Resolver should include port: {}",
+            resolver.parse::<std::net::SocketAddr>().is_ok(),
+            "Resolver should parse as SocketAddr: {}",
             resolver
         );
         assert!(
@@ -1386,5 +1613,153 @@ mod tests {
             "Resolver should use port 53: {}",
             resolver
         );
+    }
+
+    #[test]
+    #[cfg(feature = "dane")]
+    fn format_resolver_addr_brackets_ipv6_and_parses_resolv_conf() {
+        assert_eq!(
+            format_resolver_addr("1.1.1.1").as_deref(),
+            Some("1.1.1.1:53")
+        );
+        assert_eq!(format_resolver_addr("::1").as_deref(), Some("[::1]:53"));
+        assert_eq!(
+            format_resolver_addr("2001:4860:4860::8888").as_deref(),
+            Some("[2001:4860:4860::8888]:53")
+        );
+        assert_eq!(
+            format_resolver_addr("[::1]:5353").as_deref(),
+            Some("[::1]:5353")
+        );
+        assert_eq!(format_resolver_addr("not-an-ip"), None);
+
+        assert_eq!(
+            parse_resolv_conf_resolver(
+                "# comment\nsearch example.org\nnameserver ::1\nnameserver 1.1.1.1\n"
+            )
+            .as_deref(),
+            Some("[::1]:53")
+        );
+        assert_eq!(
+            parse_resolv_conf_resolver("nameserver bogus\nnameserver 9.9.9.9\n").as_deref(),
+            Some("9.9.9.9:53")
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "network")]
+    fn wkd_redirect_policy_allows_public_https_and_blocks_downgrades_and_ssrf() {
+        let allowed = [
+            "https://wkd.provider.example/.well-known/openpgpkey/example.org/hu/abc",
+            "https://93.184.216.34/.well-known/openpgpkey/hu/abc",
+            "https://[2606:2800:220:1:248:1893:25c8:1946]/.well-known/openpgpkey/hu/abc",
+        ];
+        for raw in allowed {
+            let url = reqwest::Url::parse(raw).unwrap();
+            assert!(
+                validate_wkd_redirect_target(&url, 0).is_ok(),
+                "expected allowed WKD redirect: {raw}"
+            );
+            assert!(
+                validate_wkd_redirect_target(&url, MAX_WKD_REDIRECTS).is_err(),
+                "redirect hop limit must reject hop {MAX_WKD_REDIRECTS}"
+            );
+        }
+
+        let blocked = [
+            "http://openpgpkey.example.com/.well-known/openpgpkey/hu/abc",
+            "ftp://openpgpkey.example.com/key",
+            "https://user:pass@wkd.example.com/key",
+            "https://127.0.0.1/.well-known/openpgpkey/hu/abc",
+            "https://10.0.0.1/internal",
+            "https://172.16.0.1/internal",
+            "https://192.168.1.1/internal",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://100.64.0.1/cgnat",
+            "https://0.0.0.0/",
+            "https://[::1]/",
+            "https://[fe80::1]/",
+            "https://[fc00::1]/",
+            "https://[::ffff:127.0.0.1]/",
+            "https://localhost/key",
+            "https://sub.localhost./key",
+        ];
+        for raw in blocked {
+            let url = reqwest::Url::parse(raw).unwrap();
+            assert!(
+                validate_wkd_redirect_target(&url, 0).is_err(),
+                "expected blocked WKD redirect: {raw}"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "network")]
+    fn wkd_client_refuses_http_downgrade_and_loopback_redirects() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        for location in [
+            "http://openpgpkey.example.org/downgraded",
+            "https://127.0.0.1/ssrf",
+            "https://169.254.169.254/latest/meta-data/",
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/wkd", listener.local_addr().unwrap());
+            std::thread::scope(|scope| {
+                let server = scope.spawn(|| {
+                    let (mut socket, _) = listener.accept().unwrap();
+                    let mut lines = BufReader::new(&socket).lines();
+                    for line in &mut lines {
+                        if line.unwrap().is_empty() {
+                            break;
+                        }
+                    }
+                    write!(
+                        socket,
+                        "HTTP/1.1 302 Found\r\nLocation: {location}\r\nConnection: close\r\n\r\n"
+                    )
+                    .unwrap();
+                });
+                let err = fetch_wkd_urls(&[url], "alice@example.org").unwrap_err();
+                server.join().unwrap();
+                assert!(
+                    matches!(err, Error::Network(_)),
+                    "redirect to {location} must fail as network error, got: {err:?}"
+                );
+            });
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "network")]
+    fn vks_base_url_requires_https_except_loopback() {
+        for ok in [
+            "https://keys.openpgp.org",
+            "https://vks.example.org:8443/prefix",
+            "http://127.0.0.1:8080",
+            "http://[::1]:8080",
+            "http://localhost:8080",
+        ] {
+            assert!(
+                validate_vks_base_url(ok).is_ok(),
+                "expected allowed VKS URL: {ok}"
+            );
+        }
+
+        for bad in [
+            "http://keys.openpgp.org",
+            "http://192.168.1.10:8080",
+            "http://10.0.0.5",
+            "ftp://keys.openpgp.org",
+            "https://user:pass@keys.openpgp.org",
+            "https://keys.openpgp.org?q=1",
+            "https://keys.openpgp.org#frag",
+        ] {
+            assert!(
+                matches!(validate_vks_base_url(bad), Err(Error::InvalidInput(_))),
+                "expected rejected VKS URL: {bad}"
+            );
+        }
     }
 }

@@ -300,6 +300,26 @@ fn malformed_queries_are_rejected_before_io() {
 }
 
 #[test]
+fn remote_plaintext_http_keyserver_is_rejected_before_io() {
+    let fp = &alice_key().fingerprint;
+    let key_id = &fp[fp.len() - 16..];
+    for server in ["http://keys.openpgp.org", "http://192.0.2.1:8080"] {
+        assert!(matches!(
+            fetch_key_by_email_from_keyserver("alice@example.org", Some(server)),
+            Err(Error::InvalidInput(_))
+        ));
+        assert!(matches!(
+            fetch_key_by_fingerprint(fp, Some(server)),
+            Err(Error::InvalidInput(_))
+        ));
+        assert!(matches!(
+            fetch_key_by_keyid(key_id, Some(server)),
+            Err(Error::InvalidInput(_))
+        ));
+    }
+}
+
+#[test]
 fn email_rejects_expired_and_future_self_certifications() {
     use pgp::composed::SignedSecretKey;
     use pgp::packet::{SignatureConfig, SignatureType, Subpacket, SubpacketData};
