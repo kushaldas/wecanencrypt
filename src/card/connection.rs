@@ -119,7 +119,7 @@ pub fn list_all_cards() -> Result<Vec<CardSummary>> {
 pub(crate) fn get_card_backend(ident: Option<&str>) -> Result<Box<dyn CardBackend + Send + Sync>> {
     #[cfg(feature = "card-pcsc")]
     {
-        get_card_backend_pcsc(ident).map(|b| -> Box<dyn CardBackend + Send + Sync> { Box::new(b) })
+        get_card_backend_pcsc(ident)
     }
     #[cfg(all(feature = "card-external", not(feature = "card-pcsc")))]
     {
@@ -136,78 +136,35 @@ pub(crate) fn get_card_backend(ident: Option<&str>) -> Result<Box<dyn CardBacken
     }
 }
 
-/// PC/SC-backed card selection. Returns a concrete `PcscBackend` so the
-/// caller can decide whether to box it or use it directly.
+/// PC/SC-backed card selection.
 ///
-/// Multi-card filtering is implemented in two passes. `PcscBackend` consumes
-/// the backend when `Card::new` is called, so there's no way to keep the
-/// probed backend open and return it - dropping the `Card` releases the
-/// reader, and the next enumeration returns a fresh (different) backend.
-/// We therefore record the **index** of the matching card in pass 1 and
-/// re-enumerate in pass 2 to return the backend at that index. Enumeration
-/// order is stable within a single `PcscBackend::cards` session as long as
-/// no reader is added/removed between the two passes.
+/// When `ident` is specified, uses `Card::<Open>::open_by_ident` and
+/// `Card::into_backend` so the matched PC/SC connection stays open without
+/// dropping and re-enumerating readers by index (avoiding multi-card TOCTOU
+/// races if a reader is inserted or removed mid-operation).
 #[cfg(feature = "card-pcsc")]
-fn get_card_backend_pcsc(ident: Option<&str>) -> Result<PcscBackend> {
-    let target = match ident {
+fn get_card_backend_pcsc(ident: Option<&str>) -> Result<Box<dyn CardBackend + Send + Sync>> {
+    let cards = PcscBackend::card_backends(None)
+        .map_err(|e| Error::Card(CardError::CommunicationError(e.to_string())))?;
+
+    match ident {
         None => {
-            let mut cards = PcscBackend::cards(None)
-                .map_err(|e| Error::Card(CardError::CommunicationError(e.to_string())))?;
-            return cards
+            let mut cards = cards;
+            cards
                 .next()
                 .ok_or(Error::Card(CardError::NotConnected))?
-                .map_err(|e| Error::Card(CardError::CommunicationError(e.to_string())));
+                .map_err(|e| Error::Card(CardError::CommunicationError(e.to_string())))
         }
-        Some(t) => t.to_ascii_uppercase(),
-    };
-
-    // Pass 1: find the enumeration index of the card whose ident matches.
-    let cards = PcscBackend::cards(None)
-        .map_err(|e| Error::Card(CardError::CommunicationError(e.to_string())))?;
-    let mut match_idx: Option<usize> = None;
-    for (idx, backend) in cards.enumerate() {
-        let backend = match backend {
-            Ok(b) => b,
-            Err(_) => continue,
-        };
-        let mut card = match Card::new(backend) {
-            Ok(c) => c,
-            Err(_) => continue,
-        };
-        let is_match = {
-            let tx = match card.transaction() {
-                Ok(t) => t,
-                Err(_) => continue,
-            };
-            tx.application_identifier()
-                .map(|aid| aid.ident() == target)
-                .unwrap_or(false)
-        };
-        // Dropping `card` here releases the reader so pass 2 can re-open it.
-        if is_match {
-            match_idx = Some(idx);
-            break;
+        Some(target) => {
+            let card =
+                Card::<openpgp_card::state::Open>::open_by_ident(cards, target).map_err(|_| {
+                    Error::Card(CardError::CommunicationError(format!(
+                        "Card with ident '{}' not found",
+                        target
+                    )))
+                })?;
+            Ok(card.into_backend())
         }
-    }
-    let idx = match_idx.ok_or_else(|| {
-        Error::Card(CardError::CommunicationError(format!(
-            "Card with ident '{}' not found",
-            ident.unwrap_or("")
-        )))
-    })?;
-
-    // Pass 2: re-enumerate and return the backend at that index. Surface
-    // the underlying PC/SC error if reopening fails - silently swallowing
-    // it would mask real "reader busy" / "permission denied" cases under
-    // a misleading "Card disappeared" message.
-    let mut cards2 = PcscBackend::cards(None)
-        .map_err(|e| Error::Card(CardError::CommunicationError(e.to_string())))?;
-    match cards2.nth(idx) {
-        Some(Ok(backend)) => Ok(backend),
-        Some(Err(e)) => Err(Error::Card(CardError::CommunicationError(e.to_string()))),
-        None => Err(Error::Card(CardError::CommunicationError(
-            "Card disappeared between enumerations".to_string(),
-        ))),
     }
 }
 
@@ -693,6 +650,23 @@ pub fn get_touch_modes(
     Ok((sig, enc, auth))
 }
 
+/// Keeps PW3 verification and the write in one transaction. All three raw
+/// card setters must preserve the typed retry count and blocked PIN status.
+fn with_admin_transaction(
+    admin_pin: &[u8],
+    ident: Option<&str>,
+    write: impl FnOnce(
+        &mut openpgp_card::ocard::Transaction<'_>,
+    ) -> std::result::Result<(), openpgp_card::Error>,
+) -> Result<()> {
+    let mut opgp = OpenPGP::new(get_card_backend(ident)?).map_err(CardError::from)?;
+    let mut tx = opgp.transaction().map_err(CardError::from)?;
+    tx.verify_pw3(SecretBox::new(Box::from(admin_pin)))
+        .map_err(CardError::from)?;
+    write(&mut tx).map_err(CardError::from)?;
+    Ok(())
+}
+
 /// Set the touch mode (User Interaction Flag) for a specific key slot.
 ///
 /// This configures whether physical touch is required for cryptographic operations
@@ -728,18 +702,6 @@ pub fn set_touch_mode(
     admin_pin: &[u8],
     ident: Option<&str>,
 ) -> Result<()> {
-    let backend = get_card_backend(ident)?;
-
-    let mut opgp = OpenPGP::new(backend)
-        .map_err(|e: openpgp_card::Error| Error::Card(CardError::CardError(e.to_string())))?;
-    let mut tx = opgp
-        .transaction()
-        .map_err(|e: openpgp_card::Error| Error::Card(CardError::CardError(e.to_string())))?;
-
-    let secret_pin = SecretBox::new(Box::from(admin_pin.to_vec()));
-    tx.verify_pw3(secret_pin)
-        .map_err(|e: openpgp_card::Error| Error::Card(CardError::CardError(e.to_string())))?;
-
     let policy_byte: u8 = match mode {
         TouchMode::Off => 0x00,
         TouchMode::On => 0x01,
@@ -747,30 +709,12 @@ pub fn set_touch_mode(
         TouchMode::Cached => 0x03,
         TouchMode::CachedFixed => 0x04,
     };
-    let uif_bytes = vec![policy_byte, 0x20];
-    let uif = UserInteractionFlag::try_from(uif_bytes).map_err(|e: openpgp_card::Error| {
-        Error::Card(CardError::CardError(format!("Failed to create UIF: {}", e)))
-    })?;
-
-    match slot {
-        KeySlot::Signature => {
-            tx.set_uif_pso_cds(&uif).map_err(|e: openpgp_card::Error| {
-                Error::Card(CardError::CardError(e.to_string()))
-            })?;
-        }
-        KeySlot::Encryption => {
-            tx.set_uif_pso_dec(&uif).map_err(|e: openpgp_card::Error| {
-                Error::Card(CardError::CardError(e.to_string()))
-            })?;
-        }
-        KeySlot::Authentication => {
-            tx.set_uif_pso_aut(&uif).map_err(|e: openpgp_card::Error| {
-                Error::Card(CardError::CardError(e.to_string()))
-            })?;
-        }
-    }
-
-    Ok(())
+    let uif = UserInteractionFlag::try_from(vec![policy_byte, 0x20]).map_err(CardError::from)?;
+    with_admin_transaction(admin_pin, ident, |tx| match slot {
+        KeySlot::Signature => tx.set_uif_pso_cds(&uif),
+        KeySlot::Encryption => tx.set_uif_pso_dec(&uif),
+        KeySlot::Authentication => tx.set_uif_pso_aut(&uif),
+    })
 }
 
 /// Set the cardholder name on the card.
@@ -795,21 +739,7 @@ pub fn set_touch_mode(
 /// set_cardholder_name("Doe<<Jane", b"12345678", None).unwrap();
 /// ```
 pub fn set_cardholder_name(name: &str, admin_pin: &[u8], ident: Option<&str>) -> Result<()> {
-    let backend = get_card_backend(ident)?;
-    let mut opgp = OpenPGP::new(backend)
-        .map_err(|e: openpgp_card::Error| Error::Card(CardError::CardError(e.to_string())))?;
-    let mut tx = opgp
-        .transaction()
-        .map_err(|e: openpgp_card::Error| Error::Card(CardError::CardError(e.to_string())))?;
-
-    let secret_pin = SecretBox::new(Box::from(admin_pin.to_vec()));
-    tx.verify_pw3(secret_pin)
-        .map_err(|e: openpgp_card::Error| Error::Card(CardError::CardError(e.to_string())))?;
-
-    tx.set_name(name.as_bytes())
-        .map_err(|e: openpgp_card::Error| Error::Card(CardError::CardError(e.to_string())))?;
-
-    Ok(())
+    with_admin_transaction(admin_pin, ident, |tx| tx.set_name(name.as_bytes()))
 }
 
 /// Set the public key URL on the card.
@@ -831,21 +761,7 @@ pub fn set_cardholder_name(name: &str, admin_pin: &[u8], ident: Option<&str>) ->
 /// set_public_key_url("https://keys.openpgp.org/vks/v1/by-fingerprint/ABCD1234", b"12345678", None).unwrap();
 /// ```
 pub fn set_public_key_url(url: &str, admin_pin: &[u8], ident: Option<&str>) -> Result<()> {
-    let backend = get_card_backend(ident)?;
-    let mut opgp = OpenPGP::new(backend)
-        .map_err(|e: openpgp_card::Error| Error::Card(CardError::CardError(e.to_string())))?;
-    let mut tx = opgp
-        .transaction()
-        .map_err(|e: openpgp_card::Error| Error::Card(CardError::CardError(e.to_string())))?;
-
-    let secret_pin = SecretBox::new(Box::from(admin_pin.to_vec()));
-    tx.verify_pw3(secret_pin)
-        .map_err(|e: openpgp_card::Error| Error::Card(CardError::CardError(e.to_string())))?;
-
-    tx.set_url(url.as_bytes())
-        .map_err(|e: openpgp_card::Error| Error::Card(CardError::CardError(e.to_string())))?;
-
-    Ok(())
+    with_admin_transaction(admin_pin, ident, |tx| tx.set_url(url.as_bytes()))
 }
 
 /// Find all connected smart cards that hold subkeys belonging to a given OpenPGP key.

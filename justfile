@@ -23,10 +23,10 @@ test-file file:
 test-one file name:
     cargo test --features card --test {{file}} {{name}}
 
-# Run smart card tests (requires physical YubiKey or jcecard)
+# Destructive. Use a disposable PC/SC card or an isolated jcecard reader.
 test-card:
-    cargo test --features card --test card_tests -- --ignored --test-threads=1
-    cargo test --features card --test card_reset_test -- --ignored --test-threads=1
+    cargo test --locked --features card-pcsc --test card_tests -- --ignored --test-threads=1
+    cargo test --locked --features card-pcsc --test card_reset_test -- --ignored --test-threads=1
 
 # Run clippy with warnings as errors
 lint:

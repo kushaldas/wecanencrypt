@@ -1,56 +1,29 @@
 //! Destructive smart card reset test.
 //!
 //! This test is in a separate file because it ERASES ALL DATA on the card.
-//! Run separately with: cargo test --features card --test card_reset_test -- --ignored
+//! Run separately with: cargo test --locked --features card-pcsc --test card_reset_test -- --ignored
 //!
 //! WARNING: This will:
-//! - Block the admin PIN by entering wrong PIN 3 times
+//! - Block the PINs as part of the factory reset
 //! - Factory reset the card
 //! - Erase ALL keys and settings
 //! - Reset PINs to defaults (User: 123456, Admin: 12345678)
 
-#[cfg(feature = "card")]
+#[cfg(feature = "card-pcsc")]
 mod card_reset_test {
-    use wecanencrypt::card::{reset_card, verify_admin_pin};
+    use wecanencrypt::card::{reset_card, verify_admin_pin, verify_user_pin};
 
     #[test]
     #[ignore = "DESTRUCTIVE: requires physical smart card, will reset to factory defaults"]
     fn test_reset_card() {
-        println!("========================================");
-        println!("WARNING: DESTRUCTIVE TEST");
-        println!("========================================");
-        println!("This will reset the card to factory defaults!");
-        println!("All keys and settings will be erased!");
-        println!();
+        // Use the same explicit reader selection as the rest of the suite.
+        // The card library handles PIN blocking as part of factory_reset.
+        let ident = std::env::var("WECAN_CARD_IDENT").ok();
+        let ident = ident.as_deref();
+        reset_card(ident).expect("factory reset failed");
 
-        // First, block the admin PIN by entering it wrong 3 times
-        // (This is required for factory reset to work on most cards)
-        println!("Step 1: Blocking admin PIN...");
-        for i in 1..=3 {
-            let _ = verify_admin_pin(b"00000000", None);
-            println!("  Wrong PIN attempt {}/3", i);
-        }
-
-        // Now reset the card
-        println!();
-        println!("Step 2: Resetting card...");
-        let result = reset_card(None);
-
-        match result {
-            Ok(()) => {
-                println!();
-                println!("========================================");
-                println!("Card reset successful!");
-                println!("========================================");
-                println!("Default PINs have been restored:");
-                println!("  User PIN:  123456");
-                println!("  Admin PIN: 12345678");
-            }
-            Err(e) => {
-                println!();
-                println!("Card reset failed: {}", e);
-                println!("Some cards may require a different reset procedure.");
-            }
-        }
+        // A successful reset must restore both default PINs.
+        assert!(verify_user_pin(b"123456", ident).expect("verify default user PIN"));
+        assert!(verify_admin_pin(b"12345678", ident).expect("verify default admin PIN"));
     }
 }

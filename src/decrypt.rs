@@ -20,22 +20,9 @@ use crate::internal::{
     accept_matching_session_key, can_subkey_sign_at_budgeted, check_message_input_metadata,
     check_message_signature_count, check_signed_encrypted_message_bounded,
     decompress_message_bounded, decrypt_message_bounded, is_subkey_revoked_budgeted,
-    message_payload_limit, parse_secret_key, read_message_bounded, verification_scope,
-    VerificationScope,
+    message_payload_limit, normalize_decryption_error, parse_secret_key, read_message_bounded,
+    verification_scope, VerificationScope,
 };
-
-/// Keep decryption failures indistinguishable after parsing untrusted
-/// ciphertext. Resource bounds remain actionable for callers.
-fn normalize_decryption_error(error: Error) -> Error {
-    match error {
-        Error::InvalidInput(message)
-            if message.starts_with("OpenPGP ") && message.contains(" exceeds maximum ") =>
-        {
-            Error::InvalidInput(message)
-        }
-        _ => Error::Crypto("Decryption failed".into()),
-    }
-}
 
 fn parse_encrypted_message(ciphertext: &[u8]) -> Result<Message<'_>> {
     match Message::from_armor(Cursor::new(ciphertext)) {

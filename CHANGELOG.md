@@ -9,6 +9,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- Harden smart-card decryption (`F-08`), upload (`F-13`), multi-card selection
+  (`F-14`), and PIN-retry error reporting (`F-20`):
+  - Verify the RFC 4880/9580 2-byte session-key checksum in constant time for
+    RSA and ECDH on-card decryption, pad short RSA MPI ciphertexts to the
+    modulus width, wrap card-decrypted secrets in `Zeroizing`, and collapse
+    ciphertext-dependent decryption errors to a uniform `"Decryption failed"`
+    error to prevent RSA PKCS#1 v1.5 padding/checksum oracles while preserving
+    PIN, reader, and resource-limit errors in both card decryption APIs.
+  - Delegate native X25519 on-card session-key unwrapping to
+    `pgp::crypto::x25519::derive_session_key` (fixing RFC 9580 §5.1.6 / §11.5
+    HKDF IKM, AES-128-KW KEK length, and V6/V3 framing without a 2-byte
+    checksum) and drop the unused `aes`, `aes-kw`, `hkdf`, and `digest`
+    dependencies from the `card` feature.
+  - Left-zero-pad short RSA CRT components during smart-card upload instead of
+    underflowing `split_at`.
+  - Select PC/SC smart cards by `ident` in a single pass via
+    `Card::<Open>::open_by_ident` + `into_backend`, eliminating the two-pass
+    enumeration TOCTOU race.
+  - Report the card's remaining PIN retries and blocked status during PIN
+    verification and updates to touch policy, cardholder name, and public
+    key URL.
 - Require a cryptographically verified embedded primary-key binding
   back-signature (type `0x19`, RFC 4880 §5.2.3.26 / RFC 9580 §5.2.3.34) on
   signing-capable subkey bindings across verification (`verify_*`,

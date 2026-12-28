@@ -1,7 +1,7 @@
 //! Smart card integration tests.
 //!
 //! These tests require a physical YubiKey or compatible OpenPGP smart card.
-//! Run with: cargo test --features card --test card_tests -- --ignored --test-threads=1
+//! Run with: cargo test --locked --features card-pcsc --test card_tests -- --ignored --test-threads=1
 //!
 //! **Self-contained tests**: Each signing/decryption test automatically:
 //! 1. Resets the card to factory defaults
@@ -809,54 +809,81 @@ mod card_tests {
     fn test_primary_key_signing_workflow() {
         reset_card_to_defaults();
 
-        let secret_key = fs::read(CV25519_SECRET_KEY).expect("Failed to read CV25519 secret key");
-        let public_key = fs::read(CV25519_PUBLIC_KEY).expect("Failed to read CV25519 public key");
-
-        // Upload PRIMARY key to signing slot (not subkey!)
-        println!("Step 1: Uploading PRIMARY key to signing slot...");
+        // First verify a Certify-only primary ([C]) is rejected for data signing
+        let certify_only_sec =
+            fs::read(CV25519_SECRET_KEY).expect("Failed to read CV25519 secret key");
+        let certify_only_pub =
+            fs::read(CV25519_PUBLIC_KEY).expect("Failed to read CV25519 public key");
         upload_primary_key_to_card(
-            &secret_key,
+            &certify_only_sec,
             KEY_PASSWORD,
+            CardKeySlot::Signing,
+            ADMIN_PIN,
+            CARD_IDENT(),
+        )
+        .expect("Failed to upload certify-only primary key");
+        verify_card_fingerprint("signature", CV25519_PRIMARY_FP);
+        assert!(
+            sign_bytes_detached_on_card(
+                b"must reject certify-only primary",
+                &certify_only_pub,
+                USER_PIN,
+                CARD_IDENT(),
+            )
+            .is_err(),
+            "Certify-only primary key must be rejected for data signing"
+        );
+
+        // Now test a primary key WITH the Sign flag enabled (can_primary_sign = true)
+        reset_card_to_defaults();
+        let generated = create_key(
+            "primary-sign-pw",
+            &["Primary Signer <primary-sign@example.com>"],
+            CipherSuite::Cv25519,
+            None,
+            None,
+            None,
+            SubkeyFlags::encryption_only(),
+            true,
+            true,
+        )
+        .expect("Failed to generate signing-capable primary key");
+        let secret_key = generated.secret_key.as_slice();
+        let public_key = generated.public_key.into_bytes();
+
+        println!("Step 1: Uploading signing-capable PRIMARY key to signing slot...");
+        upload_primary_key_to_card(
+            secret_key,
+            b"primary-sign-pw",
             CardKeySlot::Signing,
             ADMIN_PIN,
             CARD_IDENT(),
         )
         .expect("Failed to upload primary key");
 
-        // Verify PRIMARY key fingerprint (not subkey!)
         println!("Step 2: Verifying PRIMARY key fingerprint on card...");
-        verify_card_fingerprint("signature", CV25519_PRIMARY_FP);
+        verify_card_fingerprint("signature", &generated.fingerprint);
 
-        // Upload encryption subkey
         println!("Step 3: Uploading encryption subkey...");
         upload_key_to_card(
-            &secret_key,
-            KEY_PASSWORD,
+            secret_key,
+            b"primary-sign-pw",
             CardKeySlot::Decryption,
             ADMIN_PIN,
             CARD_IDENT(),
         )
         .expect("Failed to upload encryption key");
 
-        // Verify encryption fingerprint
-        println!("Step 4: Verifying encryption key fingerprint...");
-        verify_card_fingerprint("encryption", CV25519_ENCRYPT_FP);
-
-        // Test signing with PRIMARY key
-        println!("Step 5: Testing signing with PRIMARY key...");
+        println!("Step 4: Testing signing with PRIMARY key...");
         let msg = b"Signed with primary key on smartcard.";
         let signature = sign_bytes_detached_on_card(msg, &public_key, USER_PIN, CARD_IDENT())
             .expect("Failed to sign with primary key");
-        println!("Signature created with primary key.");
 
-        // Verify signature
-        println!("Step 6: Verifying signature...");
+        println!("Step 5: Verifying signature...");
         let is_valid = verify_bytes_detached(&public_key, msg, signature.as_bytes())
             .expect("Failed to verify signature");
         assert!(is_valid, "Signature verification failed");
-        println!("✓ Primary key signature verified successfully!");
-
-        println!("\n=== Primary key signing workflow completed successfully! ===");
+        println!("✓ Primary key signing workflow completed successfully!");
     }
 
     #[test]
@@ -912,7 +939,16 @@ mod card_tests {
             "Generated V4 Cv25519Modern signature verification failed"
         );
 
-        println!("✓ Generated V4 Cv25519Modern upload and sign/verify completed successfully");
+        println!("Step 4: Testing RFC 9580 native X25519 encrypt/decrypt on card...");
+        let encrypted =
+            encrypt_bytes(&public_key, msg, false).expect("Failed to encrypt to X25519 subkey");
+        let decrypted = decrypt_bytes_on_card(&encrypted, &public_key, USER_PIN, CARD_IDENT())
+            .expect("Failed to decrypt native X25519 message on card");
+        assert_eq!(decrypted, msg, "X25519 on-card decryption mismatch");
+
+        println!(
+            "✓ Generated V4 Cv25519Modern upload, sign/verify, and X25519 decrypt completed successfully"
+        );
     }
 
     // ==================== Basic Signing Tests ====================
@@ -1533,5 +1569,213 @@ mod card_tests {
             .expect("find_cards_for_key should not error even with no match");
 
         assert!(matches.is_empty(), "Fresh key should not match any card");
+    }
+
+    // ==================== Card error and selection regression tests ====================
+
+    #[test]
+    #[ignore = "requires a disposable smart card - will reset card"]
+    fn test_admin_setters_preserve_pin_status() {
+        use wecanencrypt::Error;
+
+        reset_card_to_defaults();
+        let ident = CARD_IDENT();
+        // Exercise the same PW3 status through all three public setters.
+        // A successful verification restores the counter between cases.
+        type AdminSetter = fn(&[u8]) -> wecanencrypt::Result<()>;
+        let setters: [AdminSetter; 3] = [
+            |pin| set_touch_mode(KeySlot::Encryption, TouchMode::Off, pin, CARD_IDENT()),
+            |pin| set_cardholder_name("Test", pin, CARD_IDENT()),
+            |pin| set_public_key_url("https://example.com", pin, CARD_IDENT()),
+        ];
+        for setter in setters {
+            let err = setter(b"00000000").unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    Error::Card(CardError::PinIncorrect {
+                        retries_remaining: 2
+                    })
+                ),
+                "unexpected admin retry status {err:?}"
+            );
+            verify_admin_pin(ADMIN_PIN, ident).expect("restore admin retry counter");
+        }
+
+        // The shared transaction must still perform the write after a valid PIN.
+        // Touch policies are optional on OpenPGP cards.
+        set_cardholder_name("Test", ADMIN_PIN, ident).expect("set cardholder name");
+        set_public_key_url("https://example.com", ADMIN_PIN, ident).expect("set public key URL");
+        let info = get_card_details(ident).expect("read updated card data");
+        assert_eq!(info.cardholder_name.as_deref(), Some("Test"));
+        assert_eq!(info.public_key_url.as_deref(), Some("https://example.com"));
+        if get_touch_modes(ident)
+            .expect("read touch modes")
+            .1
+            .is_some()
+        {
+            set_touch_mode(KeySlot::Encryption, TouchMode::Off, ADMIN_PIN, ident)
+                .expect("set decryption touch mode");
+        }
+
+        // A blocked admin PIN must also be reported consistently, even when
+        // the caller supplies the correct PIN for the operation.
+        for _ in 0..3 {
+            verify_admin_pin(b"00000000", ident).unwrap_err();
+        }
+        for setter in setters {
+            let err = setter(ADMIN_PIN).unwrap_err();
+            assert!(matches!(err, Error::Card(CardError::PinBlocked)), "{err:?}");
+        }
+        reset_card_to_defaults();
+    }
+
+    #[test]
+    #[ignore = "requires physical smart card - will reset card"]
+    fn test_pin_retry_counter_reports_exact_retries() {
+        use wecanencrypt::Error;
+
+        reset_card_to_defaults();
+
+        // First wrong user PIN attempt: 2 retries left
+        let err1 = verify_user_pin(b"000000", CARD_IDENT()).unwrap_err();
+        assert!(
+            matches!(
+                err1,
+                Error::Card(CardError::PinIncorrect {
+                    retries_remaining: 2
+                })
+            ),
+            "expected PinIncorrect(2), got {err1:?}"
+        );
+
+        // Second wrong user PIN attempt: 1 retry left
+        let err2 = verify_user_pin(b"000000", CARD_IDENT()).unwrap_err();
+        assert!(
+            matches!(
+                err2,
+                Error::Card(CardError::PinIncorrect {
+                    retries_remaining: 1
+                })
+            ),
+            "expected PinIncorrect(1), got {err2:?}"
+        );
+
+        // Third wrong user PIN attempt: 0 retries left or immediately blocked
+        let err3 = verify_user_pin(b"000000", CARD_IDENT()).unwrap_err();
+        assert!(
+            matches!(
+                err3,
+                Error::Card(CardError::PinIncorrect {
+                    retries_remaining: 0
+                }) | Error::Card(CardError::PinBlocked)
+            ),
+            "expected PinIncorrect(0) or PinBlocked, got {err3:?}"
+        );
+
+        // Subsequent attempt must report PinBlocked
+        let err4 = verify_user_pin(USER_PIN, CARD_IDENT()).unwrap_err();
+        assert!(
+            matches!(err4, Error::Card(CardError::PinBlocked)),
+            "expected PinBlocked after exhaustion, got {err4:?}"
+        );
+
+        // Restore card to clean defaults
+        reset_card_to_defaults();
+    }
+
+    #[test]
+    #[ignore = "requires physical smart card - will reset card"]
+    fn test_card_decryption_uniform_error_on_corrupted_ciphertext() {
+        use wecanencrypt::Error;
+
+        // Test RSA-4096 PKCS#1 v1.5 oracle resistance on card
+        reset_card_to_defaults();
+        let rsa_sec = fs::read(RSA_SECRET_KEY).expect("Failed to read RSA secret key");
+        let rsa_pub = fs::read(RSA_PUBLIC_KEY).expect("Failed to read RSA public key");
+        upload_key_to_card(
+            &rsa_sec,
+            KEY_PASSWORD,
+            CardKeySlot::Decryption,
+            ADMIN_PIN,
+            CARD_IDENT(),
+        )
+        .expect("Failed to upload RSA decryption subkey");
+
+        let ciphertext =
+            encrypt_bytes(&rsa_pub, b"oracle test payload", false).expect("encrypt RSA");
+        // Sanity check: valid ciphertext decrypts cleanly
+        assert_eq!(
+            decrypt_bytes_on_card(&ciphertext, &rsa_pub, USER_PIN, CARD_IDENT()).unwrap(),
+            b"oracle test payload"
+        );
+
+        // 1. Corrupt RSA PKESK ciphertext bytes (triggers card PKCS#1 padding/checksum error)
+        let mut corrupted_pkesk = ciphertext.clone();
+        let pkesk_pos = 32.min(corrupted_pkesk.len() - 1);
+        corrupted_pkesk[pkesk_pos] ^= 0xFF;
+        let err_pkesk =
+            decrypt_bytes_on_card(&corrupted_pkesk, &rsa_pub, USER_PIN, CARD_IDENT()).unwrap_err();
+        assert!(
+            matches!(err_pkesk, Error::Crypto(ref m) if m == "Decryption failed"),
+            "corrupted RSA PKESK must return uniform Decryption failed, got: {err_pkesk:?}"
+        );
+
+        // 2. Corrupt trailing SEIPD/MDC bytes (triggers integrity check failure)
+        let mut corrupted_seipd = ciphertext.clone();
+        let last = corrupted_seipd.len() - 1;
+        corrupted_seipd[last] ^= 0xFF;
+        let err_seipd =
+            decrypt_bytes_on_card(&corrupted_seipd, &rsa_pub, USER_PIN, CARD_IDENT()).unwrap_err();
+        assert!(
+            matches!(err_seipd, Error::Crypto(ref m) if m == "Decryption failed"),
+            "corrupted SEIPD must return uniform Decryption failed, got: {err_seipd:?}"
+        );
+
+        // 3. Garbage non-OpenPGP bytes also return uniform Decryption failed
+        let err_garbage =
+            decrypt_bytes_on_card(b"not an openpgp message", &rsa_pub, USER_PIN, CARD_IDENT())
+                .unwrap_err();
+        assert!(
+            matches!(err_garbage, Error::Crypto(ref m) if m == "Decryption failed"),
+            "garbage input must return uniform Decryption failed, got: {err_garbage:?}"
+        );
+
+        // 4. Wrong PIN still reports PinIncorrect with exact retry count
+        let err_pin =
+            decrypt_bytes_on_card(&ciphertext, &rsa_pub, b"000000", CARD_IDENT()).unwrap_err();
+        assert!(
+            matches!(
+                err_pin,
+                Error::Card(CardError::PinIncorrect {
+                    retries_remaining: 2
+                })
+            ),
+            "wrong PIN must remain PinIncorrect(2), got: {err_pin:?}"
+        );
+
+        reset_card_to_defaults();
+    }
+
+    #[test]
+    #[ignore = "requires physical smart card"]
+    fn test_card_selection_by_ident_uses_direct_open() {
+        let cards = list_all_cards().expect("Failed to list cards");
+        assert!(!cards.is_empty(), "Expected at least one connected card");
+
+        let ident = &cards[0].ident;
+        let details =
+            get_card_details(Some(ident)).expect("Failed to get details by explicit ident");
+        assert_eq!(details.ident, *ident);
+
+        // Missing ident must fail cleanly
+        let err = get_card_details(Some("FFFF:DEADBEEF")).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                wecanencrypt::Error::Card(CardError::CommunicationError(_))
+            ),
+            "expected CommunicationError for unknown ident, got: {err:?}"
+        );
     }
 }

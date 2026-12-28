@@ -731,6 +731,32 @@ fn ensure_curve25519_card_public_key_format(public_key: &[u8]) -> pgp::errors::R
     }
 }
 
+/// Format an RSA CRT component to the fixed half-modulus byte width expected by
+/// the OpenPGP smart-card template.
+///
+/// Components shorter than `field_len` are left-padded with zeros; components
+/// longer than `field_len` are trimmed only when all excess leading bytes are
+/// zero.
+fn rsa_card_field(
+    value: &rsa::BoxedUint,
+    field_len: usize,
+) -> pgp::errors::Result<Zeroizing<Vec<u8>>> {
+    let bytes = Zeroizing::new(value.to_be_bytes().into_vec());
+    if bytes.len() <= field_len {
+        let mut padded = Zeroizing::new(vec![0u8; field_len]);
+        let offset = field_len - bytes.len();
+        padded[offset..].copy_from_slice(&bytes);
+        return Ok(padded);
+    }
+    let (padding, field) = bytes.split_at(bytes.len() - field_len);
+    if padding.iter().any(|&byte| byte != 0) {
+        return Err("RSA component exceeds the card field width"
+            .to_string()
+            .into());
+    }
+    Ok(Zeroizing::new(field.to_vec()))
+}
+
 fn extract_key_info(
     pub_params: &PublicParams,
     priv_params: &PlainSecretParams,
@@ -849,19 +875,7 @@ fn extract_key_info(
             let [p, q] = rsa_key.primes() else {
                 return Err("Card upload requires two RSA primes".to_string().into());
             };
-            // The card template uses half-modulus fields. Remove the wide
-            // constructor's zero padding without truncating significant bytes.
             let field_len = rsa_key.size() / 2;
-            let card_field = |value: &rsa::BoxedUint| -> pgp::errors::Result<_> {
-                let bytes = Zeroizing::new(value.to_be_bytes().into_vec());
-                let (padding, field) = bytes.split_at(bytes.len() - field_len);
-                if padding.iter().any(|&byte| byte != 0) {
-                    return Err("RSA component exceeds the card field width"
-                        .to_string()
-                        .into());
-                }
-                Ok(Zeroizing::new(field.to_vec()))
-            };
             let dp1 = rsa_key.dp().ok_or_else(|| String::from("Missing dp1"))?;
             let dq1 = rsa_key.dq().ok_or_else(|| String::from("Missing dq1"))?;
             let pq = rsa_key
@@ -875,11 +889,11 @@ fn extract_key_info(
                 key_material: KeyMaterial::Rsa {
                     e: rsa_pub.key.e_bytes().into_vec(),
                     n: rsa_pub.key.n_bytes().into_vec(),
-                    p: card_field(p)?,
-                    q: card_field(q)?,
-                    dp1: card_field(dp1)?,
-                    dq1: card_field(dq1)?,
-                    pq: card_field(&pq)?,
+                    p: rsa_card_field(p, field_len)?,
+                    q: rsa_card_field(q, field_len)?,
+                    dp1: rsa_card_field(dp1, field_len)?,
+                    dq1: rsa_card_field(dq1, field_len)?,
+                    pq: rsa_card_field(&pq, field_len)?,
                 },
             })
         }
@@ -959,6 +973,29 @@ mod tests {
         for component in [p, q, dp1, dq1, pq] {
             assert_eq!(component.len(), n.len() / 2);
         }
+    }
+
+    #[test]
+    fn rsa_card_field_left_pads_short_components_without_panicking() {
+        // BoxedUint serializes whole machine limbs. Derive the target widths
+        // from the actual encoding so both cases run on 32- and 64-bit hosts.
+        let value = rsa::BoxedUint::from_be_slice(&[0xAB, 0xCD], 16).unwrap();
+        let encoded = value.to_be_bytes();
+        let padded = rsa_card_field(&value, encoded.len() + 2).unwrap();
+        assert_eq!(&padded[..2], &[0, 0]);
+        assert_eq!(&padded[2..], encoded.as_ref());
+
+        let exact = rsa_card_field(&value, encoded.len()).unwrap();
+        assert_eq!(exact.as_slice(), encoded.as_ref());
+
+        // Wider buffer with zero leading padding trims cleanly to field_len.
+        let wide_zero = rsa::BoxedUint::from_be_slice(&[0, 0, 0x12, 0x34], 32).unwrap();
+        let trimmed = rsa_card_field(&wide_zero, 2).unwrap();
+        assert_eq!(&*trimmed, &[0x12, 0x34]);
+
+        // Wider buffer with non-zero leading bytes is rejected cleanly.
+        let too_wide = rsa::BoxedUint::from_be_slice(&[0x01, 0x00, 0x12, 0x34], 32).unwrap();
+        assert!(rsa_card_field(&too_wide, 2).is_err());
     }
 
     fn dt(year: i16, month: i8, day: i8) -> jiff::Timestamp {

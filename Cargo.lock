@@ -3189,17 +3189,13 @@ dependencies = [
 name = "wecanencrypt"
 version = "0.19.2"
 dependencies = [
- "aes",
- "aes-kw",
  "anyhow",
  "card-backend",
  "card-backend-pcsc",
- "digest 0.11.3",
  "ed25519-dalek",
  "hex",
  "hex-literal",
  "hickory-proto",
- "hkdf",
  "jiff",
  "log",
  "openpgp-card",

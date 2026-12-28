@@ -199,17 +199,90 @@ impl std::error::Error for CardError {}
 #[cfg(feature = "card")]
 impl From<openpgp_card::Error> for CardError {
     fn from(err: openpgp_card::Error) -> Self {
-        let msg = format!("{}", err);
-        // Check for common PIN-related error patterns
-        if msg.contains("6983") || msg.contains("blocked") {
-            CardError::PinBlocked
-        } else if msg.contains("63C") {
-            // Try to extract retry count from error message
-            CardError::PinIncorrect {
-                retries_remaining: 3,
+        use card_backend::SmartcardError;
+        use openpgp_card::ocard::StatusBytes;
+        // Some transports return the card's status word as a backend error.
+        // Decode it like a normal response so PIN retries and command failures
+        // have the same meaning on PC/SC and external readers.
+        let err = match err {
+            openpgp_card::Error::Smartcard(SmartcardError::SmartCardStatus(sw1, sw2)) => {
+                openpgp_card::Error::CardStatus(StatusBytes::from((sw1, sw2)))
             }
-        } else {
-            CardError::CardError(msg)
+            other => other,
+        };
+        match err {
+            openpgp_card::Error::Smartcard(backend) => match backend {
+                SmartcardError::NoReaderFoundError | SmartcardError::CardNotFound(_) => {
+                    CardError::NotConnected
+                }
+                // card-backend-pcsc 0.5.2 encodes PC/SC transmit failures as
+                // strings. Match its exact diagnostics, leaving other errors
+                // classified as communication failures.
+                SmartcardError::Error(message) => match message.as_str() {
+                    "Transmit failed: Timeout" | "Transmit failed: WaitedTooLong" => {
+                        CardError::Timeout
+                    }
+                    "Transmit failed: NoSmartcard"
+                    | "Transmit failed: RemovedCard"
+                    | "Transmit failed: ReaderUnavailable" => CardError::NotConnected,
+                    _ => CardError::CommunicationError(message),
+                },
+                other => CardError::CommunicationError(other.to_string()),
+            },
+            openpgp_card::Error::CardStatus(StatusBytes::AuthenticationMethodBlocked) => {
+                CardError::PinBlocked
+            }
+            openpgp_card::Error::CardStatus(StatusBytes::PasswordNotChecked(retries)) => {
+                CardError::PinIncorrect {
+                    retries_remaining: retries,
+                }
+            }
+            other => {
+                let msg = format!("{}", other);
+                if msg.contains("6983") || msg.contains("blocked") {
+                    CardError::PinBlocked
+                } else {
+                    CardError::CardError(msg)
+                }
+            }
         }
+    }
+}
+
+#[cfg(all(test, feature = "card"))]
+mod tests {
+    use super::*;
+    use openpgp_card::ocard::StatusBytes;
+
+    #[test]
+    fn card_error_preserves_exact_pin_retry_count_from_status_bytes() {
+        for retries in [0u8, 1, 2, 3, 15] {
+            let err = CardError::from(openpgp_card::Error::CardStatus(
+                StatusBytes::PasswordNotChecked(retries),
+            ));
+            assert!(
+                matches!(
+                    err,
+                    CardError::PinIncorrect {
+                        retries_remaining
+                    } if retries_remaining == retries
+                ),
+                "expected PinIncorrect({retries}), got {err:?}"
+            );
+        }
+
+        assert!(matches!(
+            CardError::from(openpgp_card::Error::CardStatus(
+                StatusBytes::AuthenticationMethodBlocked
+            )),
+            CardError::PinBlocked
+        ));
+
+        assert!(matches!(
+            CardError::from(openpgp_card::Error::CardStatus(
+                StatusBytes::IncorrectParametersCommandDataField
+            )),
+            CardError::CardError(_)
+        ));
     }
 }
