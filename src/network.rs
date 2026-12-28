@@ -141,9 +141,11 @@ fn is_non_global_ip(ip: std::net::IpAddr) -> bool {
                 || (segments[0] & 0xfe00) == 0xfc00
                 || (segments[0] & 0xffc0) == 0xfe80
                 || (segments[0] & 0xffc0) == 0xfec0 // fec0::/10 site-local
+                || segments[..3] == [0x64, 0xff9b, 1] // 64:ff9b:1::/48 local-use translation
                 || segments[..4] == [0x100, 0, 0, 0] // 100::/64 discard-only
                 || segments[..3] == [0x2001, 2, 0] // 2001:2::/48 benchmarking
                 || (segments[0] == 0x2001 && segments[1] == 0x0db8)
+                || (segments[0] == 0x3fff && segments[1] < 0x1000) // 3fff::/20 documentation
         }
     }
 }
@@ -178,7 +180,8 @@ fn validate_wkd_redirect_target(
     url: &reqwest::Url,
     previous_count: usize,
 ) -> std::result::Result<(), &'static str> {
-    if previous_count >= MAX_WKD_REDIRECTS {
+    // reqwest includes the initial URL, so the first redirect has count 1.
+    if previous_count > MAX_WKD_REDIRECTS {
         return Err("too many WKD redirects");
     }
     if url.scheme() != "https" {
@@ -1664,18 +1667,18 @@ mod tests {
             "https://[::ffff:192.0.0.10]/",
             "https://198.17.255.255/",
             "https://198.20.0.0/",
+            "https://[64:ff9b:0:ffff:ffff:ffff:ffff:ffff]/",
+            "https://[64:ff9b:2::]/",
             "https://[2001:3::1]/",
+            "https://[3ffe:ffff:ffff:ffff:ffff:ffff:ffff:ffff]/",
+            "https://[3fff:1000::]/",
             "https://[2606:2800:220:1:248:1893:25c8:1946]/.well-known/openpgpkey/hu/abc",
         ];
         for raw in allowed {
             let url = reqwest::Url::parse(raw).unwrap();
             assert!(
-                validate_wkd_redirect_target(&url, 0).is_ok(),
+                validate_wkd_redirect_target(&url, 1).is_ok(),
                 "expected allowed WKD redirect: {raw}"
-            );
-            assert!(
-                validate_wkd_redirect_target(&url, MAX_WKD_REDIRECTS).is_err(),
-                "redirect hop limit must reject hop {MAX_WKD_REDIRECTS}"
             );
         }
 
@@ -1699,8 +1702,12 @@ mod tests {
             "https://[fe80::1]/",
             "https://[fec0::1]/",
             "https://[feff:ffff:ffff:ffff:ffff:ffff:ffff:ffff]/",
+            "https://[64:ff9b:1::]/",
+            "https://[64:ff9b:1:ffff:ffff:ffff:ffff:ffff]/",
             "https://[2001:2::1]/",
             "https://[2001:2:0:ffff:ffff:ffff:ffff:ffff]/",
+            "https://[3fff::]/",
+            "https://[3fff:fff:ffff:ffff:ffff:ffff:ffff:ffff]/",
             "https://[100::1]/",
             "https://[100::ffff:ffff:ffff:ffff]/",
             "https://[fc00::1]/",
@@ -1713,10 +1720,58 @@ mod tests {
         for raw in blocked {
             let url = reqwest::Url::parse(raw).unwrap();
             assert!(
-                validate_wkd_redirect_target(&url, 0).is_err(),
+                validate_wkd_redirect_target(&url, 1).is_err(),
                 "expected blocked WKD redirect: {raw}"
             );
         }
+    }
+
+    #[test]
+    #[cfg(feature = "network")]
+    fn wkd_redirect_limit_allows_five_hops_and_rejects_the_sixth() {
+        let url = reqwest::Url::parse("https://wkd.example.org/key").unwrap();
+        assert_eq!(validate_wkd_redirect_target(&url, 5), Ok(()));
+        assert_eq!(
+            validate_wkd_redirect_target(&url, 6),
+            Err("too many WKD redirects")
+        );
+    }
+
+    #[cfg(feature = "network")]
+    fn accept_wkd_client(
+        listener: &std::net::TcpListener,
+        timeout: std::time::Duration,
+    ) -> std::io::Result<std::net::TcpStream> {
+        use std::io::ErrorKind;
+        use std::time::{Duration, Instant};
+
+        listener.set_nonblocking(true)?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            match listener.accept() {
+                Ok((socket, _)) => {
+                    socket.set_nonblocking(false)?;
+                    socket.set_read_timeout(Some(timeout))?;
+                    socket.set_write_timeout(Some(timeout))?;
+                    return Ok(socket);
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        return Err(ErrorKind::TimedOut.into());
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "network")]
+    fn wkd_listener_times_out_without_a_client() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let err = accept_wkd_client(&listener, std::time::Duration::from_millis(10)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
     }
 
     #[test]
@@ -1734,7 +1789,9 @@ mod tests {
             let url = format!("http://{}/wkd", listener.local_addr().unwrap());
             std::thread::scope(|scope| {
                 let server = scope.spawn(|| {
-                    let (mut socket, _) = listener.accept().unwrap();
+                    let mut socket =
+                        accept_wkd_client(&listener, std::time::Duration::from_secs(5))
+                            .expect("waiting for WKD request");
                     let mut lines = BufReader::new(&socket).lines();
                     for line in &mut lines {
                         if line.unwrap().is_empty() {
