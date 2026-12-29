@@ -7,10 +7,9 @@ use rusqlite::{params, Connection};
 
 use crate::internal::{
     direct_signature_order, equivalent_binding_with_valid_backsig_budgeted, fingerprint_to_hex,
-    get_algorithm_name, get_key_bit_size, get_key_expiration, keyid_to_hex,
-    most_recent_verified_subkey_binding, parse_key, primary_expiration_from_signature,
-    summary_primary_uid_at, system_time_to_datetime, v4_expiry_windows,
-    verified_primary_revocation, verify_key_self_sig,
+    get_algorithm_name, get_key_bit_size, keyid_to_hex, most_recent_verified_subkey_binding,
+    parse_key, primary_expiration_from_signature, summary_primary_uid_at, system_time_to_datetime,
+    v4_expiry_windows, verified_primary_revocation, verify_key_self_sig, VerifiedCert,
 };
 
 /// Current schema version.
@@ -65,6 +64,12 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
         }
     }
 
+    if current_version == 0 && !conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name <> 'schema_version')",
+        [], |row| row.get::<_, bool>(0),
+    )? {
+        return init_empty_store(conn);
+    }
     if current_version < SCHEMA_VERSION {
         migrate(conn, current_version)?;
     }
@@ -77,7 +82,127 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Run migrations from current version to latest.
+/// New stores have no legacy tables or cached rows to convert. Use the same
+/// table definitions as the upgrade path and stamp the version atomically.
+fn init_empty_store(conn: &Connection) -> rusqlite::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    create_keys(
+        &tx,
+        "keys",
+        "key_data",
+        ",
+        is_revoked INTEGER NOT NULL DEFAULT 0, revocation_time TEXT,
+        expiration_time TEXT, cert_created_at TEXT",
+    )?;
+    tx.execute_batch("CREATE INDEX IF NOT EXISTS idx_keys_is_secret ON keys(is_secret)")?;
+    create_user_ids(&tx, "keys")?;
+    create_card_keys(&tx, "keys")?;
+    create_subkeys(&tx, "subkeys")?;
+    create_subkey_indexes(&tx)?;
+    create_v4_table(&tx)?;
+    create_v6_tables(&tx)?;
+    record_version(&tx)?;
+    tx.commit()
+}
+
+// Only the fixed table and column names of the legacy and current layouts
+// are interpolated here. No names or SQL fragments come from the database.
+fn create_keys(conn: &Connection, table: &str, data: &str, cache: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        &format!(
+            "CREATE TABLE IF NOT EXISTS {table} (
+            fingerprint TEXT PRIMARY KEY,
+            {data} BLOB NOT NULL,
+            is_secret INTEGER NOT NULL DEFAULT 0,
+            primary_uid TEXT,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP{cache}
+        )"
+        ),
+        [],
+    )?;
+
+    Ok(())
+}
+
+fn create_user_ids(conn: &Connection, parent: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        &format!(
+            "CREATE TABLE IF NOT EXISTS user_ids (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            fingerprint TEXT NOT NULL,
+            uid TEXT NOT NULL,
+            email TEXT,
+            FOREIGN KEY (fingerprint) REFERENCES {parent}(fingerprint) ON DELETE CASCADE,
+            UNIQUE(fingerprint, uid)
+        )"
+        ),
+        [],
+    )?;
+
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_user_ids_email ON user_ids(email)",
+        [],
+    )?;
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_user_ids_uid ON user_ids(uid)",
+        [],
+    )?;
+    Ok(())
+}
+
+fn create_v6_tables(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS v6_expirations (
+            fingerprint TEXT NOT NULL REFERENCES keys(fingerprint) ON DELETE CASCADE,
+            priority INTEGER NOT NULL,
+            valid_from INTEGER NOT NULL,
+            valid_until INTEGER,
+            expiration_time TEXT,
+            PRIMARY KEY (fingerprint, priority)
+        ) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS pending_v6_expirations (
+            fingerprint TEXT PRIMARY KEY REFERENCES keys(fingerprint) ON DELETE CASCADE
+        ) WITHOUT ROWID;",
+    )
+}
+
+fn create_v4_table(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS v4_expirations (
+            fingerprint TEXT NOT NULL REFERENCES keys(fingerprint) ON DELETE CASCADE,
+            priority INTEGER NOT NULL,
+            valid_from INTEGER NOT NULL,
+            valid_until INTEGER NOT NULL,
+            expiration_time TEXT,
+            PRIMARY KEY (fingerprint, priority)
+        ) WITHOUT ROWID;",
+    )
+}
+
+fn create_subkeys(conn: &Connection, table: &str) -> rusqlite::Result<()> {
+    conn.execute_batch(&format!(
+        "CREATE TABLE IF NOT EXISTS {table} (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             fingerprint TEXT NOT NULL,
+             subkey_fingerprint TEXT NOT NULL,
+             key_id TEXT NOT NULL,
+             key_type TEXT NOT NULL,
+             algorithm TEXT,
+             bit_length INTEGER,
+             FOREIGN KEY (fingerprint) REFERENCES keys(fingerprint) ON DELETE CASCADE,
+             UNIQUE(fingerprint, subkey_fingerprint)
+         );"
+    ))
+}
+
+fn create_subkey_indexes(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_subkeys_key_id ON subkeys(key_id);
+         CREATE INDEX IF NOT EXISTS idx_subkeys_subkey_fingerprint ON subkeys(subkey_fingerprint);",
+    )
+}
+
 fn migrate(conn: &Connection, from_version: u32) -> rusqlite::Result<()> {
     if from_version < 1 {
         migrate_v1(conn)?;
@@ -103,21 +228,21 @@ fn migrate(conn: &Connection, from_version: u32) -> rusqlite::Result<()> {
     }
     if from_version < 20261224 {
         migrate_v8(&tx)?;
-    } else if from_version < 20261225 {
-        // Existing v8 stores need current UID policy caches, the verified
-        // display UID, and the subkey index rebuilt under current policy.
-        migrate_v9(&tx)?;
     } else if from_version < 20261226 {
-        // Reuse the idempotent policy refresh for stores already stamped v9
-        // before the verified display UID was added.
-        migrate_v9(&tx)?;
+        // Both v8 and v9 stores need the verified display UID and current indexes.
+        refresh_indexes(&tx)?;
     }
+    record_version(&tx)?;
+    tx.commit()
+}
+
+fn record_version(tx: &Connection) -> rusqlite::Result<()> {
     tx.execute("DELETE FROM schema_version", [])?;
     tx.execute(
         "INSERT INTO schema_version (version) VALUES (?1)",
         [SCHEMA_VERSION],
     )?;
-    tx.commit()
+    Ok(())
 }
 
 /// Migration to version 1 - initial schema.
@@ -129,32 +254,8 @@ fn migrate(conn: &Connection, from_version: u32) -> rusqlite::Result<()> {
 /// v1/v2 installs migrate forward correctly.
 fn migrate_v1(conn: &Connection) -> rusqlite::Result<()> {
     // Main certificates table
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS certificates (
-            fingerprint TEXT PRIMARY KEY,
-            cert_data BLOB NOT NULL,
-            is_secret INTEGER NOT NULL DEFAULT 0,
-            primary_uid TEXT,
-            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-        )",
-        [],
-    )?;
-
-    // User IDs table for searching
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS user_ids (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            fingerprint TEXT NOT NULL,
-            uid TEXT NOT NULL,
-            email TEXT,
-            FOREIGN KEY (fingerprint) REFERENCES certificates(fingerprint) ON DELETE CASCADE,
-            UNIQUE(fingerprint, uid)
-        )",
-        [],
-    )?;
-
-    // Subkeys table for key ID lookups
+    create_keys(conn, "certificates", "cert_data", "")?;
+    create_user_ids(conn, "certificates")?;
     conn.execute(
         "CREATE TABLE IF NOT EXISTS subkeys (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -169,14 +270,6 @@ fn migrate_v1(conn: &Connection) -> rusqlite::Result<()> {
 
     // Indexes for efficient searching
     conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_user_ids_email ON user_ids(email)",
-        [],
-    )?;
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS idx_user_ids_uid ON user_ids(uid)",
-        [],
-    )?;
-    conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_subkeys_key_id ON subkeys(key_id)",
         [],
     )?;
@@ -190,8 +283,13 @@ fn migrate_v1(conn: &Connection) -> rusqlite::Result<()> {
 
 /// Migration to version 2 - add card_keys table for card-key associations.
 fn migrate_v2(conn: &Connection) -> rusqlite::Result<()> {
+    create_card_keys(conn, "certificates")
+}
+
+fn create_card_keys(conn: &Connection, parent: &str) -> rusqlite::Result<()> {
     conn.execute(
-        "CREATE TABLE IF NOT EXISTS card_keys (
+        &format!(
+            "CREATE TABLE IF NOT EXISTS card_keys (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             fingerprint TEXT NOT NULL,
             card_ident TEXT NOT NULL,
@@ -200,9 +298,10 @@ fn migrate_v2(conn: &Connection) -> rusqlite::Result<()> {
             slot TEXT NOT NULL,
             slot_fingerprint TEXT NOT NULL,
             last_seen TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            FOREIGN KEY (fingerprint) REFERENCES certificates(fingerprint) ON DELETE CASCADE,
+            FOREIGN KEY (fingerprint) REFERENCES {parent}(fingerprint) ON DELETE CASCADE,
             UNIQUE(card_ident, slot)
-        )",
+        )"
+        ),
         [],
     )?;
 
@@ -354,40 +453,13 @@ fn migrate_v4_body(conn: &Connection) -> rusqlite::Result<()> {
 /// rows are skipped (a log line is the only side-effect) so a single
 /// corrupt key can't block the migration.
 fn backfill_v4(conn: &Connection) -> rusqlite::Result<()> {
-    let mut stmt = conn.prepare("SELECT fingerprint FROM keys ORDER BY rowid ASC")?;
-    let fingerprints: Vec<String> = stmt
-        .query_map([], |row| row.get(0))?
-        .filter_map(|r| r.ok())
-        .collect();
-    drop(stmt);
-
-    let mut select = conn.prepare("SELECT key_data FROM keys WHERE fingerprint = ?1")?;
-    for fingerprint in fingerprints {
-        let mut rows = select.query([&fingerprint])?;
-        let Some(row) = rows.next()? else { continue };
-        let Ok(bytes) = row.get_ref(0)?.as_blob() else {
-            log::warn!("v4 backfill: skipping invalid key data for {fingerprint}");
-            continue;
-        };
-        let key_data = bytes.to_vec();
-        drop(rows);
-        let (public_key, _is_secret) = match parse_key(&key_data) {
-            Ok(pk) => pk,
-            Err(e) => {
-                log::warn!(
-                    "v4 backfill: skipping unparseable key {}: {}",
-                    fingerprint,
-                    e
-                );
-                continue;
-            }
-        };
-
+    for_each_key(conn, ALL_KEYS, |fingerprint, public_key| {
         // Primary key: creation + expiration + revocation.
         let cert_created_at =
             system_time_to_datetime(public_key.primary_key.created_at().into()).to_string();
 
-        let expiration_time = get_key_expiration(&public_key)
+        let expiration_time = VerifiedCert::at(public_key, pgp::types::Timestamp::now())
+            .expiration
             .map(system_time_to_datetime)
             .map(|dt| dt.to_string());
 
@@ -395,7 +467,7 @@ fn backfill_v4(conn: &Connection) -> rusqlite::Result<()> {
         // KeyRevocation packets into `revocation_signatures` without
         // verifying them, so a forged packet in a stored blob would
         // otherwise flip `is_revoked` to 1 on backfill.
-        let revocation_sig = verified_primary_revocation(&public_key);
+        let revocation_sig = verified_primary_revocation(public_key);
         let is_revoked = revocation_sig.is_some();
         let revocation_time = revocation_sig.and_then(|sig| sig.created()).map(|ts| {
             let st: std::time::SystemTime = ts.into();
@@ -439,28 +511,17 @@ fn backfill_v4(conn: &Connection) -> rusqlite::Result<()> {
                 params![&algorithm, bit_length, &subkey_fp],
             )?;
         }
-    }
-
-    Ok(())
+        Ok(())
+    })
 }
 
 /// In schema v5, V4 expiry remained static. A V6 key can switch to a
 /// different direct signature without any change to the stored packets.
 fn migrate_v5(conn: &Connection) -> rusqlite::Result<()> {
     let tx = conn.unchecked_transaction()?;
+    create_v6_tables(&tx)?;
     tx.execute_batch(
-        "CREATE TABLE IF NOT EXISTS v6_expirations (
-            fingerprint TEXT NOT NULL REFERENCES keys(fingerprint) ON DELETE CASCADE,
-            priority INTEGER NOT NULL,
-            valid_from INTEGER NOT NULL,
-            valid_until INTEGER,
-            expiration_time TEXT,
-            PRIMARY KEY (fingerprint, priority)
-        ) WITHOUT ROWID;
-        CREATE TABLE IF NOT EXISTS pending_v6_expirations (
-            fingerprint TEXT PRIMARY KEY REFERENCES keys(fingerprint) ON DELETE CASCADE
-        ) WITHOUT ROWID;
-        INSERT OR IGNORE INTO pending_v6_expirations (fingerprint)
+        "INSERT OR IGNORE INTO pending_v6_expirations (fingerprint)
             SELECT fingerprint FROM keys
             WHERE length(fingerprint) = 64 AND NOT EXISTS (
                 SELECT 1 FROM v6_expirations e WHERE e.fingerprint = keys.fingerprint
@@ -498,20 +559,8 @@ fn migrate_v8(conn: &Connection) -> rusqlite::Result<()> {
         && column_exists(conn, "subkeys", "subkey_fingerprint")?
         && column_exists(conn, "subkeys", "key_type")?;
 
-    conn.execute_batch(
-        "DROP TABLE IF EXISTS subkeys_new;
-         CREATE TABLE subkeys_new (
-             id INTEGER PRIMARY KEY AUTOINCREMENT,
-             fingerprint TEXT NOT NULL,
-             subkey_fingerprint TEXT NOT NULL,
-             key_id TEXT NOT NULL,
-             key_type TEXT NOT NULL,
-             algorithm TEXT,
-             bit_length INTEGER,
-             FOREIGN KEY (fingerprint) REFERENCES keys(fingerprint) ON DELETE CASCADE,
-             UNIQUE(fingerprint, subkey_fingerprint)
-         );",
-    )?;
+    conn.execute_batch("DROP TABLE IF EXISTS subkeys_new;")?;
+    create_subkeys(conn, "subkeys_new")?;
 
     if copy_existing {
         conn.execute(
@@ -525,104 +574,64 @@ fn migrate_v8(conn: &Connection) -> rusqlite::Result<()> {
 
     conn.execute_batch(
         "DROP TABLE IF EXISTS subkeys;
-         ALTER TABLE subkeys_new RENAME TO subkeys;
-         CREATE INDEX IF NOT EXISTS idx_subkeys_key_id ON subkeys(key_id);
-         CREATE INDEX IF NOT EXISTS idx_subkeys_subkey_fingerprint ON subkeys(subkey_fingerprint);",
+         ALTER TABLE subkeys_new RENAME TO subkeys;",
     )?;
 
-    let mut stmt = conn.prepare("SELECT fingerprint FROM keys ORDER BY rowid ASC")?;
-    let fingerprints = stmt
+    create_subkey_indexes(conn)?;
+    refresh_indexes(conn)
+}
+
+const ALL_KEYS: &str = "SELECT fingerprint FROM keys ORDER BY rowid ASC";
+
+/// Snapshot only the IDs. Finish reading each blob before the callback
+/// updates the same tables, and never keep all secret key blobs in memory.
+fn for_each_key(
+    conn: &Connection,
+    query: &str,
+    mut update: impl FnMut(&str, &SignedPublicKey) -> rusqlite::Result<()>,
+) -> rusqlite::Result<()> {
+    let fingerprints = conn
+        .prepare(query)?
         .query_map([], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    drop(stmt);
-
     let mut select = conn.prepare("SELECT key_data FROM keys WHERE fingerprint = ?1")?;
     for fp in fingerprints {
         let mut rows = select.query([&fp])?;
         let Some(row) = rows.next()? else { continue };
         let Ok(bytes) = row.get_ref(0)?.as_blob() else {
-            log::warn!("Skipping invalid key data for {fp} during subkeys migration");
+            log::warn!("Skipping invalid key data for {fp} during migration");
             continue;
         };
-        let bytes = bytes.to_vec();
+        let parsed = parse_key(bytes);
         drop(rows);
-        match parse_key(&bytes) {
-            Ok((key, _)) => {
-                if matches!(
-                    key.primary_key.public_params(),
-                    PublicParams::Unknown { .. }
-                ) {
-                    log::warn!(
-                        "Deferring subkeys backfill for unsupported primary algorithm on {fp}"
-                    );
-                    if key.primary_key.version() == KeyVersion::V6 {
-                        conn.execute(
-                            "INSERT OR IGNORE INTO pending_v6_expirations (fingerprint) VALUES (?1)",
-                            [&fp],
-                        )?;
-                    }
-                    continue;
-                }
-                refresh_cached_key_policy(conn, &fp, &key)?;
-                index_key_subkeys(conn, &fp, &key)?;
-            }
-            Err(e) => {
-                log::warn!("Skipping unreadable key {fp} during subkeys migration: {e}");
-            }
+        match parsed {
+            Ok((key, _)) => update(&fp, &key)?,
+            Err(e) => log::warn!("Skipping unreadable key {fp} during migration: {e}"),
         }
     }
     Ok(())
 }
 
-/// Refresh current certificate policy and subkey indexes for v8 stores.
 /// Keep opaque certificates' existing cache until a build can parse them.
-fn migrate_v9(conn: &Connection) -> rusqlite::Result<()> {
-    let mut stmt = conn.prepare("SELECT fingerprint FROM keys ORDER BY rowid ASC")?;
-    let fingerprints = stmt
-        .query_map([], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    drop(stmt);
-
-    let mut select = conn.prepare("SELECT key_data FROM keys WHERE fingerprint = ?1")?;
-    for fingerprint in fingerprints {
-        let mut rows = select.query([&fingerprint])?;
-        let Some(row) = rows.next()? else { continue };
-        let Ok(bytes) = row.get_ref(0)?.as_blob() else {
-            log::warn!("Skipping invalid key data for {fingerprint} during policy refresh");
-            continue;
-        };
-        let bytes = bytes.to_vec();
-        drop(rows);
-        match parse_key(&bytes) {
-            Ok((key, _)) => {
-                if matches!(
-                    key.primary_key.public_params(),
-                    PublicParams::Unknown { .. }
-                ) {
-                    log::warn!(
-                        "Deferring policy and subkey refresh for unsupported primary algorithm on {fingerprint}"
-                    );
-                    if key.primary_key.version() == KeyVersion::V6 {
-                        conn.execute(
-                            "INSERT OR IGNORE INTO pending_v6_expirations (fingerprint) VALUES (?1)",
-                            [&fingerprint],
-                        )?;
-                    }
-                    continue;
-                }
-                refresh_cached_key_policy(conn, &fingerprint, &key)?;
-                index_key_subkeys(conn, &fingerprint, &key)?;
+fn refresh_indexes(conn: &Connection) -> rusqlite::Result<()> {
+    for_each_key(conn, ALL_KEYS, |fp, key| {
+        if matches!(
+            key.primary_key.public_params(),
+            PublicParams::Unknown { .. }
+        ) {
+            if key.primary_key.version() == KeyVersion::V6 {
+                conn.execute(
+                    "INSERT OR IGNORE INTO pending_v6_expirations (fingerprint) VALUES (?1)",
+                    [fp],
+                )?;
             }
-            Err(e) => {
-                log::warn!("Skipping unreadable key {fingerprint} during policy refresh: {e}")
-            }
+            return Ok(());
         }
-    }
-    Ok(())
+        refresh_cached_key_policy(conn, fp, key)?;
+        index_key_subkeys(conn, fp, key)
+    })
 }
 
-/// Refresh summary policy fields and verified expiry windows from the same
-/// certificate that is used to rebuild the subkey index.
 fn refresh_cached_key_policy(
     conn: &Connection,
     fingerprint: &str,
@@ -711,8 +720,10 @@ pub(super) fn index_key_subkeys(
         }
         if let Some(&group_idx) = group_by_fp.get(&subkey_fp) {
             let first_idx = subkey_groups[group_idx].1;
-            if crate::keyring::key_material_matches(&subkey.key, &key.public_subkeys[first_idx].key)
-            {
+            if crate::internal::key_material_matches(
+                &subkey.key,
+                &key.public_subkeys[first_idx].key,
+            ) {
                 subkey_groups[group_idx].2.push(idx);
             }
         } else {
@@ -807,43 +818,21 @@ pub(super) fn index_key_subkeys(
 /// touching V6 keys awaiting algorithm support. Keep the old value if a
 /// stored certificate cannot be read.
 fn migrate_v6(conn: &Connection) -> rusqlite::Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS v4_expirations (
-            fingerprint TEXT NOT NULL REFERENCES keys(fingerprint) ON DELETE CASCADE,
-            priority INTEGER NOT NULL,
-            valid_from INTEGER NOT NULL,
-            valid_until INTEGER NOT NULL,
-            expiration_time TEXT,
-            PRIMARY KEY (fingerprint, priority)
-        ) WITHOUT ROWID;",
-    )?;
-    let mut stmt = conn.prepare("SELECT fingerprint FROM keys WHERE length(fingerprint) = 40")?;
-    let fingerprints = stmt
-        .query_map([], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    drop(stmt);
-    let mut select = conn.prepare("SELECT key_data FROM keys WHERE fingerprint = ?1")?;
-    for fp in fingerprints {
-        let mut rows = select.query([&fp])?;
-        let Some(row) = rows.next()? else { continue };
-        let Ok(bytes) = row.get_ref(0)?.as_blob() else {
-            log::warn!("Skipping invalid key data for {fp} during expiry migration");
-            continue;
-        };
-        let bytes = bytes.to_vec();
-        drop(rows);
-        match parse_key(&bytes) {
-            Ok((key, _)) if key.primary_key.version() == KeyVersion::V4 => {
-                cache_v4_expirations(conn, &fp, &key)?;
+    create_v4_table(conn)?;
+    for_each_key(
+        conn,
+        "SELECT fingerprint FROM keys WHERE length(fingerprint) = 40",
+        |fp, key| {
+            if key.primary_key.version() == KeyVersion::V4 {
+                cache_v4_expirations(conn, fp, key)?;
                 conn.execute(
                     "UPDATE keys SET expiration_time = NULL WHERE fingerprint = ?1",
-                    [&fp],
+                    [fp],
                 )?;
             }
-            _ => log::warn!("Skipping unreadable V4 key {fp} during expiry migration"),
-        }
-    }
-    Ok(())
+            Ok(())
+        },
+    )
 }
 
 pub(super) fn cache_v4_expirations(
@@ -882,38 +871,23 @@ fn backfill_pending_v6_expirations(
     conn: &Connection,
     reindex_subkeys: bool,
 ) -> rusqlite::Result<()> {
-    let mut pending = conn.prepare("SELECT fingerprint FROM pending_v6_expirations")?;
-    let fingerprints = pending
-        .query_map([], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut select = conn.prepare("SELECT key_data FROM keys WHERE fingerprint = ?1")?;
-    for fp in fingerprints {
-        let mut rows = select.query([&fp])?;
-        let Some(row) = rows.next()? else { continue };
-        let Ok(bytes) = row.get_ref(0)?.as_blob() else {
-            log::warn!("Skipping invalid key data for {fp} during expiry migration");
-            continue;
-        };
-        let bytes = bytes.to_vec();
-        drop(rows);
-        match parse_key(&bytes) {
-            Ok((key, _)) => {
-                if matches!(
-                    key.primary_key.public_params(),
-                    PublicParams::Unknown { .. }
-                ) {
-                    cache_v6_expirations(conn, &fp, &key)?;
-                    continue;
-                }
-                refresh_cached_key_policy(conn, &fp, &key)?;
-                if reindex_subkeys {
-                    index_key_subkeys(conn, &fp, &key)?;
-                }
+    for_each_key(
+        conn,
+        "SELECT fingerprint FROM pending_v6_expirations",
+        |fp, key| {
+            if matches!(
+                key.primary_key.public_params(),
+                PublicParams::Unknown { .. }
+            ) {
+                return cache_v6_expirations(conn, fp, key);
             }
-            Err(e) => log::warn!("Deferring expiry backfill for unreadable V6 key {fp}: {e}"),
-        }
-    }
-    Ok(())
+            refresh_cached_key_policy(conn, fp, key)?;
+            if reindex_subkeys {
+                index_key_subkeys(conn, fp, key)?;
+            }
+            Ok(())
+        },
+    )
 }
 
 /// Store verified signatures in policy order, including future and expired
@@ -1004,6 +978,40 @@ fn column_exists(conn: &Connection, table: &str, column: &str) -> rusqlite::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_store_and_upgraded_store_have_the_same_layout() {
+        let fresh = Connection::open_in_memory().unwrap();
+        init_schema(&fresh).unwrap();
+        let upgraded = Connection::open_in_memory().unwrap();
+        migrate_v1(&upgraded).unwrap();
+        init_schema(&upgraded).unwrap();
+        for sql in [
+            "SELECT m.name, p.name, p.type, p.[notnull], p.dflt_value, p.pk
+             FROM sqlite_master m, pragma_table_info(m.name) p WHERE m.type='table'
+             ORDER BY m.name, p.cid",
+            "SELECT m.name, f.[table], f.[from], f.[to], f.on_delete
+             FROM sqlite_master m, pragma_foreign_key_list(m.name) f WHERE m.type='table'
+             ORDER BY m.name, f.id",
+            "SELECT m.name, i.[unique], i.origin, c.name
+             FROM sqlite_master m, pragma_index_list(m.name) i, pragma_index_info(i.name) c
+             WHERE m.type='table' ORDER BY m.name, i.[unique], i.origin, c.name, c.seqno",
+        ] {
+            let layout = |conn: &Connection| {
+                let mut stmt = conn.prepare(sql).unwrap();
+                let n = stmt.column_count();
+                let rows = stmt
+                    .query_map([], |row| {
+                        (0..n)
+                            .map(|idx| row.get::<_, rusqlite::types::Value>(idx))
+                            .collect::<rusqlite::Result<Vec<_>>>()
+                    })
+                    .unwrap();
+                rows.collect::<rusqlite::Result<Vec<_>>>().unwrap()
+            };
+            assert_eq!(layout(&fresh), layout(&upgraded), "{sql}");
+        }
+    }
 
     #[test]
     fn test_init_schema() {

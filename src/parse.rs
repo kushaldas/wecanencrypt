@@ -17,7 +17,7 @@ use crate::internal::{
     classify_key_algorithm, fingerprint_to_hex, get_algorithm_name, get_key_bit_size,
     is_subkey_revoked, keyid_to_hex, most_recent_verified_binding_sig_with_backsig_budgeted,
     parse_key, subkey_binding_expiration_time, system_time_to_datetime,
-    verified_primary_revocation, verified_uid_states_at, verified_usable_subkey_binding_budgeted,
+    verified_primary_revocation, verified_usable_subkey_binding_budgeted,
     verified_usable_subkey_binding_matching_budgeted,
 };
 use crate::types::{
@@ -108,7 +108,7 @@ pub fn get_key_cipher_details(data: &[u8]) -> Result<Vec<KeyCipherDetails>> {
 }
 
 /// Extract OpenPGP key information from a parsed key.
-fn extract_key_info(
+pub(crate) fn extract_key_info(
     public_key: &SignedPublicKey,
     is_secret: bool,
     allow_expired: bool,
@@ -116,7 +116,7 @@ fn extract_key_info(
     // Get user IDs with certification details
     let primary_fp = fingerprint_to_hex(&public_key.primary_key);
     let now = Timestamp::now();
-    let uid_states = verified_uid_states_at(&public_key.primary_key, &public_key.details, now);
+    let verified = crate::internal::VerifiedCert::at(public_key, now);
     let user_ids: Vec<UserIDInfo> = public_key
         .details
         .users
@@ -125,7 +125,7 @@ fn extract_key_info(
             let value = String::from_utf8_lossy(u.id.id()).to_string();
 
             // Duplicate UID packets share certification and revocation state.
-            let state = uid_states.get(u.id.id());
+            let state = verified.uids.get(u.id.id());
             let revoked = state.is_some_and(|state| state.is_revoked());
             let revocation_time = state
                 .and_then(|state| state.revocation()?.created())
@@ -195,16 +195,15 @@ fn extract_key_info(
         .collect();
 
     // Primary key info
-    let fingerprint = fingerprint_to_hex(&public_key.primary_key);
+    let fingerprint = primary_fp;
     let key_id = keyid_to_hex(&public_key.primary_key);
     let creation_time = system_time_to_datetime(public_key.primary_key.created_at().into());
 
     // Read the effective expiry from verified, live self-signatures.
-    let expiration_time =
-        crate::internal::get_key_expiration(public_key).map(system_time_to_datetime);
+    let expiration_time = verified.expiration.map(system_time_to_datetime);
 
     // Check if primary can sign
-    let can_primary_sign = crate::internal::can_primary_sign(public_key);
+    let can_primary_sign = verified.can_sign;
 
     // Check key revocation: any KeyRevocation signature that
     // cryptographically verifies as signed by the primary key.

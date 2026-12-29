@@ -7,6 +7,7 @@
 //! ECDSA authentication keys are supported; ECDH/X25519 encryption keys are not
 //! usable for SSH authentication.
 
+use base64::prelude::{Engine as _, BASE64_STANDARD};
 use pgp::types::{KeyDetails, Password, PlainSecretParams, PublicParams};
 use zeroize::Zeroizing;
 
@@ -64,7 +65,7 @@ pub fn get_ssh_pubkey(key_data: &[u8], comment: Option<&str>) -> Result<String> 
     let (key_type, key_blob) = convert_params_to_ssh(params)?;
 
     // Format as SSH public key line (with trailing newline as per convention)
-    let key_data = base64_encode(&key_blob);
+    let key_data = BASE64_STANDARD.encode(&key_blob);
     let ssh_line = match comment {
         Some(c) => format!("{} {} {}\n", key_type, key_data, c),
         None => format!("{} {}\n", key_type, key_data),
@@ -350,44 +351,6 @@ fn signing_public_key(key: &impl KeyDetails) -> Result<SigningPublicKey> {
             "Signing key extraction not supported for this key type".to_string(),
         )),
     }
-}
-
-/// Simple base64 encoding (standard alphabet, no padding removal needed for SSH).
-fn base64_encode(data: &[u8]) -> String {
-    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-    let mut result = String::new();
-    let mut i = 0;
-
-    while i < data.len() {
-        let b0 = data[i];
-        let b1 = if i + 1 < data.len() { data[i + 1] } else { 0 };
-        let b2 = if i + 2 < data.len() { data[i + 2] } else { 0 };
-
-        let c0 = (b0 >> 2) as usize;
-        let c1 = (((b0 & 0x03) << 4) | (b1 >> 4)) as usize;
-        let c2 = (((b1 & 0x0f) << 2) | (b2 >> 6)) as usize;
-        let c3 = (b2 & 0x3f) as usize;
-
-        result.push(ALPHABET[c0] as char);
-        result.push(ALPHABET[c1] as char);
-
-        if i + 1 < data.len() {
-            result.push(ALPHABET[c2] as char);
-        } else {
-            result.push('=');
-        }
-
-        if i + 2 < data.len() {
-            result.push(ALPHABET[c3] as char);
-        } else {
-            result.push('=');
-        }
-
-        i += 3;
-    }
-
-    result
 }
 
 /// The algorithm and raw signature bytes from an SSH signing operation.
@@ -694,10 +657,10 @@ mod tests {
 
     #[test]
     fn test_base64_encode() {
-        assert_eq!(base64_encode(b""), "");
-        assert_eq!(base64_encode(b"f"), "Zg==");
-        assert_eq!(base64_encode(b"fo"), "Zm8=");
-        assert_eq!(base64_encode(b"foo"), "Zm9v");
-        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+        assert_eq!(BASE64_STANDARD.encode(b""), "");
+        assert_eq!(BASE64_STANDARD.encode(b"f"), "Zg==");
+        assert_eq!(BASE64_STANDARD.encode(b"fo"), "Zm8=");
+        assert_eq!(BASE64_STANDARD.encode(b"foo"), "Zm9v");
+        assert_eq!(BASE64_STANDARD.encode(b"foobar"), "Zm9vYmFy");
     }
 }

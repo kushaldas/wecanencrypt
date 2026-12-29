@@ -39,6 +39,24 @@ const SUMMARY_QUERY: &str = "
            )), is_revoked, revocation_time
     FROM keys";
 
+/// List and search skip unparseable certificates but propagate SQLite errors.
+fn key_infos(
+    stmt: &mut rusqlite::Statement<'_>,
+    params: impl rusqlite::Params,
+) -> Result<Vec<KeyInfo>> {
+    let mut keys = Vec::new();
+    let mut rows = stmt.query(params)?;
+    while let Some(row) = rows.next()? {
+        if let Ok(info) = parse_key_bytes(
+            row.get_ref(0)?.as_blob().map_err(rusqlite::Error::from)?,
+            true,
+        ) {
+            keys.push(info);
+        }
+    }
+    Ok(keys)
+}
+
 fn summary_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<KeySummary> {
     Ok(KeySummary {
         fingerprint: row.get(0)?,
@@ -549,20 +567,7 @@ impl KeyStore {
             .conn
             .prepare("SELECT key_data FROM keys ORDER BY updated_at DESC")?;
 
-        let rows = stmt.query_map([], |row| {
-            let data: Vec<u8> = row.get(0)?;
-            Ok(data)
-        })?;
-
-        let mut keys = Vec::new();
-        for row in rows {
-            let data = row?;
-            if let Ok(info) = parse_key_bytes(&data, true) {
-                keys.push(info);
-            }
-        }
-
-        Ok(keys)
+        key_infos(&mut stmt, [])
     }
 
     /// List all fingerprints in the store.
@@ -633,20 +638,7 @@ impl KeyStore {
              ORDER BY c.updated_at DESC",
         )?;
 
-        let rows = stmt.query_map([&pattern], |row| {
-            let data: Vec<u8> = row.get(0)?;
-            Ok(data)
-        })?;
-
-        let mut keys = Vec::new();
-        for row in rows {
-            let data = row?;
-            if let Ok(info) = parse_key_bytes(&data, true) {
-                keys.push(info);
-            }
-        }
-
-        Ok(keys)
+        key_infos(&mut stmt, [&pattern])
     }
 
     /// Search keys by email address.
@@ -682,20 +674,7 @@ impl KeyStore {
              ORDER BY c.updated_at DESC",
         )?;
 
-        let rows = stmt.query_map([&email_lower], |row| {
-            let data: Vec<u8> = row.get(0)?;
-            Ok(data)
-        })?;
-
-        let mut keys = Vec::new();
-        for row in rows {
-            let data = row?;
-            if let Ok(info) = parse_key_bytes(&data, true) {
-                keys.push(info);
-            }
-        }
-
-        Ok(keys)
+        key_infos(&mut stmt, [&email_lower])
     }
 
     /// Get all secret keys.
@@ -723,20 +702,7 @@ impl KeyStore {
             .conn
             .prepare("SELECT key_data FROM keys WHERE is_secret = 1 ORDER BY updated_at DESC")?;
 
-        let rows = stmt.query_map([], |row| {
-            let data: Vec<u8> = row.get(0)?;
-            Ok(data)
-        })?;
-
-        let mut keys = Vec::new();
-        for row in rows {
-            let data = row?;
-            if let Ok(info) = parse_key_bytes(&data, true) {
-                keys.push(info);
-            }
-        }
-
-        Ok(keys)
+        key_infos(&mut stmt, [])
     }
 
     /// Get all public-only keys.
@@ -764,20 +730,7 @@ impl KeyStore {
             .conn
             .prepare("SELECT key_data FROM keys WHERE is_secret = 0 ORDER BY updated_at DESC")?;
 
-        let rows = stmt.query_map([], |row| {
-            let data: Vec<u8> = row.get(0)?;
-            Ok(data)
-        })?;
-
-        let mut keys = Vec::new();
-        for row in rows {
-            let data = row?;
-            if let Ok(info) = parse_key_bytes(&data, true) {
-                keys.push(info);
-            }
-        }
-
-        Ok(keys)
+        key_infos(&mut stmt, [])
     }
 
     /// Update a key.
@@ -891,29 +844,8 @@ impl KeyStore {
     /// }
     /// ```
     pub fn find_by_key_id(&self, key_id: &str) -> Result<Option<Vec<u8>>> {
-        let result: std::result::Result<String, _> = self.conn.query_row(
-            "SELECT s.fingerprint
-             FROM subkeys s
-             JOIN keys k ON k.fingerprint = s.fingerprint
-             WHERE s.key_id = ?1
-             ORDER BY
-                 CASE WHEN s.fingerprint = s.subkey_fingerprint THEN 0 ELSE 1 END,
-                 CASE WHEN s.key_type = 'signing' THEN 0 ELSE 1 END,
-                 k.is_secret DESC,
-                 k.rowid ASC
-             LIMIT 1",
-            [key_id],
-            |row| row.get(0),
-        );
-
-        match result {
-            Ok(fp) => {
-                let data = self.export_key(&fp)?;
-                Ok(Some(data))
-            }
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-            Err(e) => Err(e.into()),
-        }
+        self.matching_keys("key_id", key_id, true)
+            .map(|keys| keys.into_iter().next())
     }
 
     /// Find all keys matching a key ID (primary key or verified subkey).
@@ -924,29 +856,7 @@ impl KeyStore {
     /// back-signature-verified signing subkeys, then secret keys owned by the
     /// user, then earliest-imported keys.
     pub fn find_all_by_key_id(&self, key_id: &str) -> Result<Vec<Vec<u8>>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT s.fingerprint
-             FROM subkeys s
-             JOIN keys k ON k.fingerprint = s.fingerprint
-             WHERE s.key_id = ?1
-             GROUP BY s.fingerprint
-             ORDER BY
-                 MIN(CASE WHEN s.fingerprint = s.subkey_fingerprint THEN 0 ELSE 1 END),
-                 MIN(CASE WHEN s.key_type = 'signing' THEN 0 ELSE 1 END),
-                 k.is_secret DESC,
-                 k.rowid ASC",
-        )?;
-
-        let fps = stmt
-            .query_map([key_id], |row| row.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        drop(stmt);
-
-        let mut keys = Vec::with_capacity(fps.len());
-        for fp in fps {
-            keys.push(self.export_key(&fp)?);
-        }
-        Ok(keys)
+        self.matching_keys("key_id", key_id, false)
     }
 
     /// Find key by subkey fingerprint.
@@ -981,29 +891,8 @@ impl KeyStore {
     /// }
     /// ```
     pub fn find_by_subkey_fingerprint(&self, subkey_fp: &str) -> Result<Option<Vec<u8>>> {
-        let result: std::result::Result<String, _> = self.conn.query_row(
-            "SELECT s.fingerprint
-             FROM subkeys s
-             JOIN keys k ON k.fingerprint = s.fingerprint
-             WHERE s.subkey_fingerprint = ?1
-             ORDER BY
-                 CASE WHEN s.fingerprint = s.subkey_fingerprint THEN 0 ELSE 1 END,
-                 CASE WHEN s.key_type = 'signing' THEN 0 ELSE 1 END,
-                 k.is_secret DESC,
-                 k.rowid ASC
-             LIMIT 1",
-            [subkey_fp],
-            |row| row.get(0),
-        );
-
-        match result {
-            Ok(fp) => {
-                let data = self.export_key(&fp)?;
-                Ok(Some(data))
-            }
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-            Err(e) => Err(e.into()),
-        }
+        self.matching_keys("subkey_fingerprint", subkey_fp, true)
+            .map(|keys| keys.into_iter().next())
     }
 
     /// Find all keys containing a verified subkey (or primary key) with the
@@ -1013,29 +902,28 @@ impl KeyStore {
     /// back-signature-verified signing subkeys, then secret keys, then
     /// earliest-imported keys.
     pub fn find_all_by_subkey_fingerprint(&self, subkey_fp: &str) -> Result<Vec<Vec<u8>>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT s.fingerprint
-             FROM subkeys s
-             JOIN keys k ON k.fingerprint = s.fingerprint
-             WHERE s.subkey_fingerprint = ?1
-             GROUP BY s.fingerprint
-             ORDER BY
-                 MIN(CASE WHEN s.fingerprint = s.subkey_fingerprint THEN 0 ELSE 1 END),
-                 MIN(CASE WHEN s.key_type = 'signing' THEN 0 ELSE 1 END),
-                 k.is_secret DESC,
-                 k.rowid ASC",
-        )?;
+        self.matching_keys("subkey_fingerprint", subkey_fp, false)
+    }
 
-        let fps = stmt
-            .query_map([subkey_fp], |row| row.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        drop(stmt);
-
-        let mut keys = Vec::with_capacity(fps.len());
-        for fp in fps {
-            keys.push(self.export_key(&fp)?);
-        }
-        Ok(keys)
+    /// Select key blobs in the same query as their index entries. A key ID
+    /// can match multiple subkeys on one certificate, so group all-match results.
+    fn matching_keys(&self, column: &str, value: &str, first_only: bool) -> Result<Vec<Vec<u8>>> {
+        // Only the two fixed column names above are interpolated. The search
+        // value is always a bound parameter.
+        let order = if first_only {
+            "ORDER BY (s.fingerprint = s.subkey_fingerprint) DESC,
+                      (s.key_type = 'signing') DESC, k.is_secret DESC, k.rowid LIMIT 1"
+        } else {
+            "GROUP BY s.fingerprint
+             ORDER BY MAX(s.fingerprint = s.subkey_fingerprint) DESC,
+                      MAX(s.key_type = 'signing') DESC, k.is_secret DESC, k.rowid"
+        };
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT k.key_data FROM subkeys s JOIN keys k ON k.fingerprint = s.fingerprint
+             WHERE s.{column} = ?1 {order}"
+        ))?;
+        let rows = stmt.query_map([value], |row| row.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Save a card-key association.
@@ -1253,63 +1141,7 @@ impl KeyStore {
             return Ok(Vec::new());
         }
 
-        // All user_ids rows in one sweep, grouped by fingerprint.
-        let mut uids_by_fp: std::collections::HashMap<String, Vec<UserIdSummary>> =
-            std::collections::HashMap::new();
-        let mut stmt = self
-            .conn
-            .prepare("SELECT fingerprint, uid, email FROM user_ids ORDER BY fingerprint, id")?;
-        for row in stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Option<String>>(2)?,
-            ))
-        })? {
-            let (fp, uid, email) = row?;
-            uids_by_fp
-                .entry(fp)
-                .or_default()
-                .push(UserIdSummary { uid, email });
-        }
-        drop(stmt);
-
-        // All subkey rows in one sweep, grouped by fingerprint.
-        let mut subkeys_by_fp: std::collections::HashMap<String, Vec<SubkeySummary>> =
-            std::collections::HashMap::new();
-        let mut stmt = self.conn.prepare(
-            "SELECT fingerprint, subkey_fingerprint, key_id, key_type,
-                    algorithm, bit_length
-             FROM subkeys
-             ORDER BY fingerprint, id",
-        )?;
-        for row in stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, Option<String>>(4)?,
-                row.get::<_, Option<i64>>(5)?,
-            ))
-        })? {
-            let (fp, subkey_fp, key_id, key_type, algorithm, bit_length) = row?;
-            subkeys_by_fp.entry(fp).or_default().push(SubkeySummary {
-                fingerprint: subkey_fp,
-                key_id,
-                key_type,
-                algorithm,
-                bit_length: bit_length.map(|n| n as usize),
-            });
-        }
-        drop(stmt);
-
-        for summary in &mut primaries {
-            summary.user_ids = uids_by_fp.remove(&summary.fingerprint).unwrap_or_default();
-            summary.subkeys = subkeys_by_fp
-                .remove(&summary.fingerprint)
-                .unwrap_or_default();
-        }
+        self.hydrate_summaries(&mut primaries, None)?;
         Ok(primaries)
     }
 
@@ -1346,40 +1178,50 @@ impl KeyStore {
                 other => other.into(),
             })?;
 
-        let mut uid_stmt = self
-            .conn
-            .prepare("SELECT uid, email FROM user_ids WHERE fingerprint = ?1 ORDER BY id")?;
-        let user_ids: Vec<UserIdSummary> = uid_stmt
-            .query_map([fingerprint], |row| {
-                Ok(UserIdSummary {
-                    uid: row.get(0)?,
-                    email: row.get(1)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        drop(uid_stmt);
-
-        let mut sk_stmt = self.conn.prepare(
-            "SELECT subkey_fingerprint, key_id, key_type, algorithm, bit_length
-             FROM subkeys WHERE fingerprint = ?1 ORDER BY id",
-        )?;
-        let subkeys: Vec<SubkeySummary> = sk_stmt
-            .query_map([fingerprint], |row| {
-                let bit_length: Option<i64> = row.get(4)?;
-                Ok(SubkeySummary {
-                    fingerprint: row.get(0)?,
-                    key_id: row.get(1)?,
-                    key_type: row.get(2)?,
-                    algorithm: row.get(3)?,
-                    bit_length: bit_length.map(|n| n as usize),
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        drop(sk_stmt);
-
-        summary.user_ids = user_ids;
-        summary.subkeys = subkeys;
+        self.hydrate_summaries(std::slice::from_mut(&mut summary), Some(fingerprint))?;
         Ok(summary)
+    }
+    /// Fetch children in two scans for a list, or two indexed lookups for a single key.
+    fn hydrate_summaries(&self, keys: &mut [KeySummary], fingerprint: Option<&str>) -> Result<()> {
+        let positions: std::collections::HashMap<_, _> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, key)| (key.fingerprint.clone(), i))
+            .collect();
+        let filter = if fingerprint.is_some() {
+            "WHERE fingerprint = ?1"
+        } else {
+            ""
+        };
+        let mut users = self.conn.prepare(&format!(
+            "SELECT fingerprint, uid, email FROM user_ids {filter} ORDER BY fingerprint, id"
+        ))?;
+        let mut rows = users.query(rusqlite::params_from_iter(fingerprint))?;
+        while let Some(row) = rows.next()? {
+            if let Some(&idx) = positions.get(&row.get::<_, String>(0)?) {
+                keys[idx].user_ids.push(UserIdSummary {
+                    uid: row.get(1)?,
+                    email: row.get(2)?,
+                });
+            }
+        }
+        let mut subs = self.conn.prepare(&format!(
+            "SELECT fingerprint, subkey_fingerprint, key_id, key_type, algorithm, bit_length
+             FROM subkeys {filter} ORDER BY fingerprint, id"
+        ))?;
+        let mut rows = subs.query(rusqlite::params_from_iter(fingerprint))?;
+        while let Some(row) = rows.next()? {
+            if let Some(&idx) = positions.get(&row.get::<_, String>(0)?) {
+                keys[idx].subkeys.push(SubkeySummary {
+                    fingerprint: row.get(1)?,
+                    key_id: row.get(2)?,
+                    key_type: row.get(3)?,
+                    algorithm: row.get(4)?,
+                    bit_length: row.get::<_, Option<i64>>(5)?.map(|n| n as usize),
+                });
+            }
+        }
+        Ok(())
     }
 }
 

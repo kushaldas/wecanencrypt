@@ -10,24 +10,22 @@
 //! in one call returns [`crate::Error::KeyVersionMismatch`] instead of producing
 //! a message with ambiguous packet framing.
 
-use std::io::{BufReader, Cursor, Read};
+use std::io::{BufReader, Read, Write};
 use std::path::Path;
 
-use pgp::armor::Dearmor;
-use pgp::composed::{MessageBuilder, SignedPublicKey};
+use pgp::composed::{Esk, MessageBuilder, SignedPublicSubKey};
 use pgp::crypto::aead::{AeadAlgorithm, ChunkSize};
 use pgp::crypto::sym::SymmetricKeyAlgorithm;
-use pgp::packet::{Packet, PacketParser, PublicKeyEncryptedSessionKey};
+use pgp::packet::PublicKeyEncryptedSessionKey;
 use pgp::types::{KeyDetails, KeyVersion, Password};
 use rand::rng;
 
 use crate::error::{Error, Result};
 use crate::internal::{
-    can_secret_primary_sign, parse_public_key, parse_secret_key, subkey_binding_can_encrypt,
-    validate_secret_signing_usage, verified_usable_subkey_binding_matching_budgeted,
-    SigningKeyUsage,
+    parse_public_key, parse_secret_key, subkey_binding_can_encrypt,
+    verified_usable_subkey_binding_matching_budgeted, MessageFile, MessageInput, TrackedIo,
 };
-use crate::sign::{find_signing_subkey_budgeted, select_hash_for_params};
+use crate::sign::signing_key;
 
 /// Encrypt bytes to a single recipient.
 ///
@@ -227,63 +225,8 @@ pub fn encrypt_bytes_to_multiple_with_algo(
     sym_algo: SymmetricKeyAlgorithm,
 ) -> Result<Vec<u8>> {
     validate_sym_algo(sym_algo)?;
-
-    if recipient_keys.is_empty() {
-        return Err(Error::InvalidInput("No recipients specified".to_string()));
-    }
-
-    let mut policy_budget = crate::internal::PolicyVerifyBudget::default();
-    let (encryption_keys, recipients_version) =
-        collect_encryption_keys_budgeted(recipient_keys, &mut policy_budget)?;
-
-    // RFC 9580 §5.1.2 / §5.3.2: V6 PKESKs must precede a V2 SEIPD. Route V6
-    // recipient lists to the AEAD path automatically so callers using the
-    // plain `encrypt_*` entry points still get a compliant message.
-    if recipients_version == KeyVersion::V6 {
-        return encrypt_with_seipd_v2(&encryption_keys, plaintext, armor, sym_algo);
-    }
-
-    // V4 uses a v3 PKESK. A single session key is shared by all recipients,
-    // so even one composite subkey restricts the cipher for the whole message.
-    if encryption_keys
-        .iter()
-        .any(|key| key.key.algorithm().is_pqc())
-        && !matches!(
-            sym_algo,
-            SymmetricKeyAlgorithm::AES128
-                | SymmetricKeyAlgorithm::AES192
-                | SymmetricKeyAlgorithm::AES256
-        )
-    {
-        return Err(Error::InvalidInput(
-            "V4 ML-KEM recipients require AES-128, AES-192 or AES-256".into(),
-        ));
-    }
-
-    let mut rng = rng();
-
-    // Build the encrypted message using SEIPD v1 (MDC)
-    let mut builder =
-        MessageBuilder::from_bytes("", plaintext.to_vec()).seipd_v1(&mut rng, sym_algo);
-
-    // Add all encryption keys as recipients
-    for key in &encryption_keys {
-        builder
-            .encrypt_to_key(&mut rng, key)
-            .map_err(|e| Error::Crypto(e.to_string()))?;
-    }
-
-    // Produce the output
-    if armor {
-        let armored = builder
-            .to_armored_string(&mut rng, None.into())
-            .map_err(|e| Error::Crypto(e.to_string()))?;
-        Ok(armored.into_bytes())
-    } else {
-        builder
-            .to_vec(&mut rng)
-            .map_err(|e| Error::Crypto(e.to_string()))
-    }
+    let recipients = collect_visible_and_hidden_keys(recipient_keys, &[])?;
+    recipients.encrypt(plaintext, armor, sym_algo, None)
 }
 
 /// Encrypt bytes to multiple recipients using SEIPD v2 (RFC 9580, AEAD) with a
@@ -324,22 +267,14 @@ pub fn encrypt_bytes_to_multiple_seipd_v2(
     sym_algo: SymmetricKeyAlgorithm,
 ) -> Result<Vec<u8>> {
     validate_sym_algo(sym_algo)?;
-
-    if recipient_keys.is_empty() {
-        return Err(Error::InvalidInput("No recipients specified".to_string()));
-    }
-
-    let (encryption_keys, version) = collect_encryption_keys(recipient_keys)?;
-    // RFC 9580 §5.1.2 / §5.3.2 forbid combining V3 PKESK (V4 recipients) with
-    // SEIPD v2. Enforce V6 recipients across all explicit *_v2 / *_seipd_v2
-    // entry points (ADR 0003).
-    if version != KeyVersion::V6 {
+    let recipients = collect_visible_and_hidden_keys(recipient_keys, &[])?;
+    if recipients.version != KeyVersion::V6 {
         return Err(Error::KeyVersionMismatch {
             existing: KeyVersion::V6,
-            incoming: version,
+            incoming: recipients.version,
         });
     }
-    encrypt_with_seipd_v2(&encryption_keys, plaintext, armor, sym_algo)
+    recipients.encrypt(plaintext, armor, sym_algo, None)
 }
 
 /// Sign and encrypt bytes to one or more recipients in a single OpenPGP
@@ -392,80 +327,14 @@ pub fn sign_and_encrypt_to_multiple(
     plaintext: &[u8],
     armor: bool,
 ) -> Result<Vec<u8>> {
-    if recipient_keys.is_empty() {
-        return Err(Error::InvalidInput("No recipients specified".to_string()));
-    }
-
-    let secret_key = parse_secret_key(signer_secret_key)?;
-    validate_secret_signing_usage(&secret_key, SigningKeyUsage::DataSignature)?;
-
-    let mut policy_budget = crate::internal::PolicyVerifyBudget::default();
-    let (encryption_keys, recipients_version) =
-        collect_encryption_keys_budgeted(recipient_keys, &mut policy_budget)?;
-
-    // Pick the signing key once so both seipd-v1 and seipd-v2 branches use
-    // the same selection rule as `sign_bytes`. The chosen `&dyn SigningKey`
-    // is borrowed from `secret_key` for the rest of this function.
-    let (signing_key, hash_alg): (&dyn pgp::types::SigningKey, _) =
-        if let Some(subkey) = find_signing_subkey_budgeted(&secret_key, &mut policy_budget) {
-            let h = select_hash_for_params(subkey.key.public_params());
-            (&subkey.key, h)
-        } else if can_secret_primary_sign(&secret_key) {
-            let h = select_hash_for_params(secret_key.primary_key.public_params());
-            (&secret_key.primary_key, h)
-        } else {
-            return Err(Error::NoSigningSubkey);
-        };
-
-    let mut rng = rng();
-    let signer_pwd: Password = signer_password.into();
-
-    // The SEIPD-typed MessageBuilder's `sign` and `encrypt_to_key` methods
-    // are split across two type states; the cleanest way to share the body
-    // is two parallel branches that each produce the final bytes.
-    if recipients_version == KeyVersion::V6 {
-        let mut builder = MessageBuilder::from_bytes("", plaintext.to_vec()).seipd_v2(
-            &mut rng,
-            SymmetricKeyAlgorithm::AES256,
-            AeadAlgorithm::Ocb,
-            ChunkSize::default(),
-        );
-        builder.sign(signing_key, signer_pwd, hash_alg);
-        for key in &encryption_keys {
-            builder
-                .encrypt_to_key(&mut rng, key)
-                .map_err(|e| Error::Crypto(e.to_string()))?;
-        }
-        if armor {
-            builder
-                .to_armored_string(&mut rng, None.into())
-                .map(|s| s.into_bytes())
-                .map_err(|e| Error::Crypto(e.to_string()))
-        } else {
-            builder
-                .to_vec(&mut rng)
-                .map_err(|e| Error::Crypto(e.to_string()))
-        }
-    } else {
-        let mut builder = MessageBuilder::from_bytes("", plaintext.to_vec())
-            .seipd_v1(&mut rng, SymmetricKeyAlgorithm::AES256);
-        builder.sign(signing_key, signer_pwd, hash_alg);
-        for key in &encryption_keys {
-            builder
-                .encrypt_to_key(&mut rng, key)
-                .map_err(|e| Error::Crypto(e.to_string()))?;
-        }
-        if armor {
-            builder
-                .to_armored_string(&mut rng, None.into())
-                .map(|s| s.into_bytes())
-                .map_err(|e| Error::Crypto(e.to_string()))
-        } else {
-            builder
-                .to_vec(&mut rng)
-                .map_err(|e| Error::Crypto(e.to_string()))
-        }
-    }
+    sign_and_encrypt_to_multiple_with_hidden(
+        signer_secret_key,
+        signer_password,
+        recipient_keys,
+        &[],
+        plaintext,
+        armor,
+    )
 }
 
 /// Sign-and-encrypt to a mixed set of "visible" and "hidden" recipients.
@@ -534,86 +403,15 @@ pub fn sign_and_encrypt_to_multiple_with_hidden(
     plaintext: &[u8],
     armor: bool,
 ) -> Result<Vec<u8>> {
-    let secret_key = parse_secret_key(signer_secret_key)?;
-    validate_secret_signing_usage(&secret_key, SigningKeyUsage::DataSignature)?;
-
-    // Single-pass-per-side: each recipient key is parsed exactly once.
-    // The helper also catches both empty-empty and mixed V4/V6 splits.
-    let mut policy_budget = crate::internal::PolicyVerifyBudget::default();
-    let (visible_subkeys, hidden_subkeys, recipients_version) =
-        collect_visible_and_hidden_keys_budgeted(
-            visible_recipient_keys,
-            hidden_recipient_keys,
-            &mut policy_budget,
-        )?;
-
-    let (signing_key, hash_alg): (&dyn pgp::types::SigningKey, _) =
-        if let Some(subkey) = find_signing_subkey_budgeted(&secret_key, &mut policy_budget) {
-            let h = select_hash_for_params(subkey.key.public_params());
-            (&subkey.key, h)
-        } else if can_secret_primary_sign(&secret_key) {
-            let h = select_hash_for_params(secret_key.primary_key.public_params());
-            (&secret_key.primary_key, h)
-        } else {
-            return Err(Error::NoSigningSubkey);
-        };
-
-    let mut rng = rng();
-    let signer_pwd: Password = signer_password.into();
-
-    if recipients_version == KeyVersion::V6 {
-        let mut builder = MessageBuilder::from_bytes("", plaintext.to_vec()).seipd_v2(
-            &mut rng,
-            SymmetricKeyAlgorithm::AES256,
-            AeadAlgorithm::Ocb,
-            ChunkSize::default(),
-        );
-        builder.sign(signing_key, signer_pwd, hash_alg);
-        for key in &visible_subkeys {
-            builder
-                .encrypt_to_key(&mut rng, key)
-                .map_err(|e| Error::Crypto(e.to_string()))?;
-        }
-        for key in &hidden_subkeys {
-            builder
-                .encrypt_to_key_anonymous(&mut rng, key)
-                .map_err(|e| Error::Crypto(e.to_string()))?;
-        }
-        if armor {
-            builder
-                .to_armored_string(&mut rng, None.into())
-                .map(|s| s.into_bytes())
-                .map_err(|e| Error::Crypto(e.to_string()))
-        } else {
-            builder
-                .to_vec(&mut rng)
-                .map_err(|e| Error::Crypto(e.to_string()))
-        }
-    } else {
-        let mut builder = MessageBuilder::from_bytes("", plaintext.to_vec())
-            .seipd_v1(&mut rng, SymmetricKeyAlgorithm::AES256);
-        builder.sign(signing_key, signer_pwd, hash_alg);
-        for key in &visible_subkeys {
-            builder
-                .encrypt_to_key(&mut rng, key)
-                .map_err(|e| Error::Crypto(e.to_string()))?;
-        }
-        for key in &hidden_subkeys {
-            builder
-                .encrypt_to_key_anonymous(&mut rng, key)
-                .map_err(|e| Error::Crypto(e.to_string()))?;
-        }
-        if armor {
-            builder
-                .to_armored_string(&mut rng, None.into())
-                .map(|s| s.into_bytes())
-                .map_err(|e| Error::Crypto(e.to_string()))
-        } else {
-            builder
-                .to_vec(&mut rng)
-                .map_err(|e| Error::Crypto(e.to_string()))
-        }
-    }
+    let mut budget = crate::internal::PolicyVerifyBudget::default();
+    let recipients = collect_visible_and_hidden_keys_budgeted(
+        visible_recipient_keys,
+        hidden_recipient_keys,
+        &mut budget,
+    )?;
+    let key = parse_secret_key(signer_secret_key)?;
+    let signer = signing_key(&key, false, &mut budget)?;
+    recipients.encrypt_signed(plaintext, armor, signer, signer_password.into())
 }
 
 /// Encrypt to a mixed set of "visible" and "hidden" recipients (no
@@ -648,81 +446,20 @@ pub fn encrypt_bytes_to_multiple_with_hidden(
     plaintext: &[u8],
     armor: bool,
 ) -> Result<Vec<u8>> {
-    let (visible_subkeys, hidden_subkeys, recipients_version) =
-        collect_visible_and_hidden_keys(visible_recipient_keys, hidden_recipient_keys)?;
-
-    let mut rng = rng();
-
-    if recipients_version == KeyVersion::V6 {
-        let mut builder = MessageBuilder::from_bytes("", plaintext.to_vec()).seipd_v2(
-            &mut rng,
-            SymmetricKeyAlgorithm::AES256,
-            AeadAlgorithm::Ocb,
-            ChunkSize::default(),
-        );
-        for key in &visible_subkeys {
-            builder
-                .encrypt_to_key(&mut rng, key)
-                .map_err(|e| Error::Crypto(e.to_string()))?;
-        }
-        for key in &hidden_subkeys {
-            builder
-                .encrypt_to_key_anonymous(&mut rng, key)
-                .map_err(|e| Error::Crypto(e.to_string()))?;
-        }
-        if armor {
-            builder
-                .to_armored_string(&mut rng, None.into())
-                .map(|s| s.into_bytes())
-                .map_err(|e| Error::Crypto(e.to_string()))
-        } else {
-            builder
-                .to_vec(&mut rng)
-                .map_err(|e| Error::Crypto(e.to_string()))
-        }
-    } else {
-        let mut builder = MessageBuilder::from_bytes("", plaintext.to_vec())
-            .seipd_v1(&mut rng, SymmetricKeyAlgorithm::AES256);
-        for key in &visible_subkeys {
-            builder
-                .encrypt_to_key(&mut rng, key)
-                .map_err(|e| Error::Crypto(e.to_string()))?;
-        }
-        for key in &hidden_subkeys {
-            builder
-                .encrypt_to_key_anonymous(&mut rng, key)
-                .map_err(|e| Error::Crypto(e.to_string()))?;
-        }
-        if armor {
-            builder
-                .to_armored_string(&mut rng, None.into())
-                .map(|s| s.into_bytes())
-                .map_err(|e| Error::Crypto(e.to_string()))
-        } else {
-            builder
-                .to_vec(&mut rng)
-                .map_err(|e| Error::Crypto(e.to_string()))
-        }
-    }
+    collect_visible_and_hidden_keys(visible_recipient_keys, hidden_recipient_keys)?.encrypt(
+        plaintext,
+        armor,
+        SymmetricKeyAlgorithm::AES256,
+        None,
+    )
 }
 
-/// Two-list variant of [`collect_encryption_keys`]: parse the visible and
-/// hidden recipient lists exactly once each, then validate they share a
-/// single [`KeyVersion`]. Returns `(visible_subkeys, hidden_subkeys, version)`.
-///
-/// At least one of the two lists must be non-empty; an empty-empty call
-/// is rejected with [`Error::InvalidInput`]. A mixed V4/V6 split between
-/// the two sides surfaces as [`Error::KeyVersionMismatch`] - RFC 9580
-/// forbids V6 ESK packets preceding a V1 SEIPD and vice versa, so the
-/// caller could not route the message down a single SEIPD path.
-pub(crate) fn collect_visible_and_hidden_keys(
+/// All recipients must share a version because one encrypted message has
+/// a single SEIPD version, including when some recipients are hidden.
+fn collect_visible_and_hidden_keys(
     visible_recipient_keys: &[&[u8]],
     hidden_recipient_keys: &[&[u8]],
-) -> Result<(
-    Vec<pgp::composed::SignedPublicSubKey>,
-    Vec<pgp::composed::SignedPublicSubKey>,
-    KeyVersion,
-)> {
+) -> Result<Recipients> {
     let mut policy_budget = crate::internal::PolicyVerifyBudget::default();
     collect_visible_and_hidden_keys_budgeted(
         visible_recipient_keys,
@@ -735,49 +472,55 @@ pub(crate) fn collect_visible_and_hidden_keys_budgeted(
     visible_recipient_keys: &[&[u8]],
     hidden_recipient_keys: &[&[u8]],
     policy_budget: &mut crate::internal::PolicyVerifyBudget,
-) -> Result<(
-    Vec<pgp::composed::SignedPublicSubKey>,
-    Vec<pgp::composed::SignedPublicSubKey>,
-    KeyVersion,
-)> {
-    if visible_recipient_keys.is_empty() && hidden_recipient_keys.is_empty() {
-        return Err(Error::InvalidInput("No recipients specified".to_string()));
-    }
-
-    // Walk each side at most once. Each call validates intra-list version
-    // consistency. Comparing the two per-side versions afterwards catches
-    // a cross-side V4/V6 split.
-    let visible_result = if visible_recipient_keys.is_empty() {
-        None
-    } else {
-        Some(collect_encryption_keys_budgeted(
-            visible_recipient_keys,
-            policy_budget,
-        )?)
-    };
-    let hidden_result = if hidden_recipient_keys.is_empty() {
-        None
-    } else {
-        Some(collect_encryption_keys_budgeted(
-            hidden_recipient_keys,
-            policy_budget,
-        )?)
-    };
-
-    match (visible_result, hidden_result) {
-        (Some((v, ver_v)), Some((h, ver_h))) => {
-            if ver_v != ver_h {
-                return Err(Error::KeyVersionMismatch {
-                    existing: ver_v,
-                    incoming: ver_h,
-                });
+) -> Result<Recipients> {
+    let mut visible = Vec::new();
+    let mut hidden = Vec::new();
+    let mut version = None;
+    for (keys, selected) in [
+        (visible_recipient_keys, &mut visible),
+        (hidden_recipient_keys, &mut hidden),
+    ] {
+        for data in keys {
+            let key = parse_public_key(data)?;
+            crate::internal::validate_live_public_primary(&key)?;
+            let incoming = key.primary_key.version();
+            let existing = *version.get_or_insert(incoming);
+            if existing != incoming {
+                return Err(Error::KeyVersionMismatch { existing, incoming });
             }
-            Ok((v, h, ver_v))
+
+            let before = selected.len();
+            for subkey in key.public_subkeys {
+                if !subkey.key.algorithm().can_encrypt()
+                    || verified_usable_subkey_binding_matching_budgeted(
+                        &key.primary_key,
+                        &subkey,
+                        false,
+                        policy_budget,
+                        subkey_binding_can_encrypt,
+                    )
+                    .is_none()
+                {
+                    continue;
+                }
+                if subkey.key.version() != existing {
+                    return Err(Error::KeyVersionMismatch {
+                        existing,
+                        incoming: subkey.key.version(),
+                    });
+                }
+                selected.push(subkey);
+            }
+            if selected.len() == before {
+                return Err(Error::NoEncryptionSubkey);
+            }
         }
-        (Some((v, ver)), None) => Ok((v, Vec::new(), ver)),
-        (None, Some((h, ver))) => Ok((Vec::new(), h, ver)),
-        (None, None) => unreachable!("empty-empty was rejected above"),
     }
+    Ok(Recipients {
+        visible,
+        hidden,
+        version: version.ok_or_else(|| Error::InvalidInput("No recipients specified".into()))?,
+    })
 }
 
 /// Reject deprecated/insecure symmetric algorithms per RFC 9580 §9.3.
@@ -797,109 +540,109 @@ fn validate_sym_algo(sym_algo: SymmetricKeyAlgorithm) -> Result<()> {
     }
 }
 
-/// Parse recipient keys, verify all share a single key version, and collect
-/// valid encryption subkeys.
-///
-/// Returns `(subkeys, version)` where `version` is the key version shared by
-/// every recipient's primary key. A mixed V4/V6 recipient list is rejected
-/// with [`Error::KeyVersionMismatch`] since RFC 9580 forbids V6 ESK packets
-/// preceding a V1 SEIPD and vice versa. All recipients share one embedded
-/// back-signature verification budget for this collection operation.
-pub(crate) fn collect_encryption_keys(
-    recipient_keys: &[&[u8]],
-) -> Result<(Vec<pgp::composed::SignedPublicSubKey>, KeyVersion)> {
-    let mut policy_budget = crate::internal::PolicyVerifyBudget::default();
-    collect_encryption_keys_budgeted(recipient_keys, &mut policy_budget)
+/// Both sets share one session key and must use the same packet version.
+pub(crate) struct Recipients {
+    visible: Vec<SignedPublicSubKey>,
+    hidden: Vec<SignedPublicSubKey>,
+    version: KeyVersion,
 }
 
-pub(crate) fn collect_encryption_keys_budgeted(
-    recipient_keys: &[&[u8]],
-    policy_budget: &mut crate::internal::PolicyVerifyBudget,
-) -> Result<(Vec<pgp::composed::SignedPublicSubKey>, KeyVersion)> {
-    let mut encryption_keys = Vec::new();
-    let mut recipients_version: Option<KeyVersion> = None;
+impl Recipients {
+    pub(crate) fn encrypt_signed(
+        &self,
+        plaintext: &[u8],
+        armor: bool,
+        signer: &dyn pgp::types::SigningKey,
+        password: Password,
+    ) -> Result<Vec<u8>> {
+        self.encrypt(
+            plaintext,
+            armor,
+            SymmetricKeyAlgorithm::AES256,
+            Some((signer, password)),
+        )
+    }
 
-    for key_data in recipient_keys {
-        let public_key = parse_public_key(key_data)?;
-        crate::internal::validate_live_public_primary(&public_key)?;
-        let primary_version = public_key.primary_key.version();
-        match recipients_version {
-            None => recipients_version = Some(primary_version),
-            Some(existing) if existing != primary_version => {
-                return Err(Error::KeyVersionMismatch {
-                    existing,
-                    incoming: primary_version,
-                });
-            }
-            Some(_) => {}
+    fn encrypt(
+        &self,
+        plaintext: &[u8],
+        armor: bool,
+        algo: SymmetricKeyAlgorithm,
+        signer: Option<(&dyn pgp::types::SigningKey, Password)>,
+    ) -> Result<Vec<u8>> {
+        let mut output = Vec::new();
+        self.write(plaintext, &mut output, armor, algo, signer)?;
+        Ok(output)
+    }
+
+    fn write(
+        &self,
+        input: impl Read,
+        out: impl Write,
+        armor: bool,
+        algo: SymmetricKeyAlgorithm,
+        signer: Option<(&dyn pgp::types::SigningKey, Password)>,
+    ) -> Result<()> {
+        let mut rng = rng();
+        let mut input = TrackedIo::new(input);
+        let mut out = TrackedIo::new(out);
+        let mut builder = MessageBuilder::from_reader("", &mut input);
+        if let Some((key, password)) = signer {
+            builder.sign(key, password, key.hash_alg());
         }
-
-        let subkeys = find_valid_encryption_subkeys(&public_key, policy_budget)?;
-
-        // RFC 9580 §10.1.1: every subkey of a V6 primary must be V6, and a V4
-        // primary must not carry V6 subkeys. rpgp 0.19 already rejects
-        // mismatched keys at parse (`SignedPublicKey::from_bytes` errors with
-        // "Illegal public subkey V4 in v6 key"), so in practice this guard is
-        // defense-in-depth: it covers in-memory-constructed keys that bypass
-        // parse, and protects against any future relaxation of rpgp's parser.
-        // If it ever fires we still want a precise `KeyVersionMismatch`
-        // instead of dispatching down the wrong SEIPD path.
-        for subkey in &subkeys {
-            let subkey_version = subkey.key.version();
-            if subkey_version != primary_version {
-                return Err(Error::KeyVersionMismatch {
-                    existing: primary_version,
-                    incoming: subkey_version,
-                });
-            }
+        // pgp exposes recipient methods only on the two concrete SEIPD
+        // builders. Keep the recipient order and anonymity rules identical.
+        macro_rules! finish {
+            ($builder:expr) => {{
+                let mut encrypted = $builder;
+                for key in &self.visible {
+                    encrypted
+                        .encrypt_to_key(&mut rng, key)
+                        .map_err(|e| Error::Crypto(e.to_string()))?;
+                }
+                for key in &self.hidden {
+                    encrypted
+                        .encrypt_to_key_anonymous(&mut rng, key)
+                        .map_err(|e| Error::Crypto(e.to_string()))?;
+                }
+                let result = if armor {
+                    encrypted.to_armored_writer(
+                        &mut rng,
+                        crate::internal::armor_options(self.version),
+                        &mut out,
+                    )
+                } else {
+                    encrypted.to_writer(&mut rng, &mut out)
+                }
+                .map_err(|e| Error::Crypto(e.to_string()));
+                input.finish(out.finish(result))
+            }};
         }
-
-        encryption_keys.extend(subkeys);
-    }
-
-    if encryption_keys.is_empty() {
-        return Err(Error::NoEncryptionSubkey);
-    }
-
-    // `recipients_version` is Some here because `recipient_keys` was non-empty
-    // at the call site and the loop would have set it on the first iteration.
-    let version = recipients_version.expect("non-empty recipient list sets the version");
-    Ok((encryption_keys, version))
-}
-
-/// Shared SEIPDv2 message-assembly used by both the explicit `*_seipd_v2`
-/// public entry points and the auto-dispatch path in
-/// [`encrypt_bytes_to_multiple_with_algo`] for V6 recipients.
-fn encrypt_with_seipd_v2(
-    encryption_keys: &[pgp::composed::SignedPublicSubKey],
-    plaintext: &[u8],
-    armor: bool,
-    sym_algo: SymmetricKeyAlgorithm,
-) -> Result<Vec<u8>> {
-    let mut rng = rng();
-
-    let mut builder = MessageBuilder::from_bytes("", plaintext.to_vec()).seipd_v2(
-        &mut rng,
-        sym_algo,
-        AeadAlgorithm::Ocb,
-        ChunkSize::default(),
-    );
-
-    for key in encryption_keys {
-        builder
-            .encrypt_to_key(&mut rng, key)
-            .map_err(|e| Error::Crypto(e.to_string()))?;
-    }
-
-    if armor {
-        let armored = builder
-            .to_armored_string(&mut rng, None.into())
-            .map_err(|e| Error::Crypto(e.to_string()))?;
-        Ok(armored.into_bytes())
-    } else {
-        builder
-            .to_vec(&mut rng)
-            .map_err(|e| Error::Crypto(e.to_string()))
+        if self.version == KeyVersion::V6 {
+            return finish!(builder.seipd_v2(
+                &mut rng,
+                algo,
+                AeadAlgorithm::Ocb,
+                ChunkSize::default()
+            ));
+        }
+        if self
+            .visible
+            .iter()
+            .chain(&self.hidden)
+            .any(|key| key.key.algorithm().is_pqc())
+            && !matches!(
+                algo,
+                SymmetricKeyAlgorithm::AES128
+                    | SymmetricKeyAlgorithm::AES192
+                    | SymmetricKeyAlgorithm::AES256
+            )
+        {
+            return Err(Error::InvalidInput(
+                "V4 ML-KEM recipients require AES-128, AES-192 or AES-256".into(),
+            ));
+        }
+        finish!(builder.seipd_v1(&mut rng, algo))
     }
 }
 
@@ -959,13 +702,17 @@ pub fn encrypt_file_to_multiple(
     output: impl AsRef<Path>,
     armor: bool,
 ) -> Result<()> {
-    let plaintext = std::fs::read(input.as_ref())?;
-    let ciphertext = encrypt_bytes_to_multiple(recipient_keys, &plaintext, armor)?;
-    std::fs::write(output.as_ref(), ciphertext)?;
-    Ok(())
+    encrypt_reader_to_file(
+        recipient_keys,
+        BufReader::new(std::fs::File::open(input)?),
+        output,
+        armor,
+    )
 }
 
 /// Encrypt data from a reader to a file.
+///
+/// Read and write failures preserve the underlying error in [`Error::Io`].
 ///
 /// # Arguments
 /// * `recipient_keys` - Slice of recipient public keys
@@ -984,18 +731,20 @@ pub fn encrypt_file_to_multiple(
 /// ```
 pub fn encrypt_reader_to_file<R: Read>(
     recipient_keys: &[&[u8]],
-    mut reader: R,
+    reader: R,
     output: impl AsRef<Path>,
     armor: bool,
 ) -> Result<()> {
-    let mut plaintext = Vec::new();
-    reader.read_to_end(&mut plaintext)?;
-    let ciphertext = encrypt_bytes_to_multiple(recipient_keys, &plaintext, armor)?;
-    std::fs::write(output.as_ref(), ciphertext)?;
-    Ok(())
+    let recipients = collect_visible_and_hidden_keys(recipient_keys, &[])?;
+    crate::internal::write_message_file(output, |out| {
+        recipients.write(reader, out, armor, SymmetricKeyAlgorithm::AES256, None)
+    })
 }
 
 /// Get the key IDs that a message was encrypted for.
+///
+/// This follows outer signatures to find the encrypted message without
+/// verifying those signatures. Unencrypted messages return an empty list.
 ///
 /// # Arguments
 /// * `ciphertext` - The encrypted message (armored or binary)
@@ -1013,60 +762,32 @@ pub fn encrypt_reader_to_file<R: Read>(
 /// }
 /// ```
 pub fn bytes_encrypted_for(ciphertext: &[u8]) -> Result<Vec<String>> {
-    let mut key_ids = Vec::new();
+    encrypted_for(ciphertext)
+}
 
-    // Try to dearmor if it looks armored
-    let data = if ciphertext.starts_with(b"-----BEGIN PGP") {
-        let cursor = Cursor::new(ciphertext);
-        let dearmor = Dearmor::new(cursor);
-        let mut buf = Vec::new();
-        let mut reader = BufReader::new(dearmor);
-        reader.read_to_end(&mut buf)?;
-        buf
-    } else {
-        ciphertext.to_vec()
-    };
-
-    // Parse packets and look for PKESK
-    let parser = PacketParser::new(Cursor::new(&data));
-
-    for packet_result in parser {
-        match packet_result {
-            Ok(packet) => {
-                if let Packet::PublicKeyEncryptedSessionKey(pkesk) = packet {
-                    let key_id = match pkesk {
-                        PublicKeyEncryptedSessionKey::V3 { id, .. } => {
-                            // KeyId uses Display with lowercase hex, convert to uppercase
-                            format!("{}", id).to_uppercase()
-                        }
-                        PublicKeyEncryptedSessionKey::V6 { fingerprint, .. } => {
-                            // V6 PKESK uses fingerprint
-                            if let Some(fp) = fingerprint {
-                                format!("{}", fp).to_uppercase()
-                            } else {
-                                // Anonymous recipient
-                                continue;
-                            }
-                        }
-                        PublicKeyEncryptedSessionKey::Other { .. } => {
-                            // Unknown version, skip
-                            continue;
-                        }
-                    };
-                    key_ids.push(key_id);
-                }
+fn encrypted_for(input: &(impl MessageInput + ?Sized)) -> Result<Vec<String>> {
+    let message = input.checked_message()?;
+    Ok(crate::internal::message_esks(&message)?
+        .iter()
+        .filter_map(|packet| {
+            let Esk::PublicKeyEncryptedSessionKey(pkesk) = packet else {
+                return None;
+            };
+            match pkesk {
+                PublicKeyEncryptedSessionKey::V3 { id, .. } => Some(hex::encode_upper(id)),
+                PublicKeyEncryptedSessionKey::V6 {
+                    fingerprint: Some(fp),
+                    ..
+                } => Some(hex::encode_upper(fp.as_bytes())),
+                _ => None,
             }
-            Err(_) => {
-                // Stop on parsing error (we've probably hit encrypted data)
-                break;
-            }
-        }
-    }
-
-    Ok(key_ids)
+        })
+        .collect())
 }
 
 /// Get the key IDs that a file was encrypted for.
+///
+/// Like [`bytes_encrypted_for`], this follows outer signatures without verifying them.
 ///
 /// # Arguments
 /// * `path` - Path to the encrypted file
@@ -1082,49 +803,40 @@ pub fn bytes_encrypted_for(ciphertext: &[u8]) -> Result<Vec<String>> {
 /// println!("message has {} visible recipients", recipients.len());
 /// ```
 pub fn file_encrypted_for(path: impl AsRef<Path>) -> Result<Vec<String>> {
-    let ciphertext = std::fs::read(path.as_ref())?;
-    bytes_encrypted_for(&ciphertext)
-}
-
-/// Helper to find valid encryption subkeys from a public key.
-fn find_valid_encryption_subkeys(
-    key: &SignedPublicKey,
-    policy_budget: &mut crate::internal::PolicyVerifyBudget,
-) -> Result<Vec<pgp::composed::SignedPublicSubKey>> {
-    let mut valid_keys = Vec::new();
-
-    for subkey in &key.public_subkeys {
-        // Check if the subkey can encrypt
-        if !subkey.key.algorithm().can_encrypt() {
-            continue;
-        }
-
-        // Check the latest verified binding's encryption flags before spending
-        // the shared back-signature budget on a signing-only RSA subkey.
-        let Some(_binding) = verified_usable_subkey_binding_matching_budgeted(
-            &key.primary_key,
-            subkey,
-            false,
-            policy_budget,
-            subkey_binding_can_encrypt,
-        ) else {
-            continue;
-        };
-
-        valid_keys.push(subkey.clone());
-    }
-
-    if valid_keys.is_empty() {
-        return Err(Error::NoEncryptionSubkey);
-    }
-
-    Ok(valid_keys)
+    encrypted_for(&MessageFile::snapshot(std::fs::File::open(path)?)?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{create_key_simple, create_key_v6_simple, decrypt_bytes, get_pub_key, CipherSuite};
+    use pgp::{
+        armor::Dearmor,
+        packet::{Packet, PacketParser},
+    };
+    use std::io::Cursor;
+
+    #[test]
+    fn encryption_io_errors_preserve_short_writes() {
+        let key = create_key_simple("", &["Alice"]).unwrap();
+        let recipients =
+            collect_visible_and_hidden_keys(&[key.public_key.as_bytes()], &[]).unwrap();
+        for armor in [false, true] {
+            let err = recipients
+                .write(
+                    &b"data"[..],
+                    &mut [0u8; 8][..],
+                    armor,
+                    SymmetricKeyAlgorithm::AES256,
+                    None,
+                )
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::Io(ref e) if e.kind() == std::io::ErrorKind::WriteZero),
+                "{err:?}"
+            );
+        }
+    }
 
     /// Walk every PKESK packet in a (possibly armored) ciphertext and
     /// return the parsed enum values. Unlike [`bytes_encrypted_for`],

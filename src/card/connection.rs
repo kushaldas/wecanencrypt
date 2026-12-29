@@ -9,9 +9,9 @@
 use card_backend::CardBackend;
 #[cfg(feature = "card-pcsc")]
 use card_backend_pcsc::PcscBackend;
-use openpgp_card::ocard::{data::UserInteractionFlag, OpenPGP};
+use openpgp_card::ocard::{data::TouchPolicy, KeyType};
 use openpgp_card::Card;
-use secrecy::{SecretBox, SecretString};
+use secrecy::SecretString;
 
 #[allow(unused_imports)]
 use super::types::{CardError, CardInfo, CardKeyMatch, CardSummary, KeySlot, SlotMatch, TouchMode};
@@ -168,17 +168,11 @@ fn get_card_backend_pcsc(ident: Option<&str>) -> Result<Box<dyn CardBackend + Se
     }
 }
 
-/// Convert a PIN byte slice to SecretString, zeroizing the intermediate allocation.
-fn pin_to_secret(pin: &[u8]) -> Result<SecretString> {
-    let pin_str = std::str::from_utf8(pin).map_err(|_| {
-        Error::Card(CardError::InvalidData(
-            "PIN must be valid UTF-8".to_string(),
-        ))
-    })?;
-    let mut pin_owned = pin_str.to_string();
-    let secret = pin_owned.clone().into();
-    zeroize::Zeroize::zeroize(&mut pin_owned);
-    Ok(secret)
+/// Keep the owned PIN in a zeroizing container.
+pub(super) fn pin_to_secret(pin: &[u8]) -> Result<SecretString> {
+    let pin = std::str::from_utf8(pin)
+        .map_err(|_| CardError::InvalidData("PIN must be valid UTF-8".into()))?;
+    Ok(pin.into())
 }
 
 /// Get detailed information about a connected smart card.
@@ -207,6 +201,11 @@ pub fn get_card_details(ident: Option<&str>) -> Result<CardInfo> {
         .transaction()
         .map_err(|e| Error::Card(CardError::from(e)))?;
 
+    Ok(card_info(&mut tx))
+}
+
+/// Use the same transaction for identity, slot matching, and displayed details.
+fn card_info(tx: &mut Card<openpgp_card::state::Transaction<'_>>) -> CardInfo {
     let mut info = CardInfo::default();
 
     if let Ok(aid) = tx.application_identifier() {
@@ -250,7 +249,7 @@ pub fn get_card_details(ident: Option<&str>) -> Result<CardInfo> {
         info.signature_counter = count;
     }
 
-    Ok(info)
+    info
 }
 
 /// Get the firmware version of a connected card.
@@ -650,20 +649,20 @@ pub fn get_touch_modes(
     Ok((sig, enc, auth))
 }
 
-/// Keeps PW3 verification and the write in one transaction. All three raw
-/// card setters must preserve the typed retry count and blocked PIN status.
-fn with_admin_transaction(
+/// Authenticate and write in the same transaction so the card's KDF settings apply.
+pub(super) fn with_admin_transaction(
     admin_pin: &[u8],
     ident: Option<&str>,
     write: impl FnOnce(
-        &mut openpgp_card::ocard::Transaction<'_>,
+        &mut Card<openpgp_card::state::Admin<'_, '_>>,
     ) -> std::result::Result<(), openpgp_card::Error>,
 ) -> Result<()> {
-    let mut opgp = OpenPGP::new(get_card_backend(ident)?).map_err(CardError::from)?;
-    let mut tx = opgp.transaction().map_err(CardError::from)?;
-    tx.verify_pw3(SecretBox::new(Box::from(admin_pin)))
+    let mut card = Card::new(get_card_backend(ident)?).map_err(CardError::from)?;
+    let mut tx = card.transaction().map_err(CardError::from)?;
+    let mut admin = tx
+        .as_admin_card(pin_to_secret(admin_pin)?)
         .map_err(CardError::from)?;
-    write(&mut tx).map_err(CardError::from)?;
+    write(&mut admin).map_err(CardError::from)?;
     Ok(())
 }
 
@@ -702,18 +701,16 @@ pub fn set_touch_mode(
     admin_pin: &[u8],
     ident: Option<&str>,
 ) -> Result<()> {
-    let policy_byte: u8 = match mode {
-        TouchMode::Off => 0x00,
-        TouchMode::On => 0x01,
-        TouchMode::Fixed => 0x02,
-        TouchMode::Cached => 0x03,
-        TouchMode::CachedFixed => 0x04,
+    let key = KeyType::from(super::CardKeySlot::from(slot));
+    let policy = match mode {
+        TouchMode::Off => TouchPolicy::Off,
+        TouchMode::On => TouchPolicy::On,
+        TouchMode::Fixed => TouchPolicy::Fixed,
+        TouchMode::Cached => TouchPolicy::Cached,
+        TouchMode::CachedFixed => TouchPolicy::CachedFixed,
     };
-    let uif = UserInteractionFlag::try_from(vec![policy_byte, 0x20]).map_err(CardError::from)?;
-    with_admin_transaction(admin_pin, ident, |tx| match slot {
-        KeySlot::Signature => tx.set_uif_pso_cds(&uif),
-        KeySlot::Encryption => tx.set_uif_pso_dec(&uif),
-        KeySlot::Authentication => tx.set_uif_pso_aut(&uif),
+    with_admin_transaction(admin_pin, ident, |admin| {
+        admin.set_touch_policy(key, policy)
     })
 }
 
@@ -739,7 +736,7 @@ pub fn set_touch_mode(
 /// set_cardholder_name("Doe<<Jane", b"12345678", None).unwrap();
 /// ```
 pub fn set_cardholder_name(name: &str, admin_pin: &[u8], ident: Option<&str>) -> Result<()> {
-    with_admin_transaction(admin_pin, ident, |tx| tx.set_name(name.as_bytes()))
+    with_admin_transaction(admin_pin, ident, |tx| tx.set_cardholder_name(name))
 }
 
 /// Set the public key URL on the card.
@@ -761,7 +758,7 @@ pub fn set_cardholder_name(name: &str, admin_pin: &[u8], ident: Option<&str>) ->
 /// set_public_key_url("https://keys.openpgp.org/vks/v1/by-fingerprint/ABCD1234", b"12345678", None).unwrap();
 /// ```
 pub fn set_public_key_url(url: &str, admin_pin: &[u8], ident: Option<&str>) -> Result<()> {
-    with_admin_transaction(admin_pin, ident, |tx| tx.set_url(url.as_bytes()))
+    with_admin_transaction(admin_pin, ident, |tx| tx.set_url(url))
 }
 
 /// Find all connected smart cards that hold subkeys belonging to a given OpenPGP key.
@@ -830,72 +827,21 @@ pub fn find_cards_for_key(key_data: &[u8]) -> Result<Vec<CardKeyMatch>> {
             Err(_) => continue,
         };
 
-        let mut info = CardInfo::default();
-
-        if let Ok(aid) = tx.application_identifier() {
-            info.serial_number = format!("{:08X}", aid.serial());
-            info.manufacturer = Some(format!("{:04X}", aid.manufacturer()));
-            info.manufacturer_name = Some(aid.manufacturer_name().to_string());
-            info.ident = aid.ident();
-        }
-
-        let mut matching_slots = Vec::new();
-
-        if let Ok(fps) = tx.fingerprints() {
-            if let Some(fp) = fps.signature() {
-                let fp_hex = hex::encode(fp.as_bytes());
-                info.signature_fingerprint = Some(fp_hex.clone());
-                if key_fingerprints.contains(&fp_hex) {
-                    matching_slots.push(SlotMatch {
-                        slot: KeySlot::Signature,
-                        fingerprint: fp_hex,
-                    });
-                }
-            }
-            if let Some(fp) = fps.decryption() {
-                let fp_hex = hex::encode(fp.as_bytes());
-                info.encryption_fingerprint = Some(fp_hex.clone());
-                if key_fingerprints.contains(&fp_hex) {
-                    matching_slots.push(SlotMatch {
-                        slot: KeySlot::Encryption,
-                        fingerprint: fp_hex,
-                    });
-                }
-            }
-            if let Some(fp) = fps.authentication() {
-                let fp_hex = hex::encode(fp.as_bytes());
-                info.authentication_fingerprint = Some(fp_hex.clone());
-                if key_fingerprints.contains(&fp_hex) {
-                    matching_slots.push(SlotMatch {
-                        slot: KeySlot::Authentication,
-                        fingerprint: fp_hex,
-                    });
-                }
-            }
-        }
-
-        // Fill remaining CardInfo fields
-        if let Ok(status) = tx.pw_status_bytes() {
-            info.pin_retry_counter = status.err_count_pw1();
-            info.reset_code_retry_counter = status.err_count_rc();
-            info.admin_pin_retry_counter = status.err_count_pw3();
-        }
-
-        if let Ok(name) = tx.cardholder_name() {
-            if !name.is_empty() {
-                info.cardholder_name = Some(name);
-            }
-        }
-
-        if let Ok(url) = tx.url() {
-            if !url.is_empty() {
-                info.public_key_url = Some(url);
-            }
-        }
-
-        if let Ok(count) = tx.digital_signature_count() {
-            info.signature_counter = count;
-        }
+        let info = card_info(&mut tx);
+        let matching_slots: Vec<_> = [
+            (KeySlot::Signature, &info.signature_fingerprint),
+            (KeySlot::Encryption, &info.encryption_fingerprint),
+            (KeySlot::Authentication, &info.authentication_fingerprint),
+        ]
+        .into_iter()
+        .filter_map(|(slot, fingerprint)| {
+            let fp = fingerprint.as_ref()?;
+            key_fingerprints.contains(fp).then(|| SlotMatch {
+                slot,
+                fingerprint: fp.clone(),
+            })
+        })
+        .collect();
 
         // Only include cards with at least one match
         if !matching_slots.is_empty() {

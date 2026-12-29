@@ -2,7 +2,7 @@
 
 use std::io::Cursor;
 
-use pgp::composed::{Deserializable, SignedPublicKey, SignedSecretKey};
+use pgp::composed::{Deserializable, PublicOrSecret, SignedPublicKey, SignedSecretKey};
 use pgp::ser::Serialize;
 use pgp::types::KeyDetails;
 
@@ -10,18 +10,79 @@ use zeroize::Zeroizing;
 
 use crate::error::{Error, Result};
 
+/// RFC 9580 section 6.1 excludes CRC24 on V6 signatures and SEIPDv2 messages.
+pub(crate) fn armor_options(
+    version: pgp::types::KeyVersion,
+) -> pgp::composed::ArmorOptions<'static> {
+    pgp::composed::ArmorOptions {
+        headers: None,
+        include_checksum: version != pgp::types::KeyVersion::V6,
+    }
+}
+
+/// Publish only a complete file, even when input and output are the same path.
+/// Follow existing symlinks but refuse dangling links and non-regular targets.
+pub(crate) fn write_message_file(
+    path: impl AsRef<std::path::Path>,
+    write: impl FnOnce(&mut std::fs::File) -> Result<()>,
+) -> Result<()> {
+    use std::io::{Error as IoError, ErrorKind};
+
+    let path = path.as_ref();
+    let resolved;
+    let (path, metadata) = match path.symlink_metadata() {
+        Ok(meta) if meta.is_symlink() => {
+            resolved = path.canonicalize()?;
+            (resolved.as_path(), Some(resolved.metadata()?))
+        }
+        Ok(meta) => (path, Some(meta)),
+        Err(e) if e.kind() == ErrorKind::NotFound => (path, None),
+        Err(e) => return Err(e.into()),
+    };
+    if let Some(meta) = &metadata {
+        if !meta.is_file() {
+            return Err(
+                IoError::new(ErrorKind::InvalidInput, "Output must be a regular file").into(),
+            );
+        }
+        // Rename permission on the directory alone must not grant write access.
+        if meta.permissions().readonly() {
+            return Err(IoError::new(ErrorKind::PermissionDenied, "Output is read-only").into());
+        }
+        std::fs::OpenOptions::new().write(true).open(path)?;
+    }
+
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let mut staged = tempfile::NamedTempFile::new_in(dir)?;
+    write(staged.as_file_mut())?;
+    // Keep plaintext private until authentication succeeds. Preserve ordinary
+    // access bits on replacement, never setuid/setgid bits on new content.
+    if let Some(meta) = &metadata {
+        let permissions = meta.permissions();
+        #[cfg(unix)]
+        let permissions = {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::Permissions::from_mode(permissions.mode() & 0o777)
+        };
+        staged.as_file().set_permissions(permissions)?;
+    }
+    staged.as_file().sync_all()?;
+    if metadata.is_some() {
+        staged.persist(path)
+    } else {
+        staged.persist_noclobber(path)
+    }
+    .map_err(|e| e.error)?;
+    Ok(())
+}
+
 /// Parse a secret key from bytes (armored or binary).
 pub(crate) fn parse_secret_key(data: &[u8]) -> Result<SignedSecretKey> {
-    // Try armored first, then binary
-    let cursor = Cursor::new(data);
-    let mut key = match SignedSecretKey::from_armor_single(cursor) {
-        Ok((key, _headers)) => key,
-        Err(_) => {
-            // Try binary
-            let cursor = Cursor::new(data);
-            SignedSecretKey::from_bytes(cursor).map_err(|e| Error::Parse(e.to_string()))?
-        }
-    };
+    let (mut key, _) =
+        SignedSecretKey::from_reader_single_buf(data).map_err(|e| Error::Parse(e.to_string()))?;
     fold_secret_subkeys(&mut key);
     Ok(key)
 }
@@ -30,14 +91,17 @@ pub(crate) fn parse_secret_key(data: &[u8]) -> Result<SignedSecretKey> {
 /// Fold packet duplicates before any caller selects a latest binding or checks
 /// revocation, including verification and secret-key operations.
 pub(crate) fn fold_public_subkeys(key: &mut SignedPublicKey) {
+    fold_public_packets(&mut key.public_subkeys);
+}
+
+pub(crate) fn fold_public_packets(subkeys: &mut Vec<pgp::composed::SignedPublicSubKey>) {
     let mut positions = std::collections::HashMap::new();
-    let mut folded: Vec<pgp::composed::SignedPublicSubKey> =
-        Vec::with_capacity(key.public_subkeys.len());
-    for subkey in std::mem::take(&mut key.public_subkeys) {
+    let mut folded: Vec<pgp::composed::SignedPublicSubKey> = Vec::with_capacity(subkeys.len());
+    for subkey in std::mem::take(subkeys) {
         let fp = subkey.key.fingerprint();
         if let Some(&idx) = positions.get(&fp) {
             let existing: &mut pgp::composed::SignedPublicSubKey = &mut folded[idx];
-            if crate::keyring::key_material_matches(&existing.key, &subkey.key) {
+            if crate::internal::key_material_matches(&existing.key, &subkey.key) {
                 existing.signatures.extend(subkey.signatures);
             }
             continue;
@@ -45,10 +109,10 @@ pub(crate) fn fold_public_subkeys(key: &mut SignedPublicKey) {
         positions.insert(fp, folded.len());
         folded.push(subkey);
     }
-    key.public_subkeys = folded;
+    *subkeys = folded;
 }
 
-fn fold_secret_subkeys(key: &mut SignedSecretKey) {
+pub(crate) fn fold_secret_subkeys(key: &mut SignedSecretKey) {
     let mut positions = std::collections::HashMap::new();
     let mut folded: Vec<pgp::composed::SignedSecretSubKey> =
         Vec::with_capacity(key.secret_subkeys.len());
@@ -56,12 +120,12 @@ fn fold_secret_subkeys(key: &mut SignedSecretKey) {
         let fp = subkey.key.fingerprint();
         if let Some(&idx) = positions.get(&fp) {
             let existing: &mut pgp::composed::SignedSecretSubKey = &mut folded[idx];
-            if crate::keyring::key_material_matches(
+            if crate::internal::key_material_matches(
                 existing.key.public_key(),
                 subkey.key.public_key(),
             ) {
-                if !crate::keyring::has_usable_secret_material(existing.key.secret_params())
-                    && crate::keyring::has_usable_secret_material(subkey.key.secret_params())
+                if !crate::internal::has_usable_secret_material(existing.key.secret_params())
+                    && crate::internal::has_usable_secret_material(subkey.key.secret_params())
                 {
                     existing.key = subkey.key;
                 }
@@ -74,73 +138,46 @@ fn fold_secret_subkeys(key: &mut SignedSecretKey) {
     }
     key.secret_subkeys = folded;
 
-    let mut public_positions = std::collections::HashMap::new();
-    let mut public_folded: Vec<pgp::composed::SignedPublicSubKey> =
-        Vec::with_capacity(key.public_subkeys.len());
-    for subkey in std::mem::take(&mut key.public_subkeys) {
-        let fp = subkey.key.fingerprint();
-        if let Some(&idx) = positions.get(&fp) {
-            let existing: &mut pgp::composed::SignedSecretSubKey = &mut key.secret_subkeys[idx];
-            if crate::keyring::key_material_matches(existing.key.public_key(), &subkey.key) {
-                existing.signatures.extend(subkey.signatures);
-            }
-            continue;
+    key.public_subkeys.retain_mut(|subkey| {
+        let Some(&idx) = positions.get(&subkey.key.fingerprint()) else {
+            return true;
+        };
+        let existing = &mut key.secret_subkeys[idx];
+        if crate::internal::key_material_matches(existing.key.public_key(), &subkey.key) {
+            existing.signatures.append(&mut subkey.signatures);
         }
-        if let Some(&idx) = public_positions.get(&fp) {
-            let existing: &mut pgp::composed::SignedPublicSubKey = &mut public_folded[idx];
-            if crate::keyring::key_material_matches(&existing.key, &subkey.key) {
-                existing.signatures.extend(subkey.signatures);
-            }
-            continue;
-        }
-        public_positions.insert(fp, public_folded.len());
-        public_folded.push(subkey);
-    }
-    key.public_subkeys = public_folded;
+        false
+    });
+    fold_public_packets(&mut key.public_subkeys);
 }
 
 /// Parse a public key from bytes (armored or binary).
 /// Also handles secret key data by extracting the public key.
 pub(crate) fn parse_public_key(data: &[u8]) -> Result<SignedPublicKey> {
-    // Try armored public key first
-    let cursor = Cursor::new(data);
-    if let Ok((key, _headers)) = SignedPublicKey::from_armor_single(cursor) {
-        let mut key = key;
-        fold_public_subkeys(&mut key);
-        return Ok(key);
-    }
-
-    // Try binary public key
-    let cursor = Cursor::new(data);
-    if let Ok(key) = SignedPublicKey::from_bytes(cursor) {
-        let mut key = key;
-        fold_public_subkeys(&mut key);
-        return Ok(key);
-    }
-
-    // Maybe it's a secret key - try to extract public key from it
-    if let Ok(secret_key) = parse_secret_key(data) {
-        let mut key = secret_key.to_public_key();
-        fold_public_subkeys(&mut key);
-        return Ok(key);
-    }
-
-    Err(Error::Parse("no matching packet found".to_string()))
+    parse_key(data).map(|(key, _)| key)
 }
 
-/// Parse an OpenPGP key from bytes - tries secret key first, then public.
-/// Returns (public_key, is_secret).
-pub(crate) fn parse_key(data: &[u8]) -> Result<(SignedPublicKey, bool)> {
-    // Try as secret key first
-    if let Ok(secret_key) = parse_secret_key(data) {
-        let mut public_key = secret_key.to_public_key();
-        fold_public_subkeys(&mut public_key);
-        return Ok((public_key, true));
+/// Dispatch on the first certificate packet, retaining secret material for merge.
+pub(crate) fn parse_key_preserving_secret(data: &[u8]) -> Result<PublicOrSecret> {
+    let (mut keys, _) =
+        PublicOrSecret::from_reader_many_buf(data).map_err(|e| Error::Parse(e.to_string()))?;
+    let mut key = keys
+        .next()
+        .ok_or_else(|| Error::Parse("no matching packet found".into()))?
+        .map_err(|e| Error::Parse(e.to_string()))?;
+    match &mut key {
+        PublicOrSecret::Public(key) => fold_public_subkeys(key),
+        PublicOrSecret::Secret(key) => fold_secret_subkeys(key),
     }
+    Ok(key)
+}
 
-    // Try as public key
-    let public_key = parse_public_key(data)?;
-    Ok((public_key, false))
+/// Returns the public projection and whether the input contained a secret key.
+pub(crate) fn parse_key(data: &[u8]) -> Result<(SignedPublicKey, bool)> {
+    match parse_key_preserving_secret(data)? {
+        PublicOrSecret::Public(key) => Ok((key, false)),
+        PublicOrSecret::Secret(key) => Ok((key.to_public_key(), true)),
+    }
 }
 
 /// Serialize a secret key to binary format.
@@ -526,7 +563,7 @@ fn decrypt_edata_bounded<'a>(
         .decrypt_with_options(session_key, options)
         .map_err(|e| Error::Crypto(e.to_string()))?;
 
-    // The ciphertext is already in memory. Keep the decrypted packet stream
+    // Keep the decrypted packet stream
     // within the same input-sized budget (or the standard 64 MiB allowance)
     // before allocating any signature hashers or parsing packet bodies.
     let limit = input_len.max(MAX_DECOMPRESSED_MESSAGE_BYTES);
@@ -559,14 +596,84 @@ fn decrypt_edata_bounded<'a>(
         .map_err(|e| Error::Parse(e.to_string()))
 }
 
-/// Scan outer signature metadata before rPGP's parser stores it. The scanner
-/// skips packet bodies and therefore does not allocate per signature.
-pub(crate) fn check_message_input_metadata(input: &[u8]) -> Result<()> {
-    let mut dearmor = pgp::armor::Dearmor::new(Cursor::new(input));
-    if dearmor.read_header().is_ok() {
-        check_message_packet_metadata_reader(std::io::BufReader::new(dearmor))
+/// Locate the session-key packets inside any outer signatures without
+/// consuming the message or implying that the signatures have been verified.
+pub(crate) fn message_esks<'a>(
+    mut message: &'a pgp::composed::Message<'_>,
+) -> std::io::Result<&'a [pgp::composed::Esk]> {
+    use pgp::composed::Message;
+    while let Message::Signed { reader, .. } = message {
+        message = reader.get_ref()?;
+    }
+    match message {
+        Message::Encrypted { esk, .. } => Ok(esk),
+        _ => Ok(&[]),
+    }
+}
+
+/// A repeatable input for packet preflight and parsing. Readers are consumed
+/// sequentially, including the second pass for signatures around ciphertext.
+pub(crate) trait MessageInput {
+    fn len(&self) -> usize;
+    fn reader(&self) -> Result<impl std::io::BufRead + Send + std::fmt::Debug>;
+
+    fn checked_message(&self) -> Result<pgp::composed::Message<'_>> {
+        check_message_input_metadata(self.reader()?)?;
+        pgp::composed::Message::from_reader(self.reader()?)
+            .map(|(message, _)| message)
+            .map_err(|e| Error::Parse(e.to_string()))
+    }
+}
+
+impl MessageInput for [u8] {
+    fn len(&self) -> usize {
+        self.len()
+    }
+    fn reader(&self) -> Result<impl std::io::BufRead + Send + std::fmt::Debug> {
+        Ok(self)
+    }
+}
+
+/// Snapshot external streams once so a changing file cannot invalidate
+/// packet limits between the preflight and the parser.
+pub(crate) struct MessageFile {
+    file: std::fs::File,
+    len: usize,
+}
+
+impl MessageFile {
+    pub(crate) fn snapshot(mut input: impl std::io::Read) -> Result<Self> {
+        let mut file = tempfile::tempfile()?;
+        let len = std::io::copy(&mut input, &mut file)?;
+        let len =
+            usize::try_from(len).map_err(|_| Error::InvalidInput("Message too large".into()))?;
+        Ok(Self { file, len })
+    }
+}
+
+impl MessageInput for MessageFile {
+    fn len(&self) -> usize {
+        self.len
+    }
+    fn reader(&self) -> Result<impl std::io::BufRead + Send + std::fmt::Debug> {
+        use std::io::Seek;
+        let mut file = &self.file;
+        file.rewind()?;
+        Ok(std::io::BufReader::new(file))
+    }
+}
+
+/// Scan outer signature metadata before pgp allocates signature hashers.
+/// Follow its binary dispatch even if a literal packet contains ASCII armor.
+fn check_message_input_metadata(mut input: impl std::io::BufRead) -> Result<()> {
+    if input.fill_buf()?.first().is_some_and(|b| b & 0x80 != 0) {
+        check_message_packet_metadata_reader(input)
     } else {
-        check_message_packet_metadata(input)
+        let mut dearmor = pgp::armor::Dearmor::new(input);
+        dearmor
+            .read_header()
+            .map_err(|e| Error::Parse(e.to_string()))?;
+        check_message_packet_metadata_reader(std::io::BufReader::new(dearmor))
     }
 }
 
@@ -764,10 +871,11 @@ fn finalize_message_trailing_bounded(message: &mut pgp::composed::Message<'_>) -
     )
 }
 
-fn consume_message_body_bounded(
+/// Copy bounded data into an unpublished destination and check trailing packets.
+pub(crate) fn write_message_bounded(
     message: &mut pgp::composed::Message<'_>,
     max_bytes: usize,
-    mut consume: impl FnMut(&[u8]),
+    mut out: impl std::io::Write,
 ) -> Result<()> {
     let mut buf = [0u8; 8192];
     let mut total: usize = 0;
@@ -785,7 +893,7 @@ fn consume_message_body_bounded(
                 "OpenPGP message payload exceeds maximum allowed size ({max_bytes} bytes)"
             )));
         }
-        consume(&buf[..n]);
+        out.write_all(&buf[..n])?;
     }
 }
 
@@ -795,17 +903,15 @@ pub(crate) fn read_message_bounded(
     max_bytes: usize,
 ) -> Result<Vec<u8>> {
     let mut out = Vec::new();
-    consume_message_body_bounded(message, max_bytes, |chunk| out.extend_from_slice(chunk))?;
+    write_message_bounded(message, max_bytes, &mut out)?;
     Ok(out)
 }
 
 /// Drain an OpenPGP message body into a small stack buffer (populating inline
 /// signature hash state) without exceeding `max_bytes` or buffering the payload.
-pub(crate) fn drain_message_bounded(
-    message: &mut pgp::composed::Message<'_>,
-    max_bytes: usize,
-) -> Result<()> {
-    consume_message_body_bounded(message, max_bytes, |_| {})
+#[cfg(test)]
+fn drain_message_bounded(message: &mut pgp::composed::Message<'_>, max_bytes: usize) -> Result<()> {
+    write_message_bounded(message, max_bytes, std::io::sink())
 }
 
 /// Normalize and validate subkey fingerprint / long key-ID selectors for
@@ -882,7 +988,7 @@ mod tests {
             ));
         }
         assert!(matches!(
-            check_message_input_metadata(&encoded),
+            check_message_input_metadata(encoded.as_slice()),
             Err(Error::InvalidInput(text)) if text.contains("ignored packet data")
         ));
     }

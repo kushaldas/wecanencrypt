@@ -9,6 +9,9 @@
 //! original key packet version when adding or revoking user IDs, updating
 //! expiration, changing passwords, and merging public/secret key material.
 
+#[cfg(test)]
+use crate::renewal::{expiration_duration, rebuild_expiry_subpackets};
+use crate::renewal::{renew_primary, renew_subkeys, Expiry};
 use pgp::composed::{
     EncryptionCaps, SecretKeyParamsBuilder, SignedKeyDetails, SignedPublicKey, SignedSecretKey,
     SubkeyParamsBuilder,
@@ -19,19 +22,16 @@ use pgp::packet::{
 use pgp::types::{KeyDetails, KeyVersion, PacketHeaderVersion, Password, SignedUser, Timestamp};
 use rand::rng;
 use std::time::SystemTime;
-use zeroize::Zeroizing;
 
 use crate::error::{Error, Result};
 use crate::internal::{
-    authoritative_direct_signature, binding_hash_allowed, can_secret_primary_certify,
-    equivalent_binding_for_renewal, extract_uid_email, fingerprint_to_hex, is_primary_key_revoked,
-    is_secret_subkey_revoked, is_subkey_revoked, keyid_to_hex, most_recent_verified_subkey_binding,
-    normalize_subkey_fingerprint_selectors, parse_key, parse_public_key, parse_secret_key,
-    public_key_to_armored, renewal_binding_timestamp_after, secret_key_to_bytes,
-    subkey_matches_fingerprint_selector, uid_renewal_template, uid_self_cert_order,
+    binding_hash_allowed, can_secret_primary_certify, extract_uid_email, fingerprint_to_hex,
+    is_primary_key_revoked, normalize_subkey_fingerprint_selectors, parse_key, parse_public_key,
+    parse_secret_key, public_key_to_armored, secret_key_to_bytes, uid_self_cert_order,
     v4_expiry_for_maintenance, validate_secret_signing_usage, verified_uid_states_at,
     verify_key_self_sig, verify_self_certification, verify_subkey_binding_sig, SigningKeyUsage,
 };
+
 use crate::types::{CertificationType, CipherSuite, GeneratedKey, SubkeyFlags};
 
 fn ensure_secret_primary_not_revoked(secret_key: &SignedSecretKey) -> Result<()> {
@@ -237,40 +237,24 @@ fn create_key_internal(
         .generate(&mut rng)
         .map_err(|e| Error::Crypto(e.to_string()))?;
 
-    // Get fingerprint from the public key's primary key
-    let public_key = secret_key.to_public_key();
-    let fingerprint = fingerprint_to_hex(&public_key.primary_key);
-
-    // The builder's provisional direct signature has never been published.
-    // Replace it before exporting either half of the new certificate.
-    let mut final_secret_key_bytes = match expiration_time.filter(|_| can_primary_expire) {
-        Some(expiry) => apply_primary_expiry(secret_key, expiry, password, ExpiryUpdate::Initial)?,
-        None => secret_key_to_bytes(&secret_key)?,
-    };
-
-    // Apply subkey expiration if requested
-    if let Some(subkey_exp_time) = subkeys_expiration {
-        let current_info = crate::parse::parse_key_bytes(&final_secret_key_bytes, true)?;
-        let subkey_fps: Vec<String> = current_info
-            .subkeys
-            .iter()
-            .map(|s| s.fingerprint.clone())
-            .collect();
-        let subkey_fp_refs: Vec<&str> = subkey_fps.iter().map(|s| s.as_str()).collect();
-        if !subkey_fp_refs.is_empty() {
-            final_secret_key_bytes = Zeroizing::new(update_subkeys_expiry(
-                &final_secret_key_bytes,
-                &subkey_fp_refs,
-                subkey_exp_time,
-                password,
-            )?);
-        }
+    let mut key = secret_key;
+    let fingerprint = fingerprint_to_hex(&key.primary_key);
+    let password = Password::from(password);
+    if let Some(expiry) = expiration_time.filter(|_| can_primary_expire) {
+        renew_primary(
+            key.primary_key.public_key(),
+            &mut key.details,
+            &key.primary_key,
+            &password,
+            Expiry::At(expiry),
+            true,
+        )?;
     }
-
-    // Re-derive public key from potentially-updated secret key
-    let final_secret = parse_secret_key(&final_secret_key_bytes)?;
-    let final_public = final_secret.to_public_key();
-    let public_key_armored = public_key_to_armored(&final_public)?;
+    if let Some(expiry) = subkeys_expiration {
+        renew_secret_subkeys(&mut key, None, expiry, &password)?;
+    }
+    let public_key_armored = public_key_to_armored(&key.to_public_key())?;
+    let final_secret_key_bytes = secret_key_to_bytes(&key)?;
 
     Ok(GeneratedKey {
         public_key: public_key_armored,
@@ -623,7 +607,7 @@ pub fn export_public_for_autocrypt(key_data: &[u8], addr: &str) -> Result<Vec<u8
                 .cloned(),
         );
     }
-    candidates.retain(|(_, sigs)| sigs.iter().any(is_uid_certification_signature));
+    candidates.retain(|(_, sigs)| sigs.iter().any(crate::internal::is_certification_signature));
 
     // RFC 4880 §11.1: a transferable public key requires at least one
     // signature following each User ID packet. If NO matching UID has a
@@ -754,16 +738,6 @@ fn is_verified_self_uid_signature(
     ) && verify_self_certification(sig, primary, pgp::types::Tag::UserId, &user.id)
 }
 
-fn is_uid_certification_signature(sig: &Signature) -> bool {
-    matches!(
-        sig.typ(),
-        Some(SignatureType::CertGeneric)
-            | Some(SignatureType::CertPersona)
-            | Some(SignatureType::CertCasual)
-            | Some(SignatureType::CertPositive)
-    )
-}
-
 /// True if `sig` is a subkey binding or subkey revocation that
 /// cryptographically verifies against `primary` over `subkey_key`.
 /// `verify_subkey_binding` hashes `primary || subkey`, which is the
@@ -796,79 +770,28 @@ fn is_verified_self_primary_signature(
     ) && verify_key_self_sig(sig, primary)
 }
 
-fn expiration_duration(
-    created: Timestamp,
+fn renew_secret_subkeys(
+    key: &mut SignedSecretKey,
+    selectors: Option<&[String]>,
     expiry: jiff::Timestamp,
-) -> Result<pgp::types::ExpirationDuration> {
-    let created = crate::internal::system_time_to_datetime(created.into());
-    let duration = std::time::Duration::try_from(expiry - created)
-        .map_err(|_| Error::InvalidInput("Expiry time must be after key creation time".into()))?;
-    pgp::types::ExpirationDuration::try_from(duration)
-        .map_err(|e| Error::InvalidInput(e.to_string()))
-}
-
-fn renew_subkey_binding(
-    primary: &pgp::packet::SecretKey,
-    subkey: &pgp::packet::PublicSubkey,
     password: &Password,
-    binding: &Signature,
-    expiry: pgp::types::ExpirationDuration,
-    backsig_budget: &mut crate::internal::RenewalBacksigBudget,
-) -> Result<Signature> {
-    use pgp::ser::Serialize as _;
-
-    let renewal_time = renewal_binding_timestamp_after(binding)?;
-    let mut config = SignatureConfig::from_key(&mut rng(), primary, SignatureType::SubkeyBinding)?;
-    config.hashed_subpackets = vec![
-        Subpacket::regular(SubpacketData::SignatureCreationTime(renewal_time))?,
-        Subpacket::regular(SubpacketData::IssuerFingerprint(primary.fingerprint()))?,
-        Subpacket::regular(SubpacketData::KeyFlags(binding.key_flags()))?,
-        Subpacket::regular(SubpacketData::KeyExpirationTime(expiry))?,
-    ];
-    // The subkey's back signature covers the same two key packets after renewal.
-    // Scan every EmbeddedSignature subpacket (both hashed and unhashed) under
-    // the shared finite verification budget so an invalid earlier hashed entry
-    // cannot shadow a valid back-signature, duplicate back-signatures are not
-    // re-verified, and attacker-stuffed unhashed entries fail closed once the
-    // budget is exhausted.
-    if let Some(backsig) = crate::internal::select_verified_renewal_backsig(
-        primary.public_key(),
-        subkey,
-        binding,
-        backsig_budget,
-    )? {
-        let hashed_bytes: usize = config
-            .hashed_subpackets
-            .iter()
-            .map(|sp| sp.write_len())
-            .sum();
-        let max_hashed_bytes = if primary.version() <= KeyVersion::V4 {
-            u16::MAX as usize
-        } else {
-            u32::MAX as usize
-        };
-        let sanitized = crate::keyring::sanitize_renewal_backsig(
-            backsig,
-            subkey,
-            max_hashed_bytes.saturating_sub(hashed_bytes),
-        )
-        .ok_or_else(|| Error::Crypto("Cannot sanitize renewal back-signature".into()))?;
-        config
-            .hashed_subpackets
-            .push(Subpacket::regular(SubpacketData::EmbeddedSignature(
-                Box::new(sanitized),
-            ))?);
-    } else if crate::internal::subkey_binding_can_sign(binding) {
-        return Err(Error::Crypto(
-            "Signing subkey binding is missing a valid primary-key binding back-signature".into(),
-        ));
-    }
-    if primary.version() <= KeyVersion::V4 {
-        config.unhashed_subpackets = vec![Subpacket::regular(SubpacketData::IssuerKeyId(
-            primary.legacy_key_id(),
-        ))?];
-    }
-    Ok(config.sign_subkey_binding(primary, primary.public_key(), password, subkey)?)
+) -> Result<()> {
+    let public = key
+        .public_subkeys
+        .iter_mut()
+        .map(|sub| (&sub.key, &mut sub.signatures));
+    let secret = key
+        .secret_subkeys
+        .iter_mut()
+        .map(|sub| (sub.key.public_key(), &mut sub.signatures));
+    renew_subkeys(
+        key.primary_key.public_key(),
+        public.chain(secret),
+        selectors,
+        Expiry::At(expiry),
+        || Ok(Box::new(&key.primary_key as &dyn pgp::types::SigningKey)),
+        password,
+    )
 }
 
 /// Update the expiration time for specific subkeys.
@@ -944,216 +867,11 @@ pub fn update_subkeys_expiry(
     expiry_time: jiff::Timestamp,
     password: &str,
 ) -> Result<Vec<u8>> {
-    let secret_key = parse_secret_key(key_data)?;
-    ensure_secret_primary_not_revoked(&secret_key)?;
-    let password = Password::from(password);
-    let primary_public = secret_key.primary_key.public_key();
-
-    // Validate and normalize selectors (16-hex key ID or 40/64-hex fingerprint).
-    let normalized_fps = normalize_subkey_fingerprint_selectors(fingerprints)?;
-
-    // Share one finite embedded back-signature verification budget across all
-    // subkeys renewed in this call so attacker-stuffed unhashed back-signatures
-    // cannot force unbounded cryptographic checks.
-    let mut backsig_budget = crate::internal::RenewalBacksigBudget::new(
-        crate::internal::MAX_RENEWAL_BACKSIG_VERIFY_ATTEMPTS,
-    );
-    let mut binding_budget = crate::internal::PolicyVerifyBudget::default();
-
-    // Update public subkeys
-    let mut new_public_subkeys = Vec::new();
-    for subkey in &secret_key.public_subkeys {
-        let subkey_fp = fingerprint_to_hex(&subkey.key);
-        let subkey_key_id = keyid_to_hex(&subkey.key);
-        let should_update =
-            subkey_matches_fingerprint_selector(&subkey_fp, &subkey_key_id, &normalized_fps);
-
-        if should_update {
-            if is_subkey_revoked(primary_public, subkey) {
-                return Err(Error::KeyRevoked);
-            }
-            // Calculate duration from subkey creation to expiry
-            let expiry_duration = expiration_duration(subkey.key.created_at(), expiry_time)?;
-
-            let Some(existing_binding) = most_recent_verified_subkey_binding(
-                primary_public,
-                &subkey.signatures,
-                &subkey.key,
-                &mut binding_budget,
-            ) else {
-                new_public_subkeys.push(subkey.clone());
-                continue;
-            };
-            let existing_binding = equivalent_binding_for_renewal(
-                primary_public,
-                &subkey.key,
-                &subkey.signatures,
-                existing_binding,
-                &mut backsig_budget,
-            )?;
-            let sig = renew_subkey_binding(
-                &secret_key.primary_key,
-                &subkey.key,
-                &password,
-                existing_binding,
-                expiry_duration,
-                &mut backsig_budget,
-            )?;
-
-            // Retain earlier bindings: their flags and lifetimes determine
-            // whether signatures made before this renewal were authorized.
-            let mut new_sigs = vec![sig];
-            new_sigs.extend(subkey.signatures.iter().cloned());
-
-            new_public_subkeys.push(pgp::composed::SignedPublicSubKey {
-                key: subkey.key.clone(),
-                signatures: new_sigs,
-            });
-        } else {
-            new_public_subkeys.push(subkey.clone());
-        }
-    }
-
-    // Update secret subkeys similarly
-    let mut new_secret_subkeys = Vec::new();
-    for subkey in &secret_key.secret_subkeys {
-        let subkey_fp = fingerprint_to_hex(&subkey.key);
-        let subkey_key_id = keyid_to_hex(&subkey.key);
-        let should_update =
-            subkey_matches_fingerprint_selector(&subkey_fp, &subkey_key_id, &normalized_fps);
-
-        if should_update {
-            if is_secret_subkey_revoked(primary_public, subkey) {
-                return Err(Error::KeyRevoked);
-            }
-            // Calculate duration from subkey creation to expiry
-            let expiry_duration = expiration_duration(subkey.key.created_at(), expiry_time)?;
-
-            let Some(existing_binding) = most_recent_verified_subkey_binding(
-                primary_public,
-                &subkey.signatures,
-                subkey.key.public_key(),
-                &mut binding_budget,
-            ) else {
-                new_secret_subkeys.push(subkey.clone());
-                continue;
-            };
-            let existing_binding = equivalent_binding_for_renewal(
-                primary_public,
-                subkey.key.public_key(),
-                &subkey.signatures,
-                existing_binding,
-                &mut backsig_budget,
-            )?;
-            let sig = renew_subkey_binding(
-                &secret_key.primary_key,
-                subkey.key.public_key(),
-                &password,
-                existing_binding,
-                expiry_duration,
-                &mut backsig_budget,
-            )?;
-
-            // Create new subkey with updated signature
-            let mut new_sigs = vec![sig];
-            new_sigs.extend(subkey.signatures.iter().cloned());
-
-            new_secret_subkeys.push(pgp::composed::SignedSecretSubKey {
-                key: subkey.key.clone(),
-                signatures: new_sigs,
-            });
-        } else {
-            new_secret_subkeys.push(subkey.clone());
-        }
-    }
-
-    // Rebuild the secret key with updated subkeys
-    let updated_key = SignedSecretKey::new(
-        secret_key.primary_key.clone(),
-        secret_key.details.clone(),
-        new_public_subkeys,
-        new_secret_subkeys,
-    );
-
-    Ok(secret_key_to_bytes(&updated_key)?.to_vec())
-}
-
-/// Rebuild a self-signature's subpackets for expiry renewal while preserving
-/// key flags, algorithm/AEAD/feature preferences, primary-UID markers, and
-/// other existing metadata.
-fn rebuild_expiry_subpackets(
-    existing_config: &SignatureConfig,
-    primary: &pgp::packet::SecretKey,
-    now: Timestamp,
-    expiry_duration: pgp::types::ExpirationDuration,
-) -> Result<(Vec<Subpacket>, Vec<Subpacket>)> {
-    let mut new_hashed_subpackets: Vec<Subpacket> = Vec::new();
-    let mut has_creation_time = false;
-    let mut has_expiry_time = false;
-    let mut has_issuer_fingerprint = false;
-
-    for subpacket in existing_config.hashed_subpackets() {
-        match &subpacket.data {
-            SubpacketData::SignatureCreationTime(_) => {
-                new_hashed_subpackets.push(
-                    Subpacket::regular(SubpacketData::SignatureCreationTime(now))
-                        .map_err(|e| Error::Crypto(e.to_string()))?,
-                );
-                has_creation_time = true;
-            }
-            SubpacketData::KeyExpirationTime(_) => {
-                new_hashed_subpackets.push(
-                    Subpacket::regular(SubpacketData::KeyExpirationTime(expiry_duration))
-                        .map_err(|e| Error::Crypto(e.to_string()))?,
-                );
-                has_expiry_time = true;
-            }
-            SubpacketData::SignatureExpirationTime(_) => {
-                // Drop any prior signature-expiration limit so the renewed
-                // self-signature stays live for the new key expiry.
-            }
-            SubpacketData::IssuerFingerprint(_) => {
-                new_hashed_subpackets.push(subpacket.clone());
-                has_issuer_fingerprint = true;
-            }
-            _ => {
-                new_hashed_subpackets.push(subpacket.clone());
-            }
-        }
-    }
-
-    if !has_creation_time {
-        new_hashed_subpackets.push(
-            Subpacket::regular(SubpacketData::SignatureCreationTime(now))
-                .map_err(|e| Error::Crypto(e.to_string()))?,
-        );
-    }
-
-    if !has_issuer_fingerprint {
-        new_hashed_subpackets.push(
-            Subpacket::regular(SubpacketData::IssuerFingerprint(primary.fingerprint()))
-                .map_err(|e| Error::Crypto(e.to_string()))?,
-        );
-    }
-
-    if !has_expiry_time {
-        new_hashed_subpackets.push(
-            Subpacket::regular(SubpacketData::KeyExpirationTime(expiry_duration))
-                .map_err(|e| Error::Crypto(e.to_string()))?,
-        );
-    }
-
-    // Never copy attacker-modifiable unhashed subpackets verbatim into a
-    // freshly signed renewal signature; emit only the V4 IssuerKeyId hint.
-    let mut new_unhashed_subpackets: Vec<Subpacket> = Vec::new();
-    if primary.version() <= KeyVersion::V4 {
-        new_unhashed_subpackets.push(
-            Subpacket::regular(SubpacketData::IssuerKeyId(primary.legacy_key_id()))
-                .map_err(|e| Error::Crypto(e.to_string()))?,
-        );
-    }
-
-    Ok((new_hashed_subpackets, new_unhashed_subpackets))
+    let mut key = parse_secret_key(key_data)?;
+    ensure_secret_primary_not_revoked(&key)?;
+    let selectors = normalize_subkey_fingerprint_selectors(fingerprints)?;
+    renew_secret_subkeys(&mut key, Some(&selectors), expiry_time, &password.into())?;
+    Ok(secret_key_to_bytes(&key)?.to_vec())
 }
 
 /// Update the primary key expiration time.
@@ -1197,149 +915,17 @@ pub fn update_primary_expiry(
     expiry_time: jiff::Timestamp,
     password: &str,
 ) -> Result<Vec<u8>> {
-    let secret_key = parse_secret_key(key_data)?;
-    ensure_secret_primary_not_revoked(&secret_key)?;
-    Ok(apply_primary_expiry(secret_key, expiry_time, password, ExpiryUpdate::Renewal)?.to_vec())
-}
-
-enum ExpiryUpdate {
-    Initial,
-    Renewal,
-}
-
-fn apply_primary_expiry(
-    mut secret_key: SignedSecretKey,
-    expiry_time: jiff::Timestamp,
-    password: &str,
-    update: ExpiryUpdate,
-) -> Result<Zeroizing<Vec<u8>>> {
-    let mut rng = rng();
-    let password = Password::from(password);
-    let primary_public = secret_key.primary_key.public_key();
-    let expiry_duration = expiration_duration(secret_key.primary_key.created_at(), expiry_time)?;
-    let mut now = Timestamp::now();
-    let mut template = authoritative_direct_signature(primary_public, &secret_key.details, now);
-    if matches!(update, ExpiryUpdate::Renewal)
-        && primary_public.version() == KeyVersion::V6
-        && template.and_then(Signature::created) == Some(now)
-    {
-        // OpenPGP records whole seconds. A future-dated renewal would be
-        // unusable immediately, and a tie would be ambiguous after a merge.
-        let next = SystemTime::from(now) + std::time::Duration::from_secs(1);
-        if let Ok(delay) = next.duration_since(SystemTime::now()) {
-            std::thread::sleep(delay.min(std::time::Duration::from_secs(1)));
-        }
-        let previous = now;
-        now = Timestamp::now();
-        if now <= previous {
-            return Err(Error::InvalidInput(
-                "Clock did not advance for V6 renewal".into(),
-            ));
-        }
-        template = authoritative_direct_signature(primary_public, &secret_key.details, now);
-    }
-
-    if let Some(existing_sig) = template {
-        let existing_config = existing_sig.config().ok_or_else(|| {
-            Error::Crypto("Cannot read existing direct signature config".to_string())
-        })?;
-
-        let (new_hashed_subpackets, new_unhashed_subpackets) = rebuild_expiry_subpackets(
-            existing_config,
-            &secret_key.primary_key,
-            now,
-            expiry_duration,
-        )?;
-
-        let mut config =
-            SignatureConfig::from_key(&mut rng, &secret_key.primary_key, SignatureType::Key)
-                .map_err(|e| Error::Crypto(e.to_string()))?;
-        config.hashed_subpackets = new_hashed_subpackets;
-        config.unhashed_subpackets = new_unhashed_subpackets;
-
-        let sig = config
-            .sign_key(
-                &secret_key.primary_key,
-                &password,
-                secret_key.primary_key.public_key(),
-            )
-            .map_err(|e| Error::Crypto(e.to_string()))?;
-
-        if matches!(update, ExpiryUpdate::Initial) {
-            secret_key.details.direct_signatures.clear();
-        }
-        secret_key.details.direct_signatures.push(sig);
-    } else if primary_public.version() == KeyVersion::V6 {
-        // UID certifications cannot set the effective expiry of a V6 primary.
-        return Err(Error::InvalidInput(
-            "V6 renewal requires a verified direct-key self-signature".into(),
-        ));
-    }
-
-    // Create new self-certification signatures for each user ID while preserving
-    // advertised features, algorithm/AEAD preferences, key flags, and primary-UID
-    // markers from the grouped live self-certification.
-    let mut new_users: Vec<SignedUser> = Vec::new();
-    let uid_states = verified_uid_states_at(primary_public, &secret_key.details, now);
-
-    for signed_user in &secret_key.details.users {
-        let state = uid_states.get(signed_user.id.id());
-        let Some(existing_self_cert) = uid_renewal_template(primary_public, signed_user, state)
-        else {
-            new_users.push(signed_user.clone());
-            continue;
-        };
-
-        let existing_config = existing_self_cert.config().ok_or_else(|| {
-            Error::Crypto("Cannot read existing self-certification config".to_string())
-        })?;
-
-        let (new_hashed_subpackets, new_unhashed_subpackets) = rebuild_expiry_subpackets(
-            existing_config,
-            &secret_key.primary_key,
-            now,
-            expiry_duration,
-        )?;
-
-        let mut config =
-            SignatureConfig::from_key(&mut rng, &secret_key.primary_key, existing_config.typ())
-                .map_err(|e| Error::Crypto(e.to_string()))?;
-
-        config.hashed_subpackets = new_hashed_subpackets;
-        config.unhashed_subpackets = new_unhashed_subpackets;
-
-        // Sign the user ID
-        let sig = config
-            .sign_certification(
-                &secret_key.primary_key,
-                &secret_key.primary_key.public_key(),
-                &password,
-                signed_user.id.tag(),
-                &signed_user.id,
-            )
-            .map_err(|e| Error::Crypto(e.to_string()))?;
-
-        // Replace verified self-certifications while preserving third-party
-        // certifications and UID revocations.
-        let mut combined_sigs = vec![sig];
-        for existing_sig in &signed_user.signatures {
-            let is_old_self_cert = is_uid_certification_signature(existing_sig)
-                && verify_self_certification(
-                    existing_sig,
-                    primary_public,
-                    pgp::types::Tag::UserId,
-                    &signed_user.id,
-                );
-            if !is_old_self_cert {
-                combined_sigs.push(existing_sig.clone());
-            }
-        }
-
-        new_users.push(SignedUser::new(signed_user.id.clone(), combined_sigs));
-    }
-
-    secret_key.details.users = new_users;
-    secret_key_to_bytes(&secret_key)
+    let mut key = parse_secret_key(key_data)?;
+    ensure_secret_primary_not_revoked(&key)?;
+    renew_primary(
+        key.primary_key.public_key(),
+        &mut key.details,
+        &key.primary_key,
+        &password.into(),
+        Expiry::At(expiry_time),
+        false,
+    )?;
+    Ok(secret_key_to_bytes(&key)?.to_vec())
 }
 
 /// Prefer a live UID and then its primary marker for flags and preferences.

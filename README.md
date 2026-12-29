@@ -386,13 +386,17 @@ cargo test --locked --no-default-features --features dane --test network_dane
 cargo publish --dry-run
 ```
 
-Then:
+Update the crate version in `Cargo.toml` and `Cargo.lock`, and move the
+unreleased notes into a dated section such as `## [0.20.0] - 2026-12-28`
+in `CHANGELOG.md`. Push the release commit and then the matching tag
+(for example, `v0.20.0`).
 
-1. Update `version` in `Cargo.toml`.
-2. Push the version commit.
-3. Create and push a tag (e.g. `v0.9.0`).
+The publish workflow checks the tag and release notes, runs
+`cargo publish --locked --dry-run`, and publishes to crates.io using trusted
+publishing. After publication succeeds, a separate job creates a published
+GitHub release with the matching changelog section and marks it as latest.
+If only the GitHub release job fails, rerun the failed job from the Actions UI.
 
-The publish workflow verifies that the tag matches the crate version, runs `cargo publish --dry-run`, and then publishes via crates.io trusted publishing.
 The repository must be configured as a trusted publisher in crates.io before the first tagged release, with the GitHub Actions environment set to `release` to match `.github/workflows/publish.yml`.
 
 The docs.rs build includes `keystore`, `network`, `card`, `dane`, and `pqc`.

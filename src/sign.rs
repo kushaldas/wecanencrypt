@@ -10,56 +10,45 @@
 //! example P-384 uses SHA-384 and Ed25519 uses SHA-256. Detached signatures can
 //! opt into a specific hash with [`sign_bytes_detached_with_hash`].
 
-use std::io::Cursor;
+use std::io::{Read, Write};
 use std::path::Path;
 
 use pgp::composed::{
     CleartextSignedMessage, DetachedSignature, MessageBuilder, SignedSecretKey, SignedSecretSubKey,
 };
 use pgp::crypto::hash::HashAlgorithm;
-use pgp::types::{KeyDetails, Password, PublicParams};
+use pgp::types::{KeyDetails, Password, SigningKey};
 use rand::rng;
 
 use crate::error::{Error, Result};
 use crate::internal::{
     can_secret_primary_sign, parse_secret_key, subkey_binding_can_sign,
     validate_secret_signing_usage, verified_usable_secret_subkey_binding_budgeted, SigningKeyUsage,
+    TrackedIo,
 };
 
-/// Select appropriate hash algorithm based on public key params.
-/// ECDSA keys require hash algorithms that match or exceed their security level.
-pub(crate) fn select_hash_for_params(params: &PublicParams) -> HashAlgorithm {
-    match params {
-        PublicParams::ECDSA(ecdsa) => {
-            // Match hash size to curve size
-            use pgp::types::EcdsaPublicParams;
-            match ecdsa {
-                EcdsaPublicParams::P256 { .. } => HashAlgorithm::Sha256,
-                EcdsaPublicParams::P384 { .. } => HashAlgorithm::Sha384,
-                EcdsaPublicParams::P521 { .. } => HashAlgorithm::Sha512,
-                _ => HashAlgorithm::Sha256,
-            }
+/// Choose the latest eligible subkey, falling back only to a signing primary.
+pub(crate) fn signing_key<'a>(
+    key: &'a SignedSecretKey,
+    use_primary: bool,
+    budget: &mut crate::internal::PolicyVerifyBudget,
+) -> Result<&'a dyn SigningKey> {
+    validate_secret_signing_usage(key, SigningKeyUsage::DataSignature)?;
+    if !use_primary {
+        if let Some(subkey) = find_signing_subkey_budgeted(key, budget) {
+            return Ok(&subkey.key);
         }
-        PublicParams::EdDSALegacy(_) | PublicParams::Ed25519(_) => HashAlgorithm::Sha256,
-        PublicParams::Ed448(_) => HashAlgorithm::Sha512,
-        PublicParams::RSA(_) => HashAlgorithm::Sha256,
-        // rPGP selects SHA3-256 or SHA3-512 for RFC 9980 signatures.
-        _ => params.hash_alg(),
     }
-}
-
-/// Find the best signing subkey: valid, non-revoked, non-expired, with sign flag.
-///
-/// When multiple signing subkeys are valid, the most recently created one is
-/// preferred (e.g. after key rotation the newest subkey should be used).
-pub(crate) fn find_signing_subkey(secret_key: &SignedSecretKey) -> Option<&SignedSecretSubKey> {
-    let mut policy_budget = crate::internal::PolicyVerifyBudget::default();
-    find_signing_subkey_budgeted(secret_key, &mut policy_budget)
+    if can_secret_primary_sign(key) {
+        Ok(&key.primary_key)
+    } else {
+        Err(Error::NoSigningSubkey)
+    }
 }
 
 /// Select a signing subkey while sharing the caller's binding and
 /// back-signature verification budgets.
-pub(crate) fn find_signing_subkey_budgeted<'a>(
+fn find_signing_subkey_budgeted<'a>(
     secret_key: &'a SignedSecretKey,
     policy_budget: &mut crate::internal::PolicyVerifyBudget,
 ) -> Option<&'a SignedSecretSubKey> {
@@ -431,88 +420,41 @@ pub fn sign_bytes_detached_with_hash(
     sign_bytes_detached_impl(secret_key, data, password, false, hash_algo)
 }
 
-/// Log the data buffer the software-sign path is about to hash. Mirror of
-/// the card-path diagnostic; enable with
-/// `RUST_LOG=wecanencrypt::sign=debug`.
-fn log_software_sign_diag(site: &str, data: &[u8], use_primary: bool) {
-    if !log::log_enabled!(target: "wecanencrypt::sign", log::Level::Debug) {
-        return;
-    }
-    use sha2::{Digest, Sha256};
-    let data_sha256 = Sha256::digest(data);
-    let head = &data[..data.len().min(48)];
-    let tail = if data.len() > 48 {
-        &data[data.len().saturating_sub(48)..]
-    } else {
-        &[][..]
-    };
-    log::debug!(
-        target: "wecanencrypt::sign",
-        "{site}: use_primary={up} data_len={dl} data_sha256={ds} \
-         data_head_hex={head} data_tail_hex={tail}",
-        up = use_primary,
-        dl = data.len(),
-        ds = hex::encode(data_sha256),
-        head = hex::encode(head),
-        tail = hex::encode(tail),
-    );
-}
-
-/// Internal implementation for detached signatures.
-///
-/// `hash_override`: when `Some`, that hash algorithm is used for the
-/// signature; when `None`, the algorithm is derived from the signing key's
-/// public params via [`select_hash_for_params`].
 fn sign_bytes_detached_impl(
     secret_key: &[u8],
-    data: &[u8],
+    data: impl Read,
     password: &str,
     use_primary: bool,
     hash_override: Option<HashAlgorithm>,
 ) -> Result<DetachedSignOutput> {
-    log_software_sign_diag("sign_bytes_detached_impl", data, use_primary);
-    let secret_key = parse_secret_key(secret_key)?;
-    validate_secret_signing_usage(&secret_key, SigningKeyUsage::DataSignature)?;
-    let password: Password = password.into();
-
-    let subkey = if use_primary {
-        None
-    } else {
-        find_signing_subkey(&secret_key)
-    };
-    if let Some(subkey) = subkey {
-        detached_signature(&subkey.key, &password, data, hash_override)
-    } else if can_secret_primary_sign(&secret_key) {
-        detached_signature(&secret_key.primary_key, &password, data, hash_override)
-    } else {
-        Err(Error::NoSigningSubkey)
-    }
+    let key = parse_secret_key(secret_key)?;
+    let signer = signing_key(&key, use_primary, &mut Default::default())?;
+    detached_signature(&Box::new(signer), &password.into(), data, hash_override)
 }
 
 /// Check the hash against the selected signer, which may use a different
 /// algorithm from the primary key on an imported certificate.
-fn detached_signature(
+pub(crate) fn detached_signature(
     key: &impl pgp::types::SigningKey,
     password: &Password,
-    data: &[u8],
+    data: impl Read,
     hash_override: Option<HashAlgorithm>,
 ) -> Result<DetachedSignOutput> {
-    let hash_used = hash_override.unwrap_or_else(|| select_hash_for_params(key.public_params()));
+    let hash_used = hash_override.unwrap_or_else(|| key.hash_alg());
     if key.algorithm().is_pqc() && !matches!(hash_used.digest_size(), Some(32..)) {
         return Err(Error::InvalidInput(
             "RFC 9980 signatures require a digest of at least 256 bits".into(),
         ));
     }
-    let signature = DetachedSignature::sign_binary_data(
-        &mut rng(),
-        key,
-        password,
-        hash_used,
-        Cursor::new(data),
-    )
-    .map_err(|e| Error::Crypto(e.to_string()))?;
+    let signature = DetachedSignature::sign_binary_data(&mut rng(), key, password, hash_used, data)
+        .map_err(|err| match err {
+            pgp::errors::Error::IO { source, .. } => {
+                source.downcast::<Error>().unwrap_or_else(Error::Io)
+            }
+            other => Error::Crypto(other.to_string()),
+        })?;
     let armored = signature
-        .to_armored_string(None.into())
+        .to_armored_string(crate::internal::armor_options(key.version()))
         .map_err(|e| Error::Crypto(e.to_string()))?;
     Ok(DetachedSignOutput {
         armored,
@@ -523,6 +465,7 @@ fn detached_signature(
 /// Sign a file to an output file (binary signature).
 ///
 /// Reads the input file, signs it, and writes the signed message to the output file.
+/// Read and write failures return [`Error::Io`].
 ///
 /// # Arguments
 /// * `secret_key` - The signer's secret key (armored or binary)
@@ -544,10 +487,12 @@ pub fn sign_file(
     output: impl AsRef<Path>,
     password: &str,
 ) -> Result<()> {
-    let data = std::fs::read(input.as_ref())?;
-    let signed = sign_bytes(secret_key, &data, password)?;
-    std::fs::write(output.as_ref(), signed)?;
-    Ok(())
+    let input = std::io::BufReader::new(std::fs::File::open(input)?);
+    let key = parse_secret_key(secret_key)?;
+    let signer = signing_key(&key, false, &mut Default::default())?;
+    crate::internal::write_message_file(output, |out| {
+        sign_inline(signer, password.into(), input, out)
+    })
 }
 
 /// Sign a file with cleartext signature.
@@ -577,8 +522,7 @@ pub fn sign_file_cleartext(
 ) -> Result<()> {
     let data = std::fs::read(input.as_ref())?;
     let signed = sign_bytes_cleartext(secret_key, &data, password)?;
-    std::fs::write(output.as_ref(), signed)?;
-    Ok(())
+    crate::internal::write_message_file(output, |out| Ok(out.write_all(&signed)?))
 }
 
 /// Create a detached signature for a file.
@@ -604,8 +548,8 @@ pub fn sign_file_detached(
     input: impl AsRef<Path>,
     password: &str,
 ) -> Result<String> {
-    let data = std::fs::read(input.as_ref())?;
-    sign_bytes_detached(secret_key, &data, password)
+    let input = std::io::BufReader::new(std::fs::File::open(input)?);
+    Ok(sign_bytes_detached_impl(secret_key, input, password, false, None)?.armored)
 }
 
 /// Internal implementation for signing with or without cleartext.
@@ -617,64 +561,60 @@ fn sign_bytes_internal(
     use_primary: bool,
 ) -> Result<Vec<u8>> {
     let text = cleartext.then(|| validate_cleartext(data)).transpose()?;
-    let secret_key = parse_secret_key(secret_key)?;
-    validate_secret_signing_usage(&secret_key, SigningKeyUsage::DataSignature)?;
-    let password_obj: Password = password.into();
-
-    let mut rng = rng();
-
-    // Determine which key to use: signing subkey (preferred) or primary key.
-    // When not explicitly using the primary, check that the primary has the
-    // signing capability flag before falling back to it.
-    let signing_subkey = if !use_primary {
-        find_signing_subkey(&secret_key)
-    } else {
-        None
-    };
-    let use_subkey = signing_subkey.is_some();
-
-    if use_primary {
-        if !can_secret_primary_sign(&secret_key) {
-            return Err(Error::NoSigningSubkey);
-        }
-    } else if !use_subkey && !can_secret_primary_sign(&secret_key) {
-        return Err(Error::NoSigningSubkey);
-    }
-
+    let key = parse_secret_key(secret_key)?;
+    let signer = signing_key(&key, use_primary, &mut Default::default())?;
+    let password = password.into();
     if let Some(text) = text {
-        let csf = if let Some(subkey) = signing_subkey {
-            CleartextSignedMessage::sign(&mut rng, text, &subkey.key, &password_obj)
-                .map_err(|e| Error::Crypto(e.to_string()))?
-        } else {
-            CleartextSignedMessage::sign(&mut rng, text, &secret_key.primary_key, &password_obj)
-                .map_err(|e| Error::Crypto(e.to_string()))?
-        };
-
-        csf.to_armored_string(None.into())
-            .map(|s| s.into_bytes())
-            .map_err(|e| Error::Crypto(e.to_string()))
-    } else {
-        let mut builder = MessageBuilder::from_bytes("", data.to_vec());
-
-        if let Some(subkey) = signing_subkey {
-            let hash_alg = select_hash_for_params(subkey.key.public_params());
-            builder.sign(&subkey.key, password_obj, hash_alg);
-        } else {
-            let hash_alg = select_hash_for_params(secret_key.primary_key.public_params());
-            builder.sign(&secret_key.primary_key, password_obj, hash_alg);
-        };
-
-        builder
-            .to_armored_string(&mut rng, None.into())
-            .map(|s| s.into_bytes())
-            .map_err(|e| Error::Crypto(e.to_string()))
+        let csf = CleartextSignedMessage::sign(&mut rng(), text, &Box::new(signer), &password)
+            .map_err(|e| Error::Crypto(e.to_string()))?;
+        return csf
+            .to_armored_string(crate::internal::armor_options(signer.version()))
+            .map(String::into_bytes)
+            .map_err(|e| Error::Crypto(e.to_string()));
     }
+    let mut output = Vec::new();
+    sign_inline(signer, password, data, &mut output)?;
+    Ok(output)
+}
+
+fn sign_inline(
+    signer: &dyn SigningKey,
+    password: Password,
+    input: impl Read,
+    out: impl Write,
+) -> Result<()> {
+    let mut input = TrackedIo::new(input);
+    let mut out = TrackedIo::new(out);
+    let mut builder = MessageBuilder::from_reader("", &mut input);
+    builder.sign(signer, password, signer.hash_alg());
+    let result = builder
+        .to_armored_writer(
+            &mut rng(),
+            crate::internal::armor_options(signer.version()),
+            &mut out,
+        )
+        .map_err(|e| Error::Crypto(e.to_string()));
+    input.finish(out.finish(result))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::create_key_simple;
+
+    #[test]
+    fn inline_signing_io_errors_are_distinct_from_wrong_passwords() {
+        let generated = create_key_simple("pw", &["Alice"]).unwrap();
+        let key = parse_secret_key(&generated.secret_key).unwrap();
+        let signer = signing_key(&key, false, &mut Default::default()).unwrap();
+        let err = sign_inline(signer, "pw".into(), &b"hello"[..], &mut [0u8; 8][..]).unwrap_err();
+        assert!(
+            matches!(err, Error::Io(ref e) if e.kind() == std::io::ErrorKind::WriteZero),
+            "{err:?}"
+        );
+        let err = sign_inline(signer, "wrong".into(), &b"hello"[..], std::io::sink()).unwrap_err();
+        assert!(matches!(err, Error::Crypto(_)), "{err:?}");
+    }
 
     #[test]
     fn verify_software_passphrase_accepts_correct() {

@@ -3187,9 +3187,10 @@ dependencies = [
 
 [[package]]
 name = "wecanencrypt"
-version = "0.19.2"
+version = "0.20.0"
 dependencies = [
  "anyhow",
+ "base64",
  "card-backend",
  "card-backend-pcsc",
  "ed25519-dalek",
