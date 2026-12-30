@@ -201,8 +201,8 @@ pub use pgp::crypto::hash::HashAlgorithm;
 
 // Re-export verification functions
 pub use verify::{
-    verify_and_extract_bytes, verify_and_extract_file, verify_bytes, verify_bytes_detached,
-    verify_file, verify_file_detached,
+    verify_and_extract_bytes, verify_and_extract_file, verify_bytes, verify_bytes_cleartext_signer,
+    verify_bytes_detached, verify_bytes_detached_signer, verify_file, verify_file_detached,
 };
 
 // Re-export key generation and management functions

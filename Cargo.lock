@@ -3187,7 +3187,7 @@ dependencies = [
 
 [[package]]
 name = "wecanencrypt"
-version = "0.20.0"
+version = "0.20.1"
 dependencies = [
  "anyhow",
  "base64",

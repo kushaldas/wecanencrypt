@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.20.1] - 2026-12-30
+
+### Security
+
+- Reject control characters in the `get_ssh_pubkey` comment with
+  `Error::InvalidInput` (`F-15`). A line break in the comment, for example
+  from an imported User ID, could add another key to an `authorized_keys`
+  file. Callers that pass User IDs should remove control characters first.
+
+### Added
+
+- `verify_bytes_detached_signer` and `verify_bytes_cleartext_signer` return
+  the fingerprint of the key that verified a signature. Callers no longer
+  need to rely on issuer subpackets, which can name an unrelated key, to
+  report or authorize a signer. Both apply the existing revocation, signature
+  lifetime, signing capability, and back-signature checks. The cleartext
+  function rejects other message types and text around the signed block.
+
 ## [0.20.0] - 2026-12-29
 
 ### Security

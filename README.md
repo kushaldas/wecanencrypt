@@ -122,6 +122,25 @@ cannot use these new algorithms. See [ADR 0006](docs/adr/0006-rfc9980-software-k
 and [ADR 0007](docs/adr/0007-v6-direct-key-signatures.md) for the suite
 choices and V6 certificate checks.
 
+## Identifying the signer
+
+Use `verify_bytes_detached_signer` or `verify_bytes_cleartext_signer` when you
+need to know which key made a signature. They return the fingerprint of the
+key that verified it, or `None` if the signature is not valid. When a subkey
+signed, this is the subkey fingerprint.
+
+```rust
+if let Some(fingerprint) = verify_bytes_detached_signer(public, data, signature)? {
+    println!("signed by {fingerprint}");
+}
+```
+
+Do not take the signer from the issuer subpackets in a signature. They are
+hints, and can name a key that did not make the signature.
+
+`get_ssh_pubkey` returns `Error::InvalidInput` if the comment contains control
+characters. Clean User IDs from imported keys before using them as comments.
+
 ## Cleartext signing on Windows
 
 Software and smartcard cleartext signing require valid UTF-8. Both paths
