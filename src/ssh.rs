@@ -28,6 +28,11 @@ use crate::types::{RsaPublicKey, SigningPublicKey};
 /// # Returns
 /// SSH public key string (e.g., "ssh-rsa AAAA... comment").
 ///
+/// # Errors
+/// Returns [`Error::InvalidInput`] if `comment` contains a control character.
+/// A line break would add an unrelated line to an `authorized_keys` file, so
+/// clean untrusted text such as an imported User ID before passing it here.
+///
 /// # Example
 /// ```no_run
 /// use wecanencrypt::get_ssh_pubkey;
@@ -37,6 +42,11 @@ use crate::types::{RsaPublicKey, SigningPublicKey};
 /// println!("{}", ssh_key);
 /// ```
 pub fn get_ssh_pubkey(key_data: &[u8], comment: Option<&str>) -> Result<String> {
+    if comment.is_some_and(|c| c.chars().any(char::is_control)) {
+        return Err(Error::InvalidInput(
+            "SSH key comment must not contain control characters".into(),
+        ));
+    }
     let public_key = parse_public_key(key_data)?;
     crate::internal::validate_live_public_primary(&public_key)?;
 

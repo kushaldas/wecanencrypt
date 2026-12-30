@@ -101,13 +101,88 @@ pub fn verify_and_extract_bytes(signer_key: &[u8], signed_message: &[u8]) -> Res
 /// assert!(verify_bytes_detached(&public_key, &document, &signature).unwrap());
 /// ```
 pub fn verify_bytes_detached(signer_key: &[u8], data: &[u8], signature: &[u8]) -> Result<bool> {
+    Ok(verify_bytes_detached_signer(signer_key, data, signature)?.is_some())
+}
+
+/// Verify a detached signature on bytes and identify the key that made it.
+///
+/// Applies the same checks as [`verify_bytes_detached`]. Use this function
+/// when reporting or authorizing a signer: the fingerprint comes from the key
+/// that verified the signature. Issuer subpackets inside a signature are only
+/// hints chosen by whoever created or modified it, and can name another key.
+///
+/// # Arguments
+/// * `signer_key` - The signer's public key
+/// * `data` - The original data that was signed
+/// * `signature` - The detached signature (armored or binary)
+///
+/// # Returns
+/// The uppercase hex fingerprint of the verifying key (the subkey fingerprint
+/// when a subkey made the signature), or `None` if the signature is not valid.
+///
+/// # Example
+/// ```no_run
+/// use wecanencrypt::verify_bytes_detached_signer;
+///
+/// let public_key = std::fs::read("signer.asc").unwrap();
+/// let document = std::fs::read("document.txt").unwrap();
+/// let signature = std::fs::read("document.txt.asc").unwrap();
+/// match verify_bytes_detached_signer(&public_key, &document, &signature).unwrap() {
+///     Some(fingerprint) => println!("signed by {fingerprint}"),
+///     None => println!("signature is not valid"),
+/// }
+/// ```
+pub fn verify_bytes_detached_signer(
+    signer_key: &[u8],
+    data: &[u8],
+    signature: &[u8],
+) -> Result<Option<String>> {
     verify_detached(signer_key, SignedData::Bytes(data), signature)
 }
 
-fn verify_detached(signer_key: &[u8], data: SignedData<'_, '_>, signature: &[u8]) -> Result<bool> {
+/// Verify a cleartext-signed message and identify the key that signed it.
+///
+/// Applies the same key and signature policy as [`verify_bytes`], but accepts
+/// only the cleartext signature framework. Other OpenPGP messages, and text
+/// before or after the signed block, are errors.
+///
+/// # Arguments
+/// * `signer_key` - The signer's public key (armored or binary)
+/// * `signed_message` - The cleartext-signed message
+///
+/// # Returns
+/// The uppercase hex fingerprint of the verifying key (the subkey fingerprint
+/// when a subkey made the signature), or `None` if no signature is valid.
+///
+/// # Example
+/// ```no_run
+/// use wecanencrypt::verify_bytes_cleartext_signer;
+///
+/// let public_key = std::fs::read("signer.asc").unwrap();
+/// let message = std::fs::read("message.asc").unwrap();
+/// if let Some(fingerprint) = verify_bytes_cleartext_signer(&public_key, &message).unwrap() {
+///     println!("signed by {fingerprint}");
+/// }
+/// ```
+pub fn verify_bytes_cleartext_signer(
+    signer_key: &[u8],
+    signed_message: &[u8],
+) -> Result<Option<String>> {
+    let key = parse_public_key(signer_key)?;
+    let text = std::str::from_utf8(signed_message)
+        .map_err(|_| Error::InvalidInput("cleartext-signed message must be valid UTF-8".into()))?;
+    let (msg, _) = CleartextSignedMessage::from_string(text)?;
+    Ok(verified_cleartext(&key, &msg)?.map(|(_, fingerprint)| fingerprint))
+}
+
+fn verify_detached(
+    signer_key: &[u8],
+    data: SignedData<'_, '_>,
+    signature: &[u8],
+) -> Result<Option<String>> {
     let key = parse_public_key(signer_key)?;
     let Ok((detached, _)) = DetachedSignature::from_reader_single_buf(signature) else {
-        return Ok(false);
+        return Ok(None);
     };
     Ok(VerificationCache::default()
         .verify(
@@ -117,7 +192,7 @@ fn verify_detached(signer_key: &[u8], data: SignedData<'_, '_>, signature: &[u8]
             None,
             &mut Default::default(),
         )?
-        .is_some())
+        .map(|fingerprint| hex::encode_upper(fingerprint.as_bytes())))
 }
 
 /// Inline messages already contain the computed hashes. Detached signatures
@@ -280,33 +355,32 @@ pub fn verify_file_detached(
     file: impl AsRef<Path>,
     signature: &[u8],
 ) -> Result<bool> {
-    verify_detached(
+    Ok(verify_detached(
         signer_key,
         SignedData::File(std::fs::File::open(file)?),
         signature,
-    )
+    )?
+    .is_some())
 }
 
+/// Return the signed text and the fingerprint of the key that verified it.
 fn verified_cleartext(
     key: &SignedPublicKey,
     msg: &CleartextSignedMessage,
-) -> Result<Option<String>> {
+) -> Result<Option<(String, String)>> {
     let text = msg.signed_text();
     check_message_signature_count(msg.signatures().len())?;
     let mut policy_budget = crate::internal::PolicyVerifyBudget::default();
     let mut cache = VerificationCache::default();
     for sig in msg.signatures() {
-        if cache
-            .verify(
-                key,
-                sig,
-                SignedData::Bytes(text.as_bytes()),
-                None,
-                &mut policy_budget,
-            )?
-            .is_some()
-        {
-            return Ok(Some(text));
+        if let Some(fingerprint) = cache.verify(
+            key,
+            sig,
+            SignedData::Bytes(text.as_bytes()),
+            None,
+            &mut policy_budget,
+        )? {
+            return Ok(Some((text, hex::encode_upper(fingerprint.as_bytes()))));
         }
     }
     Ok(None)
@@ -321,7 +395,7 @@ fn verify_input(
 ) -> Result<bool> {
     let key = parse_public_key(signer_key)?;
     if let Ok((msg, _)) = CleartextSignedMessage::from_armor(input.reader()?) {
-        let Some(text) = verified_cleartext(&key, &msg)? else {
+        let Some((text, _)) = verified_cleartext(&key, &msg)? else {
             return Ok(false);
         };
         out.write_all(text.replace("\r\n", "\n").as_bytes())?;
