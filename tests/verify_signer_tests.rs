@@ -91,14 +91,11 @@ fn reports_the_subkey_that_signed() {
     ] {
         let public = key.public_key.as_bytes();
         let (parsed, _) = SignedPublicKey::from_armor_single(public).unwrap();
-        let signers: Vec<String> = std::iter::once(hex_fp(&parsed.primary_key))
-            .chain(
-                parsed
-                    .public_subkeys
-                    .iter()
-                    .filter(|sub| sub.signatures[0].key_flags().sign())
-                    .map(|sub| hex_fp(&sub.key)),
-            )
+        let signers: Vec<String> = parsed
+            .public_subkeys
+            .iter()
+            .filter(|sub| sub.signatures[0].key_flags().sign())
+            .map(|sub| hex_fp(&sub.key))
             .collect();
 
         let detached = sign_bytes_detached(&key.secret_key, b"data", PW).unwrap();
